@@ -26,7 +26,7 @@ const STEP: Duration = Duration::from_secs(10);
 const SESSION_HEADER: &str = "runewarp-session-id";
 // Spelled out here, so a change to what goes on the wire fails these tests.
 const CONTRACT_HEADER: &str = "runewarp-contract";
-const CONTRACT: &str = "1";
+const CONTRACT: &str = "2";
 const BOTH_ROLES: [ManagedSessionRole; 2] =
     [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay];
 
@@ -39,6 +39,8 @@ enum Control {
     NewWithSessionIds(Vec<&'static str>),
     /// Knows no marker: it ignores one in the request and answers without.
     Old,
+    /// Answers the events request with a non-200 status (ambiguous server error).
+    Status(StatusCode),
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +341,7 @@ fn respond(
     let mut session_ids = vec![session_id(request.connection)];
     match control {
         Control::Old => {}
+        Control::Status(status) => return empty(*status),
         _ if !marked(&request.headers) => return empty(StatusCode::BAD_REQUEST),
         Control::New(markers) => {
             for marker in markers {
@@ -453,7 +456,7 @@ impl Running {
 #[tokio::test]
 async fn matching_peers_exchange_one_marker_before_data() {
     for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
+        let fixture = Fixture::start(Control::New(vec!["2".to_owned()])).await;
         let mut running = Running::start(fixture.session(role));
         let applied = timeout(STEP, running.applied.recv())
             .await
@@ -497,20 +500,27 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
 
 #[tokio::test]
 async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
-    for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::Old).await;
-        let mut running = Running::start(fixture.session(role));
-        running.is_refused(&fixture, "old Control").await;
-        // The retry asks for the same contract again.
-        let events = fixture.wait_for(Method::GET, 2).await;
-        assert!(events.iter().all(|request| marked(&request.headers)));
-        assert!(
-            events
-                .iter()
-                .all(|request| request.path == role::events_path(role))
-        );
-        assert!(running.applied.try_recv().is_err());
-        assert!(fixture.seen(Method::PUT).is_empty());
+    for (case, control) in [
+        ("unmarked Control", Control::Old),
+        ("marker-1 Control", Control::New(vec!["1".to_owned()])),
+    ] {
+        for role in BOTH_ROLES {
+            let fixture = Fixture::start(control.clone()).await;
+            let mut running = Running::start(fixture.session(role));
+            running
+                .is_refused(&fixture, &format!("{role:?} {case}"))
+                .await;
+            // The retry asks for the same contract again without negotiating or falling back.
+            let events = fixture.wait_for(Method::GET, 2).await;
+            assert!(events.iter().all(|request| marked(&request.headers)));
+            assert!(
+                events
+                    .iter()
+                    .all(|request| request.path == role::events_path(role))
+            );
+            assert!(running.applied.try_recv().is_err());
+            assert!(fixture.seen(Method::PUT).is_empty());
+        }
     }
 }
 
@@ -535,7 +545,7 @@ async fn the_marker_does_not_replace_the_session_id() {
 #[tokio::test]
 async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
     for role in BOTH_ROLES {
-        let fixture = Fixture::start(Control::New(vec!["1".to_owned()])).await;
+        let fixture = Fixture::start(Control::New(vec!["2".to_owned()])).await;
         let _running = Running::start(fixture.session(role));
         fixture.wait_for(Method::PUT, 1).await;
         fixture.end_downlinks();
@@ -558,5 +568,92 @@ async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
         }
         let events = fixture.seen(Method::GET);
         assert!(events.iter().all(|request| marked(&request.headers)));
+    }
+}
+
+#[tokio::test]
+async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker() {
+    let fixture = super::fixtures::json("contract-markers.json");
+    let rejected: Vec<Vec<String>> =
+        serde_json::from_value(fixture["rejected"].clone()).expect("rejected markers");
+    let control = Fixture::start(Control::New(vec![CONTRACT.to_owned()])).await;
+    let tls_material = tls::load_control_tls_material(&SessionMaterial {
+        control_hostname: "localhost".to_owned(),
+        trust: ControlTrust::CaFile(control.ca_path.clone()),
+        identity: ControlRoleIdentityMaterial {
+            role: IdentityRole::Endpoint,
+            key_path: control.key_path.clone(),
+        },
+    })
+    .expect("tls material");
+
+    for role in BOTH_ROLES {
+        for values in &rejected {
+            let tcp = tokio::net::TcpStream::connect(("localhost", control.address.port()))
+                .await
+                .expect("tcp");
+            let server_name = rustls::pki_types::ServerName::try_from("localhost")
+                .expect("server name")
+                .to_owned();
+            let tls = tokio_rustls::TlsConnector::from(tls_material.client_config.clone())
+                .connect(server_name, tcp)
+                .await
+                .expect("tls");
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .expect("h2");
+            let driver = tokio::spawn(conn);
+            let mut request = Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://localhost:{}{}",
+                    control.address.port(),
+                    role::events_path(role)
+                ))
+                .header(http::header::ACCEPT, "text/event-stream");
+            for value in values {
+                request = request.header(CONTRACT_HEADER, value);
+            }
+            let response = sender
+                .send_request(
+                    request
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{role:?} {values:?}"
+            );
+            assert!(
+                response.headers().get(SESSION_HEADER).is_none(),
+                "{role:?} {values:?}: must not allocate a session ID"
+            );
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            assert!(body.is_empty(), "{role:?} {values:?}: must stream no data");
+            driver.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_server_error_fails_session_without_applying_or_reporting() {
+    for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+        for role in BOTH_ROLES {
+            let fixture = Fixture::start(Control::Status(status)).await;
+            Running::start(fixture.session(role))
+                .is_refused(&fixture, &format!("{role:?} {status}"))
+                .await;
+            let events = fixture.seen(Method::GET);
+            assert!(events.iter().all(|request| marked(&request.headers)));
+        }
     }
 }

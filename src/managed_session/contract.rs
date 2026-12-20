@@ -1,18 +1,47 @@
 //! The Managed contract marker: Control and Core each send it exactly once on the events
 //! exchange, before either side admits the session or acts on its data.
 
+use std::fmt;
+
 use http::{HeaderMap, HeaderName, HeaderValue};
 
 /// Carried by the events request and by its success response. State requests stay unmarked: the
 /// session ID already ties them to the admitted downlink.
 pub(super) const CONTRACT_HEADER: HeaderName = HeaderName::from_static("runewarp-contract");
 
-pub(super) const CONTRACT: HeaderValue = HeaderValue::from_static("1");
+pub(super) const CONTRACT: HeaderValue = HeaderValue::from_static("2");
 
-/// Whether `headers` carry the marker exactly once, with exactly this contract.
-pub(super) fn accepts(headers: &HeaderMap) -> bool {
+/// Why a successful SSE response failed contract-marker validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContractMarkerError {
+    Missing,
+    Duplicate,
+    Incompatible,
+}
+
+impl fmt::Display for ContractMarkerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => formatter.write_str("missing header"),
+            Self::Duplicate => formatter.write_str("duplicate header"),
+            Self::Incompatible => formatter.write_str("mismatched value"),
+        }
+    }
+}
+
+/// Validate that `headers` carry the marker exactly once, with exactly this contract.
+pub(super) fn validate(headers: &HeaderMap) -> Result<(), ContractMarkerError> {
     let mut values = headers.get_all(CONTRACT_HEADER).iter();
-    values.next() == Some(&CONTRACT) && values.next().is_none()
+    let Some(first) = values.next() else {
+        return Err(ContractMarkerError::Missing);
+    };
+    if values.next().is_some() {
+        return Err(ContractMarkerError::Duplicate);
+    }
+    if first != CONTRACT {
+        return Err(ContractMarkerError::Incompatible);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

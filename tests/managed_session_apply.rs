@@ -279,7 +279,7 @@ async fn handle_request(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
-            .header("runewarp-contract", "1")
+            .header("runewarp-contract", "2")
             .header("runewarp-session-id", session_id)
             .body(body)
             .unwrap());

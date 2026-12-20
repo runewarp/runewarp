@@ -57,6 +57,8 @@ const REDIRECT_TARGET: &str = "/v1/endpoint/events/redirect-target";
 enum SseBehavior {
     SuccessSnapshot,
     SessionHeaders(&'static [&'static str]),
+    ContractHeaders(&'static [&'static str]),
+    Status(StatusCode),
     DelayedHeadersThenSnapshot,
     SnapshotAtDeadline,
     Redirect,
@@ -385,7 +387,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -405,7 +407,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -417,7 +419,7 @@ async fn handle_request(
             .status(StatusCode::FOUND)
             .header(LOCATION, REDIRECT_TARGET)
             .header(CONTENT_TYPE, "text/event-stream")
-            .header("runewarp-contract", "1")
+            .header("runewarp-contract", "2")
             .header(
                 "runewarp-session-id",
                 "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -439,7 +441,7 @@ async fn handle_request(
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1")
+                .header("runewarp-contract", "2")
                 .header(
                     "runewarp-session-id",
                     "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
@@ -447,7 +449,13 @@ async fn handle_request(
                 .body(body)
                 .unwrap())
         }
-        SseBehavior::SuccessSnapshot | SseBehavior::SessionHeaders(_) => {
+        SseBehavior::Status(status) => Ok(Response::builder()
+            .status(status)
+            .body(empty_body())
+            .unwrap()),
+        SseBehavior::SuccessSnapshot
+        | SseBehavior::SessionHeaders(_)
+        | SseBehavior::ContractHeaders(_) => {
             metrics.begin_sse();
             let metrics_drop = metrics.clone();
             let body = boxed_stream(HoldAfterSnapshotStream {
@@ -457,8 +465,14 @@ async fn handle_request(
             });
             let mut response = Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "text/event-stream")
-                .header("runewarp-contract", "1");
+                .header(CONTENT_TYPE, "text/event-stream");
+            let contracts = match behavior {
+                SseBehavior::ContractHeaders(markers) => markers,
+                _ => &["2"][..],
+            };
+            for marker in contracts {
+                response = response.header("runewarp-contract", *marker);
+            }
             let ids = match behavior {
                 SseBehavior::SessionHeaders(ids) => ids,
                 _ => &["01928f3e-7b6a-7c3d-8e4f-0123456789ab"][..],
@@ -1380,6 +1394,120 @@ async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
                 logged_before + 1,
                 "{role:?} against {tls:?}:\n{}",
                 logs.read()
+            );
+            handle.stop().await;
+            fixture.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguous_errors() {
+    let logs = log_capture::Logs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
+
+    let confirmed_cases: [(&str, &'static [&'static str], &str); 4] = [
+        ("missing", &[], "missing header"),
+        ("duplicate", &["2", "2"], "duplicate header"),
+        ("marker-1", &["1"], "mismatched value"),
+        (
+            "untrusted-value",
+            &["sentinel-wrong-marker"],
+            "mismatched value",
+        ),
+    ];
+
+    for (label, markers, expected_reason) in confirmed_cases {
+        let expected = format!(
+            "incompatible Control contract: control SSE response requires exactly one `runewarp-contract: 2` header ({expected_reason}); upgrade Control, Relays and Endpoints together"
+        );
+        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+            let material = generate_control_mtls_material("runewarp-participant");
+            let fixture =
+                ControlFixture::start(&material, SseBehavior::ContractHeaders(markers)).await;
+            let dir = tempdir().unwrap();
+            let paths = write_control_ca_and_certs(dir.path(), &material);
+            let logged_before = logs.read().matches(&expected).count();
+
+            let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+            let event = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_event(&mut handle.event_rx, |event| {
+                    matches!(
+                        event,
+                        ManagedSessionEvent::Applied { .. }
+                            | ManagedSessionEvent::Reconnecting { .. }
+                    )
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{role:?} against {label} should fail"));
+
+            assert!(
+                matches!(event, ManagedSessionEvent::Reconnecting { .. }),
+                "{role:?} against {label} must fail before apply, got {event:?}"
+            );
+            let captured = logs.read();
+            assert_eq!(
+                captured.matches(&expected).count(),
+                logged_before + 1,
+                "{role:?} against {label}:\n{captured}"
+            );
+            assert!(
+                !captured.contains("sentinel-wrong-marker"),
+                "{role:?} against {label}: diagnostic must not echo untrusted header value:\n{captured}"
+            );
+            handle.stop().await;
+            fixture.shutdown().await;
+        }
+    }
+
+    let ambiguous_expected = "control SSE response was not status 200 event-stream";
+    let confirmed_prefix = "incompatible Control contract";
+    for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
+        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+            let material = generate_control_mtls_material("runewarp-participant");
+            let fixture = ControlFixture::start(&material, SseBehavior::Status(status)).await;
+            let dir = tempdir().unwrap();
+            let paths = write_control_ca_and_certs(dir.path(), &material);
+            let ambiguous_before = logs.read().matches(ambiguous_expected).count();
+            let confirmed_before = logs.read().matches(confirmed_prefix).count();
+
+            let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+            let event = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for_event(&mut handle.event_rx, |event| {
+                    matches!(
+                        event,
+                        ManagedSessionEvent::Applied { .. }
+                            | ManagedSessionEvent::Reconnecting { .. }
+                    )
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{role:?} against {status} should fail"));
+
+            assert!(
+                matches!(event, ManagedSessionEvent::Reconnecting { .. }),
+                "{role:?} against {status} must fail before apply, got {event:?}"
+            );
+            let captured = logs.read();
+            assert_eq!(
+                captured.matches(ambiguous_expected).count(),
+                ambiguous_before + 1,
+                "{role:?} against {status}:\n{captured}"
+            );
+            assert_eq!(
+                captured.matches(confirmed_prefix).count(),
+                confirmed_before,
+                "{role:?} against {status} must not claim confirmed incompatibility:\n{captured}"
             );
             handle.stop().await;
             fixture.shutdown().await;

@@ -27,9 +27,9 @@ See [Crypto provider and key exchange](security.md#crypto-provider-and-key-excha
 Both contracts change in place under their `/v1/` paths. Each side now requires an exact marker and refuses the other version before any Visitor is placed or any input is applied. There is no compatibility mode, no negotiation and no downgrade.
 
 - **Tunnel connections** use the WebTransport subprotocol `runewarp-tunnel.1` and join before they carry work. A v0.4 Relay answers an Endpoint without it with `400`. A v0.4 Endpoint closes its connection to a Relay that does not select it.
-- **Managed sessions** carry `runewarp-contract: 1` on the events request and its response. Core fails the session without it. Control must refuse a request without it.
+- **Managed sessions** carry `runewarp-contract: 2` on the events request and its response. Core fails the session without it and distinguishes confirmed contract incompatibility from ambiguous transport or server errors, with no fallback to marker `1`. Control must refuse a request without it.
 
-See [ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md).
+See [ADR 0020](adr/0020-coordinated-v1-cutover-and-contract-markers.md) and [ADR 0022](adr/0022-managed-contract-marker-2.md).
 
 ### PROXY protocol keys
 
@@ -133,7 +133,7 @@ Every Relay now creates `$XDG_DATA_HOME/runewarp/relay-transport.key` (`~/.local
 ### Managed mode
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
-- Control must check and send `runewarp-contract: 1` (see [Tunnel and Managed contracts](#tunnel-and-managed-contracts)), so one events endpoint cannot serve both versions.
+- Control must check and send `runewarp-contract: 2` (see [Tunnel and Managed contracts](#tunnel-and-managed-contracts)), so one events endpoint cannot serve incompatible versions.
 - In `/v1/` Relay input, rename `tunnels[].authorized_identities` to `tunnels[].allow_hosts` for every Tunnel and `tunnels[].hostnames` to `tunnels[].visitor_hostnames` for Visitor ingress. Only a Tunnel with `allow_peers` can omit `visitor_hostnames`. Core skips the old names as unknown fields. The [limits](managed.md#input-and-reporting-limits) on hostnames and hosting identities are unchanged. Log labels use `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total` and `allow-hosts-per-tunnel`.
 - The Endpoint's state document changes shape. Each Relay address in `relays` now holds an object with `joined`, `visitor` and `peer` arrays instead of one array (see [Managed state documents](managed.md#managed-state-documents)).
 - In Relay state, `tunnels` counts hosting members only. `visitors` counts TCP Visitors and both legs of each committed Endpoint link. Wait for `draining: true` and `visitors: 0` before treating a Relay as drained.
@@ -307,7 +307,7 @@ services:
 
 - [ ] Control's TLS terminator supports TLS 1.3 with X25519MLKEM768 (Managed mode)
 - [ ] Control, Relays and Endpoints are upgraded together, with no v0.3 process left running
-- [ ] Control requires and sends `runewarp-contract: 1` and reads the new Endpoint state document (Managed mode)
+- [ ] Control requires and sends `runewarp-contract: 2` and reads the new Endpoint state document (Managed mode)
 - [ ] `visitor-proxy-protocol`, `visitor-proxy-trusted-networks` and Service `proxy-protocol` have their new names
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
 - [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`

@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use super::contract::ContractMarkerError;
 use super::limits::ManagedSessionLimits;
 use super::role::{ManagedSessionRole, events_path, state_path};
 use super::state::{ManagedStateDocument, RoleState};
@@ -38,7 +39,7 @@ pub(crate) enum ConnectionError {
     Http(hyper::Error),
     SseRejected,
     SessionIdRejected,
-    ContractRejected,
+    ContractRejected(ContractMarkerError),
     StateRejected,
     StateRequestTimeout,
     StateResponseTimeout,
@@ -65,8 +66,10 @@ impl fmt::Display for ConnectionError {
             Self::SessionIdRejected => {
                 formatter.write_str("control SSE response requires one canonical UUIDv7 session ID")
             }
-            Self::ContractRejected => formatter
-                .write_str("control SSE response requires exactly one matching contract marker"),
+            Self::ContractRejected(reason) => write!(
+                formatter,
+                "incompatible Control contract: control SSE response requires exactly one `runewarp-contract: 2` header ({reason}); upgrade Control, Relays and Endpoints together"
+            ),
             Self::StateRejected => {
                 formatter.write_str("control state response was not status 204 with an empty body")
             }
@@ -101,7 +104,7 @@ impl std::error::Error for ConnectionError {
             | Self::StateRejected
             | Self::StateRequestTimeout
             | Self::StateResponseTimeout => None,
-            Self::ContractRejected => None,
+            Self::ContractRejected(_) => None,
         }
     }
 }
@@ -312,9 +315,9 @@ where
         return Err(ConnectionError::SseRejected);
     }
 
-    if !super::contract::accepts(response.headers()) {
+    if let Err(reason) = super::contract::validate(response.headers()) {
         conn_handle.abort();
-        return Err(ConnectionError::ContractRejected);
+        return Err(ConnectionError::ContractRejected(reason));
     }
 
     let Some(session_id) = session_id(response.headers()) else {

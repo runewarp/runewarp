@@ -67,10 +67,12 @@ struct FixtureMetrics {
     state_statuses: Mutex<Vec<u16>>,
     concurrent_streams: AtomicUsize,
     max_concurrent_streams: AtomicUsize,
+    response_contract_markers: Mutex<Vec<String>>,
+    request_contract_headers: Mutex<Vec<Vec<String>>>,
 }
 
 impl FixtureMetrics {
-    fn new() -> Self {
+    fn with_contract_markers(markers: Vec<String>) -> Self {
         Self {
             tls_accepts: AtomicUsize::new(0),
             state_bodies: Mutex::new(Vec::new()),
@@ -78,6 +80,8 @@ impl FixtureMetrics {
             state_statuses: Mutex::new(Vec::new()),
             concurrent_streams: AtomicUsize::new(0),
             max_concurrent_streams: AtomicUsize::new(0),
+            response_contract_markers: Mutex::new(markers),
+            request_contract_headers: Mutex::new(Vec::new()),
         }
     }
 
@@ -111,11 +115,14 @@ struct ControlFixture {
 }
 
 impl ControlFixture {
-    async fn start(material: &ControlMtlsMaterial) -> Self {
+    async fn start_with_contract_markers(
+        material: &ControlMtlsMaterial,
+        contract_markers: Vec<String>,
+    ) -> Self {
         let listener = TcpListener::bind(localhost(0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let acceptor = build_control_acceptor(material);
-        let metrics = Arc::new(FixtureMetrics::new());
+        let metrics = Arc::new(FixtureMetrics::with_contract_markers(contract_markers));
         let (snapshot_tx, snapshot_rx) = mpsc::unbounded_channel();
         let snapshot_rx = Arc::new(AsyncMutex::new(snapshot_rx));
         let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -198,14 +205,18 @@ struct ManagedRelayHarness {
 
 impl ManagedRelayHarness {
     async fn start() -> Self {
-        Self::start_inner(None).await
+        Self::start_inner(None, vec!["2".to_owned()]).await
+    }
+
+    async fn start_with_contract_markers(contract_markers: Vec<String>) -> Self {
+        Self::start_inner(None, contract_markers).await
     }
 
     async fn start_with_graceful_drain(graceful: Duration) -> Self {
-        Self::start_inner(Some(OrderlyShutdown::new(
-            graceful,
-            QUIC_CLOSE_FLUSH_DURATION,
-        )))
+        Self::start_inner(
+            Some(OrderlyShutdown::new(graceful, QUIC_CLOSE_FLUSH_DURATION)),
+            vec!["2".to_owned()],
+        )
         .await
     }
 
@@ -223,10 +234,11 @@ impl ManagedRelayHarness {
             .begin_fast();
     }
 
-    async fn start_inner(shutdown: Option<OrderlyShutdown>) -> Self {
+    async fn start_inner(shutdown: Option<OrderlyShutdown>, contract_markers: Vec<String>) -> Self {
         let tempdir = tempfile::tempdir().unwrap();
         let material = generate_control_mtls_material("runewarp-relay-a");
-        let control = ControlFixture::start(&material).await;
+        let control =
+            ControlFixture::start_with_contract_markers(&material, contract_markers).await;
 
         let relay_hostname = RelayHostname::try_from(RELAY_HOSTNAME).unwrap();
         generate_self_signed_relay_certificate(
@@ -1882,6 +1894,17 @@ async fn handle_request(
 ) -> Result<Response<ResponseBody>, Infallible> {
     let path = request.uri().path().to_owned();
     if path == RELAY_EVENTS_PATH {
+        let request_markers: Vec<String> = request
+            .headers()
+            .get_all("runewarp-contract")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        metrics
+            .request_contract_headers
+            .lock()
+            .unwrap()
+            .push(request_markers);
         metrics.begin_stream();
         let metrics_drop = metrics.clone();
         let body = boxed_stream(SnapshotFeedStream {
@@ -1889,16 +1912,17 @@ async fn handle_request(
             pending: None,
             metrics: Some(metrics_drop),
         });
-        return Ok(Response::builder()
+        let mut response = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
-            .header("runewarp-contract", "1")
             .header(
                 "runewarp-session-id",
                 "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
-            )
-            .body(body)
-            .unwrap());
+            );
+        for marker in metrics.response_contract_markers.lock().unwrap().iter() {
+            response = response.header("runewarp-contract", marker);
+        }
+        return Ok(response.body(body).unwrap());
     }
 
     if path == RELAY_STATE_PATH {
@@ -2563,5 +2587,106 @@ async fn rejected_visitor_networks_snapshot_keeps_prior_policy() {
     let mut reply = [0_u8; 4];
     tls_stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"ok!!");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_relay_requires_contract_marker_2_before_readiness_or_apply() {
+    for (label, markers) in [
+        ("marker-1", vec!["1".to_owned()]),
+        ("missing", vec![]),
+        ("duplicate", vec!["2".to_owned(), "2".to_owned()]),
+        ("wrong", vec!["3".to_owned()]),
+    ] {
+        let mut harness = ManagedRelayHarness::start_with_contract_markers(markers).await;
+        let identity = harness.trusted_endpoint.endpoint_identity.to_string();
+        harness.push_authorization(
+            "rev-refused",
+            &format!(
+                r#"{{"tunnels":[{{"id":"t1","visitor_hostnames":["{APP_HOSTNAME}"],"allow_hosts":["{identity}"]}}]}}"#
+            ),
+        );
+
+        let first_event = timeout(Duration::from_secs(5), harness.event_rx.recv())
+            .await
+            .expect("relay session event")
+            .expect("event channel open");
+        assert!(
+            matches!(first_event, ManagedSessionEvent::Reconnecting { .. }),
+            "{label}: expected Reconnecting before any apply, got {first_event:?}"
+        );
+        // Wait for at least one retry to prove no fallback to marker 1.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if harness
+                    .control
+                    .metrics
+                    .request_contract_headers
+                    .lock()
+                    .unwrap()
+                    .len()
+                    >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relay should retry events request");
+        let sent = harness
+            .control
+            .metrics
+            .request_contract_headers
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            sent.iter().all(|headers| headers == &["2"]),
+            "{label}: every events request must send only marker 2, got {sent:?}"
+        );
+        assert!(
+            harness
+                .control
+                .metrics
+                .state_bodies
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{label}: rejected session must never PUT state"
+        );
+        if let Ok(Ok(_)) = timeout(
+            Duration::from_millis(100),
+            TcpStream::connect(harness.readiness_addr),
+        )
+        .await
+        {
+            panic!("{label}: readiness must stay Unready when contract marker is rejected");
+        }
+        harness.shutdown().await;
+    }
+
+    // Matching marker 2 applies authorization, opens readiness, and reports state.
+    let mut harness = ManagedRelayHarness::start_with_contract_markers(vec!["2".to_owned()]).await;
+    let identity = harness.trusted_endpoint.endpoint_identity.to_string();
+    harness.push_authorization(
+        "rev-marker-2",
+        &format!(
+            r#"{{"tunnels":[{{"id":"t1","visitor_hostnames":["{APP_HOSTNAME}"],"allow_hosts":["{identity}"]}}]}}"#
+        ),
+    );
+    wait_for_applied(&mut harness.event_rx, "rev-marker-2").await;
+    wait_for_state_revision(&harness.control.metrics, "rev-marker-2").await;
+    TcpStream::connect(harness.readiness_addr)
+        .await
+        .expect("readiness must open once marker 2 snapshot applies");
+    let sent = harness
+        .control
+        .metrics
+        .request_contract_headers
+        .lock()
+        .unwrap()
+        .clone();
+    assert_eq!(sent, vec![vec!["2".to_owned()]]);
     harness.shutdown().await;
 }

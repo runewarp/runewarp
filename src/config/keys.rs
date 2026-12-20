@@ -151,6 +151,7 @@ const fn option(key: &'static str, kind: ItemOptionKind) -> ItemOption {
 const SERVICE_ITEMS: ItemTable = ItemTable {
     key: "service",
     fields: &[
+        "managed-hostnames",
         "visitor-hostnames",
         "backend",
         "name",
@@ -163,6 +164,7 @@ const SERVICE_ITEMS: ItemTable = ItemTable {
     options: &[
         option("name", ItemOptionKind::Text),
         option("allow-peers", ItemOptionKind::List),
+        option("managed-hostnames", ItemOptionKind::Bool),
         option("visitor-tls", ItemOptionKind::Text),
         option("visitor-tcp-proxy-protocol", ItemOptionKind::Text),
         option("cert-file", ItemOptionKind::Text),

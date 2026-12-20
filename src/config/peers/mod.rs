@@ -521,6 +521,7 @@ pub(super) fn validate(
     prepared: PreparedPeers,
     services: Vec<PreparedEndpointServiceConfig>,
     managed: bool,
+    managed_services: &mut BTreeMap<String, String>,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Vec<PreparedEndpointServiceConfig>, EndpointPeers) {
@@ -573,7 +574,14 @@ pub(super) fn validate(
             error_detail,
             messages,
         );
-        let (visitor, offered) = validate_service(service, &known, error_detail, messages);
+        let (visitor, offered) = validate_service(
+            service,
+            &known,
+            managed,
+            managed_services,
+            error_detail,
+            messages,
+        );
         visitors.extend(visitor);
         if let Some(offered) = offered {
             peers.services.push(offered);
@@ -602,7 +610,11 @@ pub(super) fn validate(
         }
         peers.forwards.push(forward);
     }
-    if visitors.is_empty() && peers.services.is_empty() && peers.forwards.is_empty() {
+    if visitors.is_empty()
+        && managed_services.is_empty()
+        && peers.services.is_empty()
+        && peers.forwards.is_empty()
+    {
         peers.warnings.push(IDLE_ENDPOINT_WARNING.to_owned());
     }
     (visitors, peers)
@@ -651,6 +663,8 @@ fn unpinned<'a>(target: &'a TargetName, known: &HashSet<String>) -> Option<&'a s
 fn validate_service(
     service: PreparedEndpointServiceConfig,
     known: &HashSet<String>,
+    managed: bool,
+    managed_services: &mut BTreeMap<String, String>,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Option<PreparedEndpointServiceConfig>, Option<ServiceConfig>) {
@@ -662,7 +676,7 @@ fn validate_service(
     let before = messages.len();
     let for_visitors = service.visitor_hostnames.is_some();
     let allow_peers = fields.sibling("allow-peers");
-    if !for_visitors && service.allow_peers.is_none() {
+    if !for_visitors && !service.managed_hostnames && service.allow_peers.is_none() {
         messages.push(shape_message(&fields));
     }
     let proxy_key = ConfigRole::Endpoint.service_proxy_key();
@@ -712,6 +726,27 @@ fn validate_service(
             None
         }
     };
+    if service.managed_hostnames {
+        let key = fields.field("managed-hostnames");
+        if !managed {
+            messages.push(format!("{key} requires Managed mode"));
+        }
+        if service.proxy_protocol.is_some() && service.allow_peers.is_none() {
+            messages.push(requires_hostnames(&fields, proxy_key));
+        }
+        if for_visitors {
+            messages.push(format!("{key} cannot be combined with visitor-hostnames"));
+        }
+        if let Some(backends) = &backends {
+            match (&service.name, &backends.tcp) {
+                (Some(name), Some(tcp)) => {
+                    managed_services.insert(name.clone(), tcp.clone());
+                }
+                (_, None) => messages.push(format!("{key} needs a tcp:// backend")),
+                _ => {}
+            }
+        }
+    }
     let allow = service
         .allow_peers
         .as_ref()

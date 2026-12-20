@@ -193,6 +193,8 @@ pub struct EndpointConfig {
     pub trace_export: Option<crate::TraceExportConfig>,
     pub relay_trust: crate::trust::RelayTrust,
     pub identity_key: PathBuf,
+    /// Service names and TCP backends eligible for assignment, separate from active routes.
+    pub managed_services: std::collections::BTreeMap<String, String>,
     pub services: Vec<ServiceConfig>,
     /// What this Endpoint offers peers and reaches on them.
     pub peers: peers::EndpointPeers,
@@ -990,8 +992,16 @@ pub(crate) fn validate_prepared_endpoint_config(
         )
         .map(|service| service.item_label.clone())
         .collect::<Vec<_>>();
+    let mut managed_services = Default::default();
     let (services, peers) = match prepared_peers {
-        Some(prepared) => peers::validate(prepared, services, managed, error_detail, &mut messages),
+        Some(prepared) => peers::validate(
+            prepared,
+            services,
+            managed,
+            &mut managed_services,
+            error_detail,
+            &mut messages,
+        ),
         None => peers::validate_visitor_services_only(services, error_detail, &mut messages),
     };
     let validated_services = services
@@ -1087,6 +1097,7 @@ pub(crate) fn validate_prepared_endpoint_config(
             relay_trust: relay_trust.expect("validated ca-file / trust"),
             identity_key: identity_key.expect("validated identity-key"),
             services,
+            managed_services,
             peers,
             acme: acme_config,
             control: control_config,
@@ -2256,6 +2267,8 @@ pub(crate) struct RawEndpointConfig {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct RawServiceConfig {
+    #[serde(default)]
+    pub(crate) managed_hostnames: bool,
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<RawUrls>,
     pub(crate) name: Option<String>,

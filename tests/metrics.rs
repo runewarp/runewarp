@@ -210,6 +210,7 @@ fn endpoint_config_with_backend(
     fs::write(&identity_key, &fixture.authorized.private_key_pem)?;
     let relay_address = RelayAddress::parse(&format!("localhost:{tunnel_port}"))?;
     Ok(EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: Duration::from_secs(5),

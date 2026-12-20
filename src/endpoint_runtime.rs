@@ -564,6 +564,7 @@ mod tests {
         let failing_relay_address =
             RelayAddress::parse(&format!("localhost:{failing_port}")).map_err(io::Error::other)?;
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),

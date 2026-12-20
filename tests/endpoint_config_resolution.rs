@@ -747,7 +747,7 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,colour=red",
-            "unknown option `colour`; expected one of name, allow-peers, visitor-tls, visitor-tcp-proxy-protocol, cert-file, key-file",
+            "unknown option `colour`; expected one of name, allow-peers, managed-hostnames, visitor-tls, visitor-tcp-proxy-protocol, cert-file, key-file",
         ),
         (
             "app.example.test=tcp://127.0.0.1:443,visitor-tcp-proxy-protocol=v2,visitor-tcp-proxy-protocol=v2",

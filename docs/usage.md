@@ -221,11 +221,12 @@ Endpoint, `~/.config/runewarp/config.toml`:
 relays = ["relay.example.com"]
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:8443"
 ```
 
-That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own `visitor-hostnames`. You can keep the Catch-all beside them: named Services win, and the Catch-all receives every other admitted hostname, for example a reverse proxy that serves its own TLS while `media.example.com` goes to its own Terminate-mode Service. A Catch-all Service always passes TLS through, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `visitor-hostnames`.
+That Endpoint has one **Catch-all Service**: the Relay decides which Public hostnames reach this Endpoint, and the Endpoint forwards all of them to one backend. To route hostnames to different backends, give each `[[service]]` its own unique `name` and `visitor-hostnames`. You can keep the Catch-all beside them: named-hostname Services win, and the Catch-all receives every other admitted hostname, for example a reverse proxy that serves its own TLS while `media.example.com` goes to its own Terminate-mode Service. A Catch-all Service always passes TLS through, because Terminate mode needs the hostnames it terminates. The Relay hostname must not appear in any `[[tunnel]]` `visitor-hostnames`.
 
 If the Relay uses `runewarp relay cert` or a private CA, copy its certificate to the Endpoint host and add `ca-file` at the top of the Endpoint config, above any `[[service]]`:
 
@@ -234,6 +235,7 @@ relays = ["relay.example.com"]
 ca-file = "relay.crt"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:8443"
 ```
@@ -287,6 +289,7 @@ Create the identity first ([above](#create-the-endpoint-identity)), then write `
 control = "control.example.com"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:8443"
 ```
@@ -516,11 +519,11 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
    ```bash
    # Terminate mode with private Service certificate files
    runewarp run --relays relay.2001-db8--10.sslip.io --ca-file relay.crt \
-     --service app.2001-db8--10.sslip.io=tcp://127.0.0.1:8080,visitor-tls=terminate,cert-file=app.crt,key-file=app.key
+     --service app.2001-db8--10.sslip.io=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate,cert-file=app.crt,key-file=app.key
 
    # Or TLS passthrough to a backend that serves its own TLS
    runewarp run --relays relay.2001-db8--10.sslip.io --ca-file relay.crt \
-     --service app.2001-db8--10.sslip.io=tcp://127.0.0.1:8443
+     --service app.2001-db8--10.sslip.io=tcp://127.0.0.1:8443,name=app
    ```
 
    If you pass `--acme` for a Terminate-mode Service on `sslip.io`, it draws from the same shared `sslip.io` Let's Encrypt rate-limit pool; use an existing `dedyn.io` zone or your own domain for reliable public ACME.
@@ -531,32 +534,32 @@ To test Runewarp without creating a DNS account, use [sslip.io](https://sslip.io
 
 ```bash
 runewarp run --relays relay-a.example.com,relay-b.example.com --acme \
-  --service jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate \
-  --service nas.example.com,files.example.com=tcp://127.0.0.1:5001,visitor-tcp-proxy-protocol=v2 \
+  --service jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate \
+  --service nas.example.com,files.example.com=tcp://127.0.0.1:5001,name=nas,visitor-tcp-proxy-protocol=v2 \
   --service 'tcp://127.0.0.1:22,name=ssh,allow-peers=laptop' \
   --service 'tcp://127.0.0.1:7777,udp://127.0.0.1:7777,name=game,allow-peers=*'
 
 # Managed
-runewarp run --control control.example.com --service '*=tcp://127.0.0.1:8443'
+runewarp run --control control.example.com --service '*=tcp://127.0.0.1:8443,name=default'
 ```
 
 Each value is `HOST[,HOST...]=TARGET[,TARGET][,key=value...]`, with commas as the only separator:
 
 - Hostnames (`visitor-hostnames`) come before `=`, and the target after it: `tcp://HOST:PORT`, plus `udp://HOST:PORT` for a Service peers use. Bracket IPv6 literals: `tcp://[::1]:8443`.
 - An item that starts with a URL serves peers only and has no hostnames: `tcp://127.0.0.1:22,name=ssh,allow-peers=laptop`. The first piece decides, before any `=` is read.
-- Options follow the target as `,key=value`, named after `[[service]]` keys: `name`, `allow-peers` (keys, `[peers]` names, or `*` alone; `allow-peers=` is an empty list), `visitor-tls` (`passthrough`, the default, or `terminate`), `visitor-tcp-proxy-protocol`, `cert-file`, and `key-file`. Paths resolve against the working directory.
+- Options follow the target as `,key=value`, named after `[[service]]` keys: `name` (required on every Service, unique 1-63 lowercase ASCII letters, digits or interior hyphens, independent of `allow-peers`), `allow-peers` (keys, `[peers]` names, or `*` alone; `allow-peers=` is an empty list), `visitor-tls` (`passthrough`, the default, or `terminate`), `visitor-tcp-proxy-protocol`, `cert-file`, and `key-file`. Paths resolve against the working directory.
 - A piece without `=` continues the list before it, so `a.example.com,b.example.com=…` lists two hostnames. A piece after an option that takes one value is an error.
 - Values cannot contain `,`, `=`, or whitespace; put such paths in `config.toml`. `?`, `&`, braces, quotes, and other shell metacharacters are not accepted, so values other than wildcards need no quoting.
-- `*=TARGET` is the Catch-all Service, which always passes TLS through. At most one item may use `*`; named items win over it. A bare target without `=` is an error: write `*=` for a Catch-all.
-- Quote `*` and wildcard hostnames so the shell doesn't expand them: `--service '*=tcp://127.0.0.1:8443'`, `--service '*.preview.example.com=tcp://127.0.0.1:8443'`. Quote the whole item when it has `allow-peers=*`.
+- `*=TARGET,name=NAME` is the Catch-all Service, which always passes TLS through. At most one item may use `*`; items with explicit hostnames win over it. A bare target without `=` is an error: write `*=` for a Catch-all.
+- Quote `*` and wildcard hostnames so the shell doesn't expand them: `--service '*=tcp://127.0.0.1:8443,name=default'`, `--service '*.preview.example.com=tcp://127.0.0.1:8443,name=preview'`. Quote the whole item when it has `allow-peers=*`.
 
-`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` and at least one Service or Forward, uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
+`--service` replaces every `[[service]]` in the selected `config.toml` and logs `endpoint config: --service replaces the config file's service list` at startup. Without a config file, `runewarp run` needs `relays` or `control` (with no Services or Forwards it starts idle and logs a warning), uses (and on first start creates) the default identity key, and trusts system roots unless `ca-file` is set.
 
 `RUNEWARP_SERVICES` holds the same items separated by spaces or newlines, so a Compose block scalar lists one Service per line. It replaces the file's Services the same way, and any `--service` flag replaces it:
 
 ```bash
 RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
-  RUNEWARP_SERVICES='jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate nas.example.com=tcp://127.0.0.1:5001' \
+  RUNEWARP_SERVICES='jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate nas.example.com=tcp://127.0.0.1:5001,name=nas' \
   runewarp run
 ```
 
@@ -604,7 +607,7 @@ Every other `config.toml` and `relay.toml` key has a flag named after it and an 
 
 ```bash
 RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true RUNEWARP_ACME_EMAIL=admin@example.com \
-  runewarp run --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
+  runewarp run --service app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
 ```
 
 Startup logs which keys came from the environment, by name only, and which config file keys they override. A misspelt `RUNEWARP_*` variable logs a warning with a suggestion instead of silently doing nothing. Paths in flags and variables resolve against the working directory, which is `/` under systemd unless `WorkingDirectory=` is set. See [Flags and environment variables](configuration.md#flags-and-environment-variables) for the full rules and the [key reference](configuration.md#key-reference) for every name.
@@ -627,8 +630,8 @@ services:
       RUNEWARP_RELAYS: relay.example.com
       RUNEWARP_ACME: "true"
       RUNEWARP_SERVICES: |
-        jellyfin.example.com=tcp://127.0.0.1:8096,visitor-tls=terminate
-        nas.example.com=tcp://127.0.0.1:5001
+        jellyfin.example.com=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate
+        nas.example.com=tcp://127.0.0.1:5001,name=nas
     volumes:
       - ~/.local/share/runewarp:/data/runewarp # identity key
       - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates

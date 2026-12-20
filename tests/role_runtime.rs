@@ -39,6 +39,7 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
         relay_trust: runewarp::RelayTrust::System,
         identity_key,
         services: vec![ServiceConfig {
+            name: "svc-0".to_owned(),
             public_hostnames: None,
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,

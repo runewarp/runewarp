@@ -77,12 +77,14 @@ ca-file = "relay-ca.crt"
 
 const APP_PASSTHROUGH: &str = r#"
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8443"
 "#;
 
 const APP_TERMINATE: &str = r#"
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -128,6 +130,7 @@ fn a_service_edit_builds_a_candidate_with_the_new_services() {
                 "{}{APP_TERMINATE}",
                 r#"
 [[service]]
+name = "api"
 visitor-hostnames = ["api.example.test"]
 backend = "tcp://127.0.0.1:9443"
 visitor-tcp-proxy-protocol = "v2"
@@ -219,7 +222,7 @@ fn an_edit_masked_by_a_startup_flag_is_not_a_change() {
         &config_toml("", APP_PASSTHROUGH),
         EndpointRuntimeArgs::default()
             .flag("log-level", "info")
-            .service("*=tcp://127.0.0.1:7443"),
+            .service("*=tcp://127.0.0.1:7443,name=default"),
     );
 
     let candidate = deployment
@@ -287,6 +290,7 @@ fn an_invalid_file_is_rejected_on_one_line() {
         "",
         r#"
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 "#,
     )));
@@ -307,6 +311,7 @@ state-dir = "acme"
 fn acme_settings_need_a_restart_and_acme_hostnames_reload() {
     let acme_service = r#"
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -573,6 +578,40 @@ fn peer_service_forward_and_unknown_field_reloads_omit_private_details_while_sta
     );
 
     let file_cases = [
+        // Duplicate Visitor-only Service name
+        (
+            config_toml(
+                "",
+                &format!(
+                    "[[service]]\nname = \"{SERVICE_NAME}\"\nvisitor-hostnames = [\"a.example.test\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n\
+                     [[service]]\nname = \"{SERVICE_NAME}\"\nvisitor-hostnames = [\"b.example.test\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            format!("`{SERVICE_NAME}` is used by another Service"),
+            "Service 2 name is used by another Service",
+        ),
+        // Missing Visitor-only Service name
+        (
+            config_toml(
+                "",
+                &format!(
+                    "[[service]]\nvisitor-hostnames = [\"a.example.test\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            "Service 1 (service[0].name) is required".to_owned(),
+            "Service 1 name is required",
+        ),
+        // Invalid Catch-all Service name
+        (
+            config_toml(
+                "",
+                &format!(
+                    "[[service]]\nname = \"Bad_{SERVICE_NAME}\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{BACKEND_ADDR}\"\n"
+                ),
+            ),
+            "Service 1 (service[0].name) is invalid".to_owned(),
+            "Service 1 name is invalid",
+        ),
         // Duplicate peer Service name
         (
             config_toml(

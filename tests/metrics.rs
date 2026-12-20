@@ -223,6 +223,7 @@ fn endpoint_config_with_backend(
         relay_trust: runewarp::RelayTrust::CaFile(directory.join("relay-ca.pem")),
         identity_key,
         services: vec![ServiceConfig {
+            name: "svc-0".to_owned(),
             public_hostnames: None,
             backend_address: backend_address.to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,

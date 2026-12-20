@@ -101,6 +101,7 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:443"
 "#,
@@ -177,6 +178,7 @@ ca-file = "relay-ca.pem"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:443"
 "#,
@@ -203,7 +205,7 @@ fn private_key_from_der(der: &[u8]) -> PrivateKeyDer<'static> {
 }
 
 #[tokio::test]
-async fn prepared_endpoint_rejects_settings_without_services() {
+async fn prepared_endpoint_accepts_idle_settings_without_services() {
     let tempdir = tempdir().unwrap();
     let certified_relay =
         generate_simple_self_signed(vec!["tunnel.example.test".to_owned()]).unwrap();
@@ -276,16 +278,11 @@ async fn prepared_endpoint_rejects_settings_without_services() {
     })
     .await;
 
-    let error = match join {
-        Ok(Err(error)) => error,
-        Ok(Ok(_)) => panic!("expected endpoint startup to reject missing services"),
-        Err(error) => panic!("expected an endpoint startup error, got panic: {error}"),
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("endpoint config must include at least one Service")
-    );
+    match join {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => panic!("expected idle endpoint startup to succeed, got {error}"),
+        Err(error) => panic!("expected idle endpoint startup to succeed, got panic: {error}"),
+    }
 
     relay_task.abort();
     let _ = relay_task.await;
@@ -331,6 +328,7 @@ fn catch_all_settings(services: Vec<ServiceConfig>) -> (tempfile::TempDir, Endpo
 
 fn catch_all_service(backend: &str) -> ServiceConfig {
     ServiceConfig {
+        name: "svc-1".to_owned(),
         public_hostnames: None,
         backend_address: backend.to_owned(),
         tls_mode: EndpointTlsMode::Passthrough,
@@ -341,6 +339,7 @@ fn catch_all_service(backend: &str) -> ServiceConfig {
 
 fn named_service(hostname: &str, backend: &str) -> ServiceConfig {
     ServiceConfig {
+        name: hostname.split('.').next().unwrap_or("svc").to_owned(),
         public_hostnames: Some(vec![public_hostname(hostname).into()]),
         ..catch_all_service(backend)
     }
@@ -361,7 +360,10 @@ async fn prepared_endpoint_rejects_a_second_catch_all_service() {
     let (_tempdir, settings) = catch_all_settings(vec![
         catch_all_service("localhost:443"),
         named_service("app.example.test", "localhost:8443"),
-        catch_all_service("localhost:7443"),
+        ServiceConfig {
+            name: "catch-all-2".to_owned(),
+            ..catch_all_service("localhost:7443")
+        },
     ]);
 
     let error = match PreparedEndpoint::connect_to(&settings, localhost(0), localhost(0)).await {
@@ -410,6 +412,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
+                name: "svc-3".to_owned(),
                 public_hostnames: Some(vec![public_hostname("App.Example.Test.").into()]),
                 backend_address: "localhost:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -417,6 +420,7 @@ async fn prepared_endpoint_rejects_duplicate_service_hostnames_in_direct_setting
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-4".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -509,6 +513,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
+                name: "svc-5".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -516,6 +521,7 @@ async fn prepared_endpoint_accepts_mixed_terminate_and_passthrough_services() {
                 certificate: Some(cert_files),
             },
             ServiceConfig {
+                name: "svc-6".to_owned(),
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:9443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -615,6 +621,7 @@ async fn shared_endpoint_instance_prep_survives_reconnect_style_redials() {
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-7".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -739,6 +746,7 @@ async fn replaced_identity_key_is_presented_on_the_next_tunnel_attempt() {
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
         identity_key: key_path.clone(),
         services: vec![ServiceConfig {
+            name: "svc-8".to_owned(),
             public_hostnames: None,
             backend_address: "localhost:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
@@ -856,6 +864,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![
             ServiceConfig {
+                name: "svc-9".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -863,6 +872,7 @@ async fn acme_endpoint_only_manages_terminating_service_hostnames() {
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-10".to_owned(),
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -966,6 +976,7 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 "#,
@@ -987,6 +998,7 @@ ca-file = "relay.crt"
 identity-key = "identity.key"
 
 [[service]]
+name = "svc-4"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 "#,
@@ -1046,6 +1058,7 @@ ca-file = "ca-end-entity.crt"
 identity-key = "identity.key"
 
 [[service]]
+name = "svc-5"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 "#,
@@ -1086,6 +1099,7 @@ async fn prepared_endpoint_rejects_a_terminating_wildcard_service_without_certif
         relay_trust: runewarp::RelayTrust::System,
         identity_key: tempdir.path().join("endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-11".to_owned(),
             public_hostnames: Some(vec![
                 runewarp::PublicHostnamePattern::try_from("*.preview.example.test").unwrap(),
             ]),

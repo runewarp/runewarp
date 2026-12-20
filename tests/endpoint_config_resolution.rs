@@ -3,9 +3,8 @@ use std::fs;
 
 use rcgen::generate_simple_self_signed;
 use runewarp::{
-    EndpointConfigResolutionDefaults, EndpointConfigResolutionError, EndpointRuntimeArgs,
-    EndpointTlsMode, LogLevel, RelayTrust, SelectedEndpointConfig,
-    resolve_selected_endpoint_config,
+    EndpointConfigResolutionDefaults, EndpointRuntimeArgs, EndpointTlsMode, LogLevel, RelayTrust,
+    SelectedEndpointConfig, resolve_selected_endpoint_config,
 };
 use tempfile::tempdir;
 
@@ -25,7 +24,7 @@ fn effective_static_endpoint_address_lists_are_limited_across_config_and_cli_pat
     ] {
         for count in [256, 257] {
             let runtime = EndpointRuntimeArgs::default()
-                .service("*=tcp://localhost:8443".to_owned())
+                .service("*=tcp://localhost:8443,name=default".to_owned())
                 .flag(
                     "relays",
                     (0..count)
@@ -88,7 +87,7 @@ fn runtime_relay_overrides_replace_invalid_file_lists_before_validation()
             let config = resolve_selected_endpoint_config(
                 SelectedEndpointConfig::Explicit(path.clone()),
                 &EndpointRuntimeArgs::default()
-                    .service("*=tcp://localhost:8443".to_owned())
+                    .service("*=tcp://localhost:8443,name=default".to_owned())
                     .flag("relays", addresses.clone().join(",")),
                 &defaults,
             )?;
@@ -117,7 +116,7 @@ fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dy
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://localhost:8443".to_owned())
+            .service("*=tcp://localhost:8443,name=default".to_owned())
             .flag("relays", "Tunnel.Example.Test.")
             .flag("ca-file", ca_path.clone().display().to_string()),
         &EndpointConfigResolutionDefaults {
@@ -137,32 +136,18 @@ fn cli_only_resolution_uses_defaults_and_supports_ca_file() -> Result<(), Box<dy
 }
 
 #[test]
-fn cli_only_resolution_requires_a_service_without_a_selected_config() -> Result<(), Box<dyn Error>>
-{
+fn cli_only_resolution_accepts_idle_config_with_warning() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let identity_key = tempdir.path().join("endpoint-identity/identity.key");
     write_identity_material(&identity_key)?;
 
-    let error = resolve_selected_endpoint_config(
+    let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs::default().flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults { identity_key },
-    )
-    .expect_err("expected a missing --service validation error");
+    )?;
 
-    match error {
-        EndpointConfigResolutionError::Validation {
-            path: None,
-            messages,
-        } => {
-            assert_eq!(
-                messages,
-                vec!["--service or --forward (or RUNEWARP_SERVICES or RUNEWARP_FORWARDS) is required when no endpoint config is selected".to_owned()]
-            );
-        }
-        other => panic!("expected a CLI-only validation error, got {other}"),
-    }
-
+    assert!(settings.services.is_empty());
     Ok(())
 }
 
@@ -176,7 +161,7 @@ fn cli_only_resolution_accepts_repeated_relay_flags_without_a_selected_config()
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://localhost:8443".to_owned())
+            .service("*=tcp://localhost:8443,name=default".to_owned())
             .flag("relays", "Tunnel.Example.Test.,backup.example.test:9443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -208,7 +193,7 @@ fn selected_config_rejects_relay_only_keys_under_hard_break() -> Result<(), Box<
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://backend.internal:443".to_owned())
+            .service("*=tcp://backend.internal:443,name=default".to_owned())
             .flag("relays", "tunnel.example.test:9443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -231,7 +216,7 @@ fn relay_runtime_flag_overrides_a_selected_config_before_validation() -> Result<
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://backend.internal:443".to_owned())
+            .service("*=tcp://backend.internal:443,name=default".to_owned())
             .flag("relays", "Tunnel.Example.Test."),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -258,7 +243,7 @@ fn relay_runtime_flag_rescues_an_invalid_selected_config_value() -> Result<(), B
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://backend.internal:443".to_owned())
+            .service("*=tcp://backend.internal:443,name=default".to_owned())
             .flag("relays", "Tunnel.Example.Test."),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
@@ -293,7 +278,8 @@ tls-mode = false
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs::default().service("*=tcp://override.internal:8443".to_owned()),
+        &EndpointRuntimeArgs::default()
+            .service("*=tcp://override.internal:8443,name=default".to_owned()),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -315,7 +301,7 @@ fn relays_flag_replacing_the_file_list_is_recorded_for_the_startup_log()
     write_identity_material(&identity_key)?;
     fs::write(
         tempdir.path().join("config.toml"),
-        "relays = [\"file.example.test\"]\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:443\"\n",
+        "relays = [\"file.example.test\"]\n\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:443\"\n",
     )?;
     let resolve = |services: Vec<String>| {
         resolve_selected_endpoint_config(
@@ -336,7 +322,7 @@ fn relays_flag_replacing_the_file_list_is_recorded_for_the_startup_log()
         vec!["relays"]
     );
     assert_eq!(
-        resolve(vec!["*=tcp://127.0.0.1:8443".to_owned()])?
+        resolve(vec!["*=tcp://127.0.0.1:8443,name=default".to_owned()])?
             .overrides
             .replaced_keys(),
         vec!["relays", "service"]
@@ -356,7 +342,8 @@ fn service_flags_without_file_services_replace_nothing() -> Result<(), Box<dyn E
 
     let settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
-        &EndpointRuntimeArgs::default().service("*=tcp://override.internal:8443".to_owned()),
+        &EndpointRuntimeArgs::default()
+            .service("*=tcp://override.internal:8443,name=default".to_owned()),
         &EndpointConfigResolutionDefaults { identity_key },
     )?;
 
@@ -374,7 +361,7 @@ fn cli_only_resolution_rejects_ip_literal_relay_addresses() -> Result<(), Box<dy
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::None,
         &EndpointRuntimeArgs::default()
-            .service("*=tcp://backend.internal:443".to_owned())
+            .service("*=tcp://backend.internal:443,name=default".to_owned())
             .flag("relays", "127.0.0.1:443"),
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -407,6 +394,7 @@ relays = ["tunnel.example.test"]
 ca-file = "missing-in-toml.pem"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://backend.internal:443"
 "#,
@@ -440,7 +428,7 @@ fn acme_switch_enables_default_acme_and_keeps_a_configured_acme_table() -> Resul
     let defaults = EndpointConfigResolutionDefaults { identity_key };
     let runtime = |acme| {
         let runtime = EndpointRuntimeArgs::default()
-            .service("*=tcp://localhost:8443".to_owned())
+            .service("*=tcp://localhost:8443,name=default".to_owned())
             .flag("relays", "tunnel.example.test");
         if acme {
             runtime.flag("acme", "true")
@@ -534,8 +522,8 @@ fn hostnames(service: &runewarp::ServiceConfig) -> Vec<String> {
 fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<dyn Error>> {
     let settings = resolve_service_flags(
         &[
-            "jellyfin.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate",
-            "NAS.example.test,files.example.test=tcp://nas.internal:5001,visitor-tcp-proxy-protocol=v2",
+            "jellyfin.example.test=tcp://127.0.0.1:8096,name=jellyfin,visitor-tls=terminate",
+            "NAS.example.test,files.example.test=tcp://nas.internal:5001,name=nas,visitor-tcp-proxy-protocol=v2",
         ],
         true,
     )?;
@@ -561,7 +549,7 @@ fn service_flags_create_terminate_and_passthrough_services() -> Result<(), Box<d
 
 #[test]
 fn service_flag_star_is_the_passthrough_catch_all() -> Result<(), Box<dyn Error>> {
-    let settings = resolve_service_flags(&["*=tcp://127.0.0.1:8443"], false)?;
+    let settings = resolve_service_flags(&["*=tcp://127.0.0.1:8443,name=default"], false)?;
     assert_eq!(settings.services.len(), 1);
     assert_eq!(settings.services[0].public_hostnames, None);
     assert_eq!(settings.services[0].tls_mode, EndpointTlsMode::Passthrough);
@@ -593,8 +581,8 @@ fn service_flag_star_is_the_passthrough_catch_all() -> Result<(), Box<dyn Error>
 
     let settings = resolve_service_flags(
         &[
-            "*=tcp://127.0.0.1:8443",
-            "app.example.test=tcp://127.0.0.1:9443",
+            "*=tcp://127.0.0.1:8443,name=default",
+            "app.example.test=tcp://127.0.0.1:9443,name=app",
         ],
         false,
     )?;
@@ -603,18 +591,21 @@ fn service_flag_star_is_the_passthrough_catch_all() -> Result<(), Box<dyn Error>
 
     let error = resolve_service_flags(
         &[
-            "*=tcp://127.0.0.1:8443",
-            "app.example.test=tcp://127.0.0.1:9443",
-            "*=tcp://127.0.0.1:7443",
+            "*=tcp://127.0.0.1:8443,name=default",
+            "app.example.test=tcp://127.0.0.1:9443,name=app",
+            "*=tcp://127.0.0.1:7443,name=other",
         ],
         false,
     )
     .unwrap_err();
     assert!(
-        error.contains("--service \"*=tcp://127.0.0.1:7443\": `*` makes a second Catch-all Service; only one Service may use `*`"),
+        error.contains("--service \"*=tcp://127.0.0.1:7443,name=other\": `*` makes a second Catch-all Service; only one Service may use `*`"),
         "{error}"
     );
-    assert!(!error.contains("\"*=tcp://127.0.0.1:8443\""), "{error}");
+    assert!(
+        !error.contains("\"*=tcp://127.0.0.1:8443,name=default\""),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -622,9 +613,9 @@ fn service_flag_star_is_the_passthrough_catch_all() -> Result<(), Box<dyn Error>
 fn service_flag_visitor_tls_selects_the_tls_mode() -> Result<(), Box<dyn Error>> {
     let settings = resolve_service_flags(
         &[
-            "app.example.test=tcp://127.0.0.1:8443",
-            "api.example.test=tcp://127.0.0.1:9443,visitor-tls=passthrough",
-            "web.example.test=tcp://127.0.0.1:8080,visitor-tls=terminate",
+            "app.example.test=tcp://127.0.0.1:8443,name=app",
+            "api.example.test=tcp://127.0.0.1:9443,name=api,visitor-tls=passthrough",
+            "web.example.test=tcp://127.0.0.1:8080,name=web,visitor-tls=terminate",
         ],
         true,
     )?;
@@ -643,7 +634,7 @@ fn service_flag_visitor_tls_selects_the_tls_mode() -> Result<(), Box<dyn Error>>
     );
 
     let error = resolve_service_flags(
-        &["app.example.test=tcp://127.0.0.1:8443,visitor-tls=off"],
+        &["app.example.test=tcp://127.0.0.1:8443,name=app,visitor-tls=off"],
         true,
     )
     .unwrap_err();
@@ -657,22 +648,22 @@ fn service_flag_visitor_tls_selects_the_tls_mode() -> Result<(), Box<dyn Error>>
 #[test]
 fn service_flag_terminate_needs_certificate_files_or_acme() -> Result<(), Box<dyn Error>> {
     let error = resolve_service_flags(
-        &["app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate"],
+        &["app.example.test=tcp://127.0.0.1:8096,name=app,visitor-tls=terminate"],
         false,
     )
     .unwrap_err();
     assert!(
-        error.contains("--service \"app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate\": needs a certificate: set its cert-file and key-file, or enable ACME with [acme] or --acme to issue one"),
+        error.contains("--service \"app.example.test=tcp://127.0.0.1:8096,name=app,visitor-tls=terminate\": needs a certificate: set its cert-file and key-file, or enable ACME with [acme] or --acme to issue one"),
         "{error}"
     );
 
     let error = resolve_service_flags(
-        &["*.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate"],
+        &["*.example.test=tcp://127.0.0.1:8096,name=wild,visitor-tls=terminate"],
         true,
     )
     .unwrap_err();
     assert!(
-        error.contains("--service \"*.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate\": a wildcard in visitor-hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only"),
+        error.contains("--service \"*.example.test=tcp://127.0.0.1:8096,name=wild,visitor-tls=terminate\": a wildcard in visitor-hostnames needs its own cert-file and key-file; Endpoint ACME issues exact hostnames only"),
         "{error}"
     );
     Ok(())
@@ -689,7 +680,7 @@ fn service_flag_certificate_paths_resolve_against_the_working_directory()
     fs::write(&key_file, cert.signing_key.serialize_pem())?;
 
     let item = format!(
-        "app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate,cert-file={},key-file={}",
+        "app.example.test=tcp://127.0.0.1:8096,name=app,visitor-tls=terminate,cert-file={},key-file={}",
         cert_file.display(),
         key_file.display()
     );
@@ -710,7 +701,7 @@ fn service_flag_certificate_paths_resolve_against_the_working_directory()
     let error = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(config_path),
         &EndpointRuntimeArgs::default().service(
-            "app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate,cert-file=app.crt,key-file=app.key".to_owned(),
+            "app.example.test=tcp://127.0.0.1:8096,name=app,visitor-tls=terminate,cert-file=app.crt,key-file=app.key".to_owned(),
         ),
         &EndpointConfigResolutionDefaults { identity_key },
     )
@@ -808,15 +799,15 @@ fn service_flag_compact_grammar_errors_name_the_flag_and_value() {
 fn service_flags_reject_duplicate_normalized_hostnames() {
     let error = resolve_service_flags(
         &[
-            "App.Example.Test=tcp://127.0.0.1:443",
-            "app.example.test.=tcp://127.0.0.1:444",
+            "App.Example.Test=tcp://127.0.0.1:443,name=app-1",
+            "app.example.test.=tcp://127.0.0.1:444,name=app-2",
         ],
         false,
     )
     .unwrap_err();
     assert!(
         error.contains(
-            "--service \"app.example.test.=tcp://127.0.0.1:444\": hostname app.example.test is already used by another Service"
+            "--service \"app.example.test.=tcp://127.0.0.1:444,name=app-2\": hostname app.example.test is already used by another Service"
         ),
         "{error}"
     );
@@ -829,7 +820,9 @@ fn service_flags_and_acme_work_in_managed_mode() -> Result<(), Box<dyn Error>> {
     write_identity_material(&identity_key)?;
     let runtime = |acme| {
         let runtime = EndpointRuntimeArgs::default()
-            .service("app.example.test=tcp://127.0.0.1:8096,visitor-tls=terminate".to_owned())
+            .service(
+                "app.example.test=tcp://127.0.0.1:8096,name=app,visitor-tls=terminate".to_owned(),
+            )
             .flag("control", "control.example.test");
         if acme {
             runtime.flag("acme", "true")

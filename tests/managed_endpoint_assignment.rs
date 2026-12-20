@@ -254,6 +254,7 @@ impl ManagedEndpointHarness {
             relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
             identity_key: identity_dir.join("endpoint.key"),
             services: vec![ServiceConfig {
+                name: "svc-0".to_owned(),
                 public_hostnames: None,
                 backend_address: backend_addr.to_string(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -1363,6 +1364,7 @@ ca-file = "combined-ca.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["{APP_HOSTNAME}"]
 backend = "tcp://{}"
 "#,

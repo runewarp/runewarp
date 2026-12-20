@@ -133,7 +133,7 @@ Passing any key flag or `--tunnel` before `cert` (`runewarp relay --hostname ...
 
 1. An explicit `-c` / `--config <PATH>` or `RUNEWARP_CONFIG` selects that file; a missing explicit path is an error.
 2. Otherwise, the default `config.toml` is selected when it exists.
-3. Otherwise, no config file is selected and `runewarp run` starts from flags and the environment alone, which need `relays` or `control` (from `--relays`/`RUNEWARP_RELAYS` or `--control`/`RUNEWARP_CONTROL`) and at least one `--service` or `RUNEWARP_SERVICES` item.
+3. Otherwise, no config file is selected and `runewarp run` starts from flags and the environment alone, which need `relays` or `control` (from `--relays`/`RUNEWARP_RELAYS` or `--control`/`RUNEWARP_CONTROL`). Without `--service`, `--forward`, `RUNEWARP_SERVICES`, or `RUNEWARP_FORWARDS`, it starts idle with a warning.
 
 [Key flags and `RUNEWARP_*` variables](#flags-and-environment-variables) apply on top of a selected file, and the same way without one. `--service` is repeatable; each value is one Service in the [compact grammar](usage.md#services-from-flags). `--service` items, or else `RUNEWARP_SERVICES` items, remove every `[[service]]` from the selected file before any check, so the file's Services are never validated, and startup logs `endpoint config: --service replaces the config file's service list` (or names `RUNEWARP_SERVICES`) when the file had any. Their `cert-file` and `key-file` paths resolve relative to the current working directory.
 
@@ -240,10 +240,12 @@ relays = ["relay.example.com"]
 ca-file = "/etc/runewarp/relay.crt"
 
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.com", "api.example.com"]
 backend = "tcp://localhost:8443"
 
 [[service]]
+name = "admin"
 visitor-hostnames = ["admin.example.com"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -258,6 +260,7 @@ relays = ["relay-a.example.com", "relay-b.example.com"]
 ca-file = "/etc/runewarp/relay-ca.crt"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 ```
@@ -270,6 +273,7 @@ At most one `[[service]]` block may set `visitor-hostnames = ["*"]`, and it must
 control = "control.example.com"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 ```
@@ -337,7 +341,7 @@ Each Visitor listener requests a listen backlog of 4,096 connections waiting for
 | `[acme]` | `--acme` / `--no-acme` | `RUNEWARP_ACME` | no | Issues Service certificates with ACME for every Terminate-mode `[[service]]` without its own `cert-file` and `key-file`. All keys are optional; see [ACME](#acme-acme). With no Service needing it, startup logs a warning. |
 | `service[].visitor-hostnames` | `--service` item | `RUNEWARP_SERVICES` item | unless `allow-peers` is set | Non-empty array of **Public hostnames** accepted by this Service, each exact or a [wildcard](#wildcard-public-hostnames), or `["*"]` for the Catch-all Service. `"*"` must be the only entry, at most one Service may use it, and it can't use `visitor-tls = "terminate"`. Entries are unique across all `[[service]]` blocks after normalization; an exact entry may sit under any wildcard and wins. |
 | `service[].backend` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | **Service target**: one URL or a list with at most one `tcp://HOST:PORT` and one `udp://HOST:PORT`. It names only the transport; `visitor-tls` sets the mode. HOST is a hostname or IP literal (IPv6 in brackets, such as `[::1]`); PORT is 1 to 65535. Visitor hostnames need a `tcp://` entry, and `udp://` needs `allow-peers`. `run --service` and `RUNEWARP_SERVICES` replace every `[[service]]`. |
-| `service[].name` | `--service` item | `RUNEWARP_SERVICES` item | with `allow-peers` | **Service name** that Peers use, such as `ssh`: 1 to 63 lowercase ASCII letters, digits or interior hyphens, unique within this Endpoint. Required exactly when `allow-peers` is set, even to `[]`. |
+| `service[].name` | `--service` item | `RUNEWARP_SERVICES` item | yes, per `[[service]]` | **Service name**, such as `web` or `ssh`: 1 to 63 lowercase ASCII letters, digits or interior hyphens, unique within this Endpoint across all Services (including the Catch-all Service). Required regardless of whether the Service serves Visitors, Peers or both. Peers also use it to select the Service. |
 | `service[].allow-peers` | `--service` item | `RUNEWARP_SERVICES` item | unless `visitor-hostnames` is set | Callers this Service admits: identity fingerprints or local `[peers]` names, or `["*"]` alone for every caller the Relay admits. `[]` denies everyone; omission disables peer access. Checked on every flow, independently of the Relay's `tunnel[].allow-peers`. |
 | `service[].visitor-tls` | `--service` item | `RUNEWARP_SERVICES` item | no | **TLS mode**. `"passthrough"` (the default) is TLS passthrough: the backend receives the Visitor's TLS and terminates it. `"terminate"` is Terminate mode: the Endpoint terminates TLS and the backend receives plaintext TCP, with no HTTP forwarding headers; it needs named `visitor-hostnames` and a certificate from `cert-file`/`key-file` or `[acme]`. |
 | `service[].cert-file` | `--service` item | `RUNEWARP_SERVICES` item | terminate without `[acme]`, or wildcard terminate | Path to the Service certificate PEM file. Must be paired with `service[].key-file`. Allowed only with `visitor-tls = "terminate"`. A Service with its own files uses them, even when `[acme]` is set. Required on a Terminate-mode `[[service]]` when `[acme]` is absent or when its `visitor-hostnames` include a wildcard. No default path. |
@@ -506,7 +510,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - Every key or table outside `config.toml`'s or `relay.toml`'s flat schema fails strict unknown-field validation (including legacy `[client]`, `[server]`, and cross-role keys). Legacy `[control]` tables fail TOML type validation because `control` expects a string.
 - Managed mode is active when an effective `control` address is present (from TOML or `--control`).
 - In `relay.toml` Managed mode, `[[tunnel]]` is forbidden and a valid `identity-key` (or its XDG default) is required. In Static mode, `identity-key` is rejected and at least one `[[tunnel]]`, `--tunnel` or `RUNEWARP_RELAY_TUNNELS` item is required.
-- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relays`, `--control`). Static `run` and `connect` require 1 to 256 distinct Relay addresses, and `run` needs at least one Service or Forward from `[[service]]`, `[[forward]]`, `--service`, `--forward`, `RUNEWARP_SERVICES` or `RUNEWARP_FORWARDS`.
+- In `config.toml`, `relays` and `control` are mutually exclusive across TOML and CLI overrides (`--relays`, `--control`). Static `run` and `connect` require 1 to 256 distinct Relay addresses. An Endpoint with no Services and no Forwards is valid and logs a warning (`no Services or Forwards are configured; Endpoint is idle`). The effective Service list is bounded at 256 entries after `--service` or `RUNEWARP_SERVICES` replacement.
 - `identity-key` must name a readable, valid ECDSA P-256 PKCS#8 key.
 - In `relay.toml`, `hostname` is required unless `--hostname` or `RUNEWARP_RELAY_HOSTNAME` supplies it.
 - In `relay.toml`, `[acme]` is mutually exclusive with `cert-file` and `key-file`; without `[acme]`, `cert-file` and `key-file` default to `$XDG_DATA_HOME/runewarp/{relay.crt,relay.key}` and must exist, match, and cover `hostname`.
@@ -522,7 +526,7 @@ What an applied reload does to live Visitor streams and Tunnel connections is de
 - `service[].visitor-tcp-proxy-protocol`, when present, must be `"v2"`, and cannot be combined with `allow-peers`. The retired `proxy-protocol` key is an unknown field.
 - A `[[tunnel]]` needs `visitor-hostnames`, `allow-peers` or both, and a `[[service]]` likewise. A Tunnel or Service without `visitor-hostnames` rejects Visitor-only keys (`http-redirect`, `visitor-networks`; `visitor-tls`, `cert-file`, `key-file`).
 - `allow-peers` entries on a Tunnel must be identity fingerprints. On a Service they may also be local `[peers]` names, or `"*"` as the only entry; an unknown name is an error.
-- `[peers]` names and Service names are 1 to 63 lowercase ASCII letters, digits or interior hyphens; peer names must not start with `rw1`. Service names are unique within an Endpoint.
+- `[peers]` names and Service names are 1 to 63 lowercase ASCII letters, digits or interior hyphens; peer names must not start with `rw1`. Every Service (including the Catch-all Service, Visitor-only Services, Peer-only Services, and dual-audience Services) requires a unique name independent of `allow-peers`. Missing names fail with their location and a remedy (`set name = "<name>"` in `config.toml`, or `add ,name=<name>` in `--service` / `RUNEWARP_SERVICES`).
 - Two Forwards may not listen on the same transport and address.
 - `service[].backend` and the `--service` and `RUNEWARP_SERVICES` target must be `tcp://HOST:PORT`, or a list of at most one `tcp://` and one `udp://` URL. `udp://` needs `allow-peers`, and Visitor hostnames need `tcp://`; `http://` and `https://` are rejected with a hint to use `tcp://` and, for a plain-HTTP app, `visitor-tls = "terminate"`; other schemes (including `tls://`, `quic://` and `dtls://`), port `0`, an unbracketed IPv6 address, and two URLs of one transport are rejected. A target without a scheme fails with a hint to write `tcp://HOST:PORT`.
 - `service[].visitor-tls`, when present, must be `"passthrough"` or `"terminate"`.

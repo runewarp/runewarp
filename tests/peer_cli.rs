@@ -395,7 +395,7 @@ async fn connect_carries_one_connection_on_stdio_and_reads_no_daemon_settings() 
     let held = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let held = held.local_addr().unwrap();
     let site = pair.laptop_site(&format!(
-        "metrics-listeners = [\"{held}\"]\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:1\"\n\n[[forward]]\nlisten = \"tcp://{held}\"\ntarget = \"home/echo\"\n"
+        "metrics-listeners = [\"{held}\"]\n\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://127.0.0.1:1\"\n\n[[forward]]\nlisten = \"tcp://{held}\"\ntarget = \"home/echo\"\n"
     ));
     let output = site
         .connect(
@@ -1190,7 +1190,7 @@ async fn relay_host_and_caller_processes_carry_private_flows_beside_visitors() {
     );
     let hosting = |allow: &str| {
         format!(
-            "{root}[[service]]\nname = \"game\"\nbackend = [\"tcp://{tcp}\", \"udp://{udp}\"]\nallow-peers = [{allow}]\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{named}\"\nvisitor-tcp-proxy-protocol = \"v2\"\n[peers]\nlaptop = \"{}\"\n",
+            "{root}[[service]]\nname = \"game\"\nbackend = [\"tcp://{tcp}\", \"udp://{udp}\"]\nallow-peers = [{allow}]\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{named}\"\nvisitor-tcp-proxy-protocol = \"v2\"\n[peers]\nlaptop = \"{}\"\n",
             laptop.endpoint_identity
         )
     };

@@ -36,6 +36,7 @@ identity-key = "endpoint-identity/identity.key"
 email = "admin@example.test"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"

@@ -676,7 +676,7 @@ fn visitor_burst_attribution() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(
         &config_path,
         format!(
-            "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_address}\"\n",
+            "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_address}\"\n",
             tunnel.port()
         ),
     )?;

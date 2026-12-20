@@ -225,6 +225,15 @@ impl EndpointConfigReloader {
             acme_hostnames_added,
             acme_hostnames_removed: acme_removed.len(),
         });
+        if self.running.services.is_empty()
+            && self.running.peers.services.is_empty()
+            && self.running.peers.forwards.is_empty()
+        {
+            runtime_log::warning(
+                "endpoint config",
+                crate::config::peers::IDLE_ENDPOINT_WARNING,
+            );
+        }
         Some(self.count(ConfigReloadOutcome::Applied))
     }
 
@@ -385,9 +394,11 @@ identity-key = "identity.key"
     }
 
     fn passthrough(hostname: &str, port: u16) -> String {
+        let name = hostname.split('.').next().unwrap_or("app");
         format!(
             r#"
 [[service]]
+name = "{name}"
 visitor-hostnames = ["{hostname}"]
 backend = "tcp://127.0.0.1:{port}"
 "#
@@ -396,6 +407,7 @@ backend = "tcp://127.0.0.1:{port}"
 
     const TERMINATE: &str = r#"
 [[service]]
+name = "secure"
 visitor-hostnames = ["secure.example.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -412,9 +424,11 @@ state-dir = "acme"
 
     /// A Terminate-mode Service without its own files, so Endpoint ACME issues for it.
     fn acme_issued(hostname: &str) -> String {
+        let name = hostname.split('.').next().unwrap_or("acme");
         format!(
             r#"
 [[service]]
+name = "{name}"
 visitor-hostnames = ["{hostname}"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -582,6 +596,7 @@ visitor-tls = "terminate"
 
     const CATCH_ALL: &str = r#"
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:6443"
 "#;
@@ -629,7 +644,9 @@ backend = "tcp://127.0.0.1:6443"
         fixture.edit(&format!(
             "{CATCH_ALL}{}{}",
             passthrough("app.example.test", 8443),
-            CATCH_ALL.replace("6443", "5443")
+            CATCH_ALL
+                .replace("default", "default-2")
+                .replace("6443", "5443")
         ));
 
         assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Rejected));
@@ -1071,6 +1088,161 @@ identity-key = "identity.key"
             for secret in forbidden {
                 assert!(!logged.contains(secret), "leaked {secret:?} in: {logged}");
             }
+        }
+    }
+
+    /// Offline Static and Managed fixtures exercising named Visitor-only Services, named
+    /// Catch-all, duplicate and missing name rejections, idle startup, and removing the last
+    /// Service at the public `EndpointConfigSource` / `EndpointInstancePrep` / reload seams.
+    /// Does not dial live Relays or Control.
+    #[tokio::test]
+    async fn offline_static_and_managed_fixtures_enforce_named_services_and_idle_last_removal() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Writer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+            type Writer = Writer;
+            fn make_writer(&'a self) -> Self::Writer {
+                Writer(self.0.clone())
+            }
+        }
+
+        let initial_services = format!("{}{CATCH_ALL}", passthrough("app.example.test", 8443));
+        for is_managed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            crate::init_identity_key(&directory.path().join("identity.key")).unwrap();
+            let config_path = directory.path().join("config.toml");
+            let render = |services: &str| {
+                let root = if is_managed {
+                    r#"control = "control.example.test""#
+                } else {
+                    r#"relays = ["tunnel.example.test"]"#
+                };
+                format!("{root}\nidentity-key = \"identity.key\"\n{services}\n")
+            };
+
+            // Idle startup is valid with a warning in both Static and Managed modes.
+            fs::write(&config_path, render("")).unwrap();
+            let idle_source = EndpointConfigSource::from_cli(
+                Some(config_path.clone()),
+                EndpointRuntimeArgs::default(),
+            )
+            .unwrap();
+            let idle_config = idle_source.resolve().unwrap();
+            assert_eq!(
+                idle_config.peers.warnings,
+                [crate::config::peers::IDLE_ENDPOINT_WARNING]
+            );
+            let _idle_instance = EndpointInstancePrep::prepare(&idle_config).await.unwrap();
+
+            // Start with a Visitor-only named Service and a named Catch-all.
+            fs::write(&config_path, render(&initial_services)).unwrap();
+            let source = EndpointConfigSource::from_cli(
+                Some(config_path.clone()),
+                EndpointRuntimeArgs::default(),
+            )
+            .unwrap();
+            let running = source.resolve().unwrap();
+            assert_eq!(running.services.len(), 2);
+            assert_eq!(running.services[0].name, "app");
+            assert_eq!(running.services[1].name, "default");
+            assert!(running.peers.services.is_empty());
+
+            let instance = EndpointInstancePrep::prepare(&running).await.unwrap();
+            let mut reloader = instance.config_reloader(source, running);
+            let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+            let services = instance.live_services();
+            let app = PublicHostname::try_from("app.example.test").unwrap();
+            let other = PublicHostname::try_from("other.example.test").unwrap();
+            assert_eq!(
+                services
+                    .load()
+                    .select(&app)
+                    .map(|s| s.backend_address.as_str()),
+                Some("127.0.0.1:8443")
+            );
+            assert_eq!(
+                services
+                    .load()
+                    .select(&other)
+                    .map(|s| s.backend_address.as_str()),
+                Some("127.0.0.1:6443")
+            );
+
+            // Duplicate name reload is rejected whole and leaves the active snapshot intact.
+            fs::write(
+                &config_path,
+                render(&format!(
+                    "{}{}",
+                    passthrough("app.example.test", 9443),
+                    CATCH_ALL.replace("default", "app")
+                )),
+            )
+            .unwrap();
+            assert_eq!(
+                reloader.reload(&shutdown).await,
+                Some(ConfigReloadOutcome::Rejected)
+            );
+            assert_eq!(
+                services
+                    .load()
+                    .select(&app)
+                    .map(|s| s.backend_address.as_str()),
+                Some("127.0.0.1:8443")
+            );
+
+            // Missing name reload is rejected whole and leaves the active snapshot intact.
+            fs::write(
+                &config_path,
+                render("[[service]]\nvisitor-hostnames = [\"app.example.test\"]\nbackend = \"tcp://127.0.0.1:9443\"\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                reloader.reload(&shutdown).await,
+                Some(ConfigReloadOutcome::Rejected)
+            );
+            assert_eq!(
+                services
+                    .load()
+                    .select(&app)
+                    .map(|s| s.backend_address.as_str()),
+                Some("127.0.0.1:8443")
+            );
+
+            // Removing the last Service leaves LiveServices empty and emits the idle warning.
+            fs::write(&config_path, render("")).unwrap();
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(buffer.clone())
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            assert_eq!(
+                reloader.reload(&shutdown).with_subscriber(subscriber).await,
+                Some(ConfigReloadOutcome::Applied)
+            );
+            assert!(services.load().select(&app).is_none());
+            assert!(services.load().select(&other).is_none());
+            let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                logged.contains(crate::config::peers::IDLE_ENDPOINT_WARNING),
+                "expected idle warning on last removal, got: {logged}"
+            );
         }
     }
 }

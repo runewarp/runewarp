@@ -186,16 +186,12 @@ pub(crate) fn prepare_selected_endpoint_config(
 
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
-    let missing_services = layer.missing(services.is_some());
-    if path.is_none() && (missing_dialing || missing_services.is_some()) {
+    if path.is_none() && missing_dialing {
         let mut messages = applied.messages;
-        if missing_dialing {
-            messages.push(
-                "--relays or --control (or RUNEWARP_RELAYS or RUNEWARP_CONTROL) is required when no endpoint config is selected"
-                    .to_owned(),
-            );
-        }
-        messages.extend(missing_services.map(str::to_owned));
+        messages.push(
+            "--relays or --control (or RUNEWARP_RELAYS or RUNEWARP_CONTROL) is required when no endpoint config is selected"
+                .to_owned(),
+        );
         return Err(EndpointConfigResolutionError::Validation {
             path: None,
             messages,

@@ -231,7 +231,7 @@ mod tests {
         std::fs::write(
             &ep_cfg_path,
             format!(
-                "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_addr}\"\n",
+                "relays = [\"localhost:{}\"]\nca-file = \"cert/relay.crt\"\nidentity-key = \"identity.key\"\n\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_addr}\"\n",
                 tunnel_addr.port()
             ),
         )?;

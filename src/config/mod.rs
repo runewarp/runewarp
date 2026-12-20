@@ -223,8 +223,11 @@ pub struct ServiceCertificateFiles {
     pub key_file: PathBuf,
 }
 
+pub(crate) const MAX_ENDPOINT_SERVICES: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceConfig {
+    pub name: String,
     pub public_hostnames: Option<Vec<PublicHostnamePattern>>,
     pub backend_address: String,
     pub tls_mode: EndpointTlsMode,
@@ -895,7 +898,6 @@ pub(crate) fn validate_prepared_endpoint_config(
         ca_file,
         identity_key,
         services,
-        services_from_items,
         mut overrides,
         override_sources,
         identity_key_defaulted,
@@ -981,7 +983,6 @@ pub(crate) fn validate_prepared_endpoint_config(
         validate_identity_key_file("identity-key", path, &mut messages).is_some()
     });
 
-    let service_count = services.len();
     let catch_all_services = services
         .iter()
         .filter(
@@ -989,22 +990,9 @@ pub(crate) fn validate_prepared_endpoint_config(
         )
         .map(|service| service.item_label.clone())
         .collect::<Vec<_>>();
-    // Malformed `--service` or `RUNEWARP_SERVICES` items already reported their own errors.
-    let needs_service = service_count == 0 && !services_from_items;
-    let needs_service = needs_service && prepared_peers.is_none();
-    if needs_service {
-        messages.push("at least one [[service]] entry is required".to_owned());
-    }
     let (services, peers) = match prepared_peers {
-        Some(prepared) => peers::validate(
-            prepared,
-            services,
-            services_from_items,
-            managed,
-            error_detail,
-            &mut messages,
-        ),
-        None => (services, peers::EndpointPeers::default()),
+        Some(prepared) => peers::validate(prepared, services, managed, error_detail, &mut messages),
+        None => peers::validate_visitor_services_only(services, error_detail, &mut messages),
     };
     let validated_services = services
         .into_iter()
@@ -1622,11 +1610,15 @@ fn validate_prepared_endpoint_service(
         (None, None) => {}
     }
 
-    let settings = match (target, tls_mode, proxy_protocol) {
-        (Some(backend_address), Some(tls_mode), Some(proxy_protocol))
+    let valid_name = raw
+        .name
+        .filter(|name| crate::endpoint::peer::valid_name(name));
+    let settings = match (valid_name, target, tls_mode, proxy_protocol) {
+        (Some(name), Some(backend_address), Some(tls_mode), Some(proxy_protocol))
             if public_hostnames.is_valid && cert_valid =>
         {
             Some(ServiceConfig {
+                name,
                 public_hostnames: public_hostnames.values.clone(),
                 backend_address,
                 tls_mode,

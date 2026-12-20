@@ -577,6 +577,7 @@ mod tests {
             relay_trust: crate::RelayTrust::CaFile(tempdir.path().join("relay-ca.pem")),
             identity_key: tempdir.path().join("endpoint.key"),
             services: vec![ServiceConfig {
+                name: "svc-0".to_owned(),
                 public_hostnames: None,
                 backend_address: backend_address.to_string(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -730,7 +731,7 @@ mod capacity_tests {
             } else {
                 "relays = [\"relay.example.test\"]\n"
             };
-            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"endpoint.key\"\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n")).expect("config");
+            std::fs::write(&path, format!("{admission}max-visitor-streams = 512\nidentity-key = \"endpoint.key\"\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n")).expect("config");
             let settings = crate::load_endpoint_config(&path).expect("valid settings");
             let runtime =
                 EndpointRuntime::prepare(&settings, "127.0.0.1:0".parse().expect("address"))
@@ -776,7 +777,7 @@ mod metrics_listener_tests {
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            "relays = [\"relay.example.test\"]\nidentity-key = \"endpoint.key\"\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n",
+            "relays = [\"relay.example.test\"]\nidentity-key = \"endpoint.key\"\n[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n",
         )
         .expect("config");
         let mut settings = crate::load_endpoint_config(&path).expect("valid settings");

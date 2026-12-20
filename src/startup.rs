@@ -490,14 +490,6 @@ impl EndpointInstancePrep {
         config: &EndpointConfig,
         stream_limits: crate::endpoint::EndpointStreamLimits,
     ) -> Result<Arc<Self>, EndpointStartupError> {
-        if config.services.is_empty()
-            && config.peers.services.is_empty()
-            && config.peers.forwards.is_empty()
-        {
-            return Err(EndpointStartupError::InvalidSettings(
-                "endpoint config must include at least one Service or Forward".to_owned(),
-            ));
-        }
         let services = validate_services(&config.services)
             .map_err(|error| EndpointStartupError::InvalidSettings(error.to_string()))?;
         prepare_endpoint_acme_state_dir(config)?;
@@ -1692,6 +1684,7 @@ mod tests {
     fn acme_terminating_hostnames_only_includes_terminate_mode_services() {
         let services = vec![
             ServiceConfig {
+                name: "svc-0".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1699,6 +1692,7 @@ mod tests {
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-1".to_owned(),
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -1718,6 +1712,7 @@ mod tests {
     #[test]
     fn acme_terminating_hostnames_skips_catch_all_service() {
         let services = vec![ServiceConfig {
+            name: "svc-2".to_owned(),
             public_hostnames: None, // catch-all has no explicit hostnames
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -1740,6 +1735,7 @@ mod tests {
     fn acme_terminating_hostnames_deduplicates_across_services() {
         let services = vec![
             ServiceConfig {
+                name: "svc-3".to_owned(),
                 public_hostnames: Some(vec![
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
@@ -1750,6 +1746,7 @@ mod tests {
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-4".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -1773,6 +1770,7 @@ mod tests {
     fn acme_terminating_hostnames_empty_when_no_terminate_services() {
         let services = vec![
             ServiceConfig {
+                name: "svc-5".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "localhost:80".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -1780,6 +1778,7 @@ mod tests {
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-6".to_owned(),
                 public_hostnames: Some(vec![public_hostname("api.example.test").into()]),
                 backend_address: "localhost:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -1920,6 +1919,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-7".to_owned(),
                 public_hostnames: Some(vec![
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
@@ -1994,6 +1994,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-8".to_owned(),
                 public_hostnames: Some(vec![
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
@@ -2164,6 +2165,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-9".to_owned(),
                 public_hostnames: Some(vec![
                     public_hostname("app.example.test").into(),
                     public_hostname("api.example.test").into(),
@@ -2213,6 +2215,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-10".to_owned(),
                 public_hostnames: Some(vec![public_hostname(hostname).into()]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -2323,6 +2326,7 @@ mod tests {
         fs::write(&key_file, own.signing_key.serialize_pem()).unwrap();
         let mut settings = acme_endpoint_settings(&tempdir, "issued.example.test");
         settings.services.push(ServiceConfig {
+            name: "svc-11".to_owned(),
             public_hostnames: Some(vec![public_hostname("own.example.test").into()]),
             backend_address: "127.0.0.1:8081".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -2382,6 +2386,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key,
             services: vec![ServiceConfig {
+                name: "svc-12".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -2564,6 +2569,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: tempdir.path().join("endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-13".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Terminate,
@@ -2696,6 +2702,7 @@ mod tests {
             relay_trust: crate::RelayTrust::System,
             identity_key: PathBuf::from("/tmp/unused-endpoint-identity"),
             services: vec![ServiceConfig {
+                name: "svc-14".to_owned(),
                 public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
                 backend_address: "127.0.0.1:8080".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,

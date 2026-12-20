@@ -140,6 +140,9 @@ pub(crate) fn load_service_certificate(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EndpointServiceValidationError {
+    TooManyServices(usize),
+    InvalidServiceName,
+    DuplicateServiceName(String),
     MultipleCatchAllServices,
     TerminatingCatchAll,
     EmptyPublicHostnameList,
@@ -150,6 +153,18 @@ pub(crate) enum EndpointServiceValidationError {
 impl fmt::Display for EndpointServiceValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::TooManyServices(count) => write!(
+                formatter,
+                "at most {} Services may be configured (found {count})",
+                crate::config::MAX_ENDPOINT_SERVICES
+            ),
+            Self::InvalidServiceName => {
+                formatter.write_str(crate::endpoint::peer::INVALID_SERVICE_NAME)
+            }
+            Self::DuplicateServiceName(name) => write!(
+                formatter,
+                "service[].name `{name}` is used by another Service"
+            ),
             Self::MultipleCatchAllServices => formatter.write_str(
                 "service[].visitor-hostnames = [\"*\"] may appear on at most one service, the Catch-all Service",
             ),
@@ -188,11 +203,25 @@ fn needs_wildcard_acme_certificate(service: &ServiceConfig) -> bool {
 pub(crate) fn validate_services(
     services: &[ServiceConfig],
 ) -> Result<Vec<ServiceConfig>, EndpointServiceValidationError> {
+    if services.len() > crate::config::MAX_ENDPOINT_SERVICES {
+        return Err(EndpointServiceValidationError::TooManyServices(
+            services.len(),
+        ));
+    }
     let mut has_catch_all = false;
+    let mut seen_names = std::collections::HashSet::with_capacity(services.len());
     let mut seen_hostnames = PublicHostnameMap::default();
     let mut validated_services = Vec::with_capacity(services.len());
 
     for service in services {
+        if !crate::endpoint::peer::valid_name(&service.name) {
+            return Err(EndpointServiceValidationError::InvalidServiceName);
+        }
+        if !seen_names.insert(service.name.as_str()) {
+            return Err(EndpointServiceValidationError::DuplicateServiceName(
+                service.name.clone(),
+            ));
+        }
         if needs_wildcard_acme_certificate(service) {
             return Err(EndpointServiceValidationError::TerminatingWildcardWithoutCertificate);
         }
@@ -220,6 +249,7 @@ pub(crate) fn validate_services(
         };
 
         validated_services.push(ServiceConfig {
+            name: service.name.clone(),
             public_hostnames,
             backend_address: service.backend_address.clone(),
             tls_mode: service.tls_mode.clone(),
@@ -248,7 +278,10 @@ mod tests {
     }
 
     fn service(hostnames: &[&str], backend: &str, tls_mode: EndpointTlsMode) -> ServiceConfig {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ServiceConfig {
+            name: format!("svc-{id}"),
             public_hostnames: Some(hostnames.iter().map(|hostname| pattern(hostname)).collect()),
             backend_address: backend.to_owned(),
             tls_mode,
@@ -258,7 +291,10 @@ mod tests {
     }
 
     fn catch_all(backend: &str) -> ServiceConfig {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ServiceConfig {
+            name: format!("catch-all-{id}"),
             public_hostnames: None,
             backend_address: backend.to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
@@ -417,6 +453,7 @@ mod tests {
     fn rejects_duplicate_hostnames_after_normalization() {
         let services = vec![
             ServiceConfig {
+                name: "svc-a".to_owned(),
                 public_hostnames: Some(vec![pattern("App.Example.Test.")]),
                 backend_address: "127.0.0.1:443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -424,6 +461,7 @@ mod tests {
                 certificate: None,
             },
             ServiceConfig {
+                name: "svc-b".to_owned(),
                 public_hostnames: Some(vec![pattern("app.example.test")]),
                 backend_address: "127.0.0.1:8443".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
@@ -475,6 +513,7 @@ mod tests {
     #[test]
     fn validation_preserves_proxy_protocol_emission() {
         let service = ServiceConfig {
+            name: "svc-proxy".to_owned(),
             public_hostnames: None,
             backend_address: "127.0.0.1:443".to_owned(),
             tls_mode: EndpointTlsMode::Passthrough,
@@ -485,6 +524,50 @@ mod tests {
         assert_eq!(
             validate_services(&[service]).unwrap()[0].proxy_protocol,
             Some(crate::ProxyProtocolVersion::V2)
+        );
+    }
+
+    #[test]
+    fn validation_enforces_unique_valid_names_and_256_limit() {
+        let mut bad = service(
+            &["a.example.test"],
+            "127.0.0.1:1",
+            EndpointTlsMode::Passthrough,
+        );
+        bad.name = "Bad_Name".to_owned();
+        assert_eq!(
+            validate_services(&[bad]).unwrap_err(),
+            EndpointServiceValidationError::InvalidServiceName
+        );
+
+        let a = service(
+            &["a.example.test"],
+            "127.0.0.1:1",
+            EndpointTlsMode::Passthrough,
+        );
+        let mut b = service(
+            &["b.example.test"],
+            "127.0.0.1:2",
+            EndpointTlsMode::Passthrough,
+        );
+        b.name = a.name.clone();
+        assert_eq!(
+            validate_services(&[a.clone(), b]).unwrap_err(),
+            EndpointServiceValidationError::DuplicateServiceName(a.name)
+        );
+
+        let many: Vec<_> = (0..257)
+            .map(|i| {
+                service(
+                    &[&format!("s{i}.example.test")],
+                    "127.0.0.1:1",
+                    EndpointTlsMode::Passthrough,
+                )
+            })
+            .collect();
+        assert_eq!(
+            validate_services(&many).unwrap_err(),
+            EndpointServiceValidationError::TooManyServices(257)
         );
     }
 }

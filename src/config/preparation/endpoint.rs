@@ -47,9 +47,6 @@ pub(crate) struct PreparedEndpointConfig {
     /// them once afterwards, so the files it checks are the files it serves.
     pub(crate) check_service_tls_material: bool,
     pub(crate) services: Vec<PreparedEndpointServiceConfig>,
-    /// Whether `services` came from `--service` or `RUNEWARP_SERVICES` items rather than the
-    /// config file.
-    pub(crate) services_from_items: bool,
     /// What flags and the environment changed, for startup logs.
     pub(crate) overrides: ConfigOverrideReport,
     /// Overridden keys and how to name their source in validation errors.
@@ -186,16 +183,12 @@ pub(crate) fn prepare_selected_endpoint_config(
 
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
-    let missing_services = layer.missing(services.is_some());
-    if path.is_none() && (missing_dialing || missing_services.is_some()) {
+    if path.is_none() && missing_dialing {
         let mut messages = applied.messages;
-        if missing_dialing {
-            messages.push(
-                "--relays or --control (or RUNEWARP_RELAYS or RUNEWARP_CONTROL) is required when no endpoint config is selected"
-                    .to_owned(),
-            );
-        }
-        messages.extend(missing_services.map(str::to_owned));
+        messages.push(
+            "--relays or --control (or RUNEWARP_RELAYS or RUNEWARP_CONTROL) is required when no endpoint config is selected"
+                .to_owned(),
+        );
         return Err(EndpointConfigResolutionError::Validation {
             path: None,
             messages,
@@ -230,7 +223,6 @@ fn apply_service_items(
     items: Vec<LabeledItem>,
     error_detail: ConfigErrorDetail,
 ) {
-    prepared.services_from_items = true;
     prepared.services = items
         .into_iter()
         .filter_map(
@@ -341,7 +333,6 @@ fn prepare_raw_endpoint_config_with_defaults(
             .into_iter()
             .map(|service| prepare_endpoint_service(service, &config_dir))
             .collect(),
-        services_from_items: false,
         overrides: ConfigOverrideReport::default(),
         override_sources: Vec::new(),
         acme_present,

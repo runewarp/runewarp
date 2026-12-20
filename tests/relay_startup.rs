@@ -206,6 +206,7 @@ relays = ["tunnel.example.test"]
 ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -664,6 +665,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -753,6 +755,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -845,6 +848,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-4"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -932,10 +936,12 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-5"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://{}"
 
 [[service]]
+name = "svc-6"
 visitor-hostnames = ["api.example.test"]
 backend = "tcp://{}"
 "#,
@@ -1027,6 +1033,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-7"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://{}"
 "#,
@@ -1128,6 +1135,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
+name = "svc-8"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1144,6 +1152,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
 [[service]]
+name = "svc-9"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1258,6 +1267,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
+name = "svc-10"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1274,6 +1284,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-app/endpoint.key"
 
 [[service]]
+name = "svc-11"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1290,6 +1301,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-api/endpoint.key"
 
 [[service]]
+name = "svc-12"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1435,6 +1447,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-one/endpoint.key"
 
 [[service]]
+name = "svc-13"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1451,6 +1464,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-two/endpoint.key"
 
 [[service]]
+name = "svc-14"
 visitor-hostnames = ["*"]
 backend = "tcp://{}"
 "#,
@@ -1563,6 +1577,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-15"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#

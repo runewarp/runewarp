@@ -152,6 +152,7 @@ directory-ca-file = "acme-ca.pem"
 state-dir = "state"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["{HOSTNAME}"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -202,6 +203,7 @@ identity-key = "identity.key"
 state-dir = "state"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["{HOSTNAME}"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -209,6 +211,7 @@ cert-file = "service.crt"
 key-file = "service.key"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["passthrough.example.test"]
 backend = "tcp://127.0.0.1:8443"
 "#
@@ -254,6 +257,7 @@ identity-key = "identity.key"
 state-dir = "state"
 
 [[service]]
+name = "svc-4"
 visitor-hostnames = ["own.example.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"
@@ -261,6 +265,7 @@ cert-file = "own.crt"
 key-file = "own.key"
 
 [[service]]
+name = "svc-5"
 visitor-hostnames = ["issued-a.example.test", "issued-b.example.test"]
 backend = "tcp://127.0.0.1:8081"
 visitor-tls = "terminate"
@@ -313,6 +318,7 @@ relays = ["tunnel.example.test"]
 identity-key = "identity.key"
 {acme}
 [[service]]
+name = "svc-6"
 visitor-hostnames = ["endpoint.pebble.test"]
 backend = "tcp://127.0.0.1:8080"
 visitor-tls = "terminate"

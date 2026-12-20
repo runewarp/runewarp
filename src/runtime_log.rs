@@ -2479,6 +2479,7 @@ mod tests {
     #[test]
     fn endpoint_services_log_each_target_and_tls_mode() {
         let service = |hostnames: Option<&[&str]>, port: u16, tls_mode| crate::ServiceConfig {
+            name: format!("svc-{port}"),
             public_hostnames: hostnames.map(|hostnames| {
                 hostnames
                     .iter()

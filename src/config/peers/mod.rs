@@ -25,9 +25,12 @@ use super::preparation::endpoint::{PreparedEndpointConfig, PreparedEndpointServi
 use super::preparation::relay::PreparedRelayTunnelConfig;
 use super::service_target::{ByTransport, parse_backends, parse_listens};
 use super::{
-    ConfigErrorDetail, ItemFields, LogLevel, RawUrls, ValidatedRelayTunnel, take_star,
-    validate_endpoint_identity_list, validate_prepared_relay_tunnel,
+    ConfigErrorDetail, ItemFields, LogLevel, MAX_ENDPOINT_SERVICES, RawUrls, ValidatedRelayTunnel,
+    take_star, validate_endpoint_identity_list, validate_prepared_relay_tunnel,
 };
+
+pub(crate) const IDLE_ENDPOINT_WARNING: &str =
+    "no Services or Forwards are configured; Endpoint is idle";
 use crate::EndpointIdentity;
 use crate::endpoint::peer::{
     INVALID_SERVICE_NAME, PeerName, ServiceConfig, TargetName, valid_alias, valid_name,
@@ -135,8 +138,6 @@ pub(crate) struct PreparedPeers {
     command: EndpointCommand,
     pins: BTreeMap<String, PreparedPin>,
     forwards: Vec<PreparedForward>,
-    /// Whether `forwards` came from items, whose own errors are already reported.
-    forwards_from_items: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -224,14 +225,6 @@ impl Layer {
         (runtime, layer)
     }
 
-    /// What a config without a file still lacks, given whether it has Services.
-    pub(super) fn missing(&self, has_services: bool) -> Option<&'static str> {
-        let hosts_or_listens = has_services || self.forwards.is_some();
-        (self.command == EndpointCommand::Run && !hosts_or_listens).then_some(
-            "--service or --forward (or RUNEWARP_SERVICES or RUNEWARP_FORWARDS) is required when no endpoint config is selected",
-        )
-    }
-
     /// Default stderr log level when neither file, environment nor flag sets `log-level`.
     pub(super) fn default_log_level(&self) -> LogLevel {
         match self.command {
@@ -247,7 +240,6 @@ impl Layer {
         pins: BTreeMap<String, String>,
         forwards: Vec<RawForwardConfig>,
     ) {
-        let forwards_from_items = self.forwards.is_some();
         let forwards = match self.forwards {
             Some(replacing) => {
                 replacing.record(&mut prepared.overrides);
@@ -276,7 +268,6 @@ impl Layer {
             command: self.command,
             pins,
             forwards,
-            forwards_from_items,
         });
         prepared
             .overrides
@@ -438,12 +429,97 @@ fn forward_item(
     }
 }
 
+/// Validates Service names, uniqueness and the 256 limit when loading without peer or CLI context.
+pub(super) fn validate_visitor_services_only(
+    services: Vec<PreparedEndpointServiceConfig>,
+    error_detail: ConfigErrorDetail,
+    messages: &mut Vec<String>,
+) -> (Vec<PreparedEndpointServiceConfig>, EndpointPeers) {
+    let mut peers = EndpointPeers::default();
+    check_service_count(&services, messages);
+    let mut names = HashSet::new();
+    for (index, service) in services.iter().enumerate() {
+        check_service_name(
+            index,
+            service.name.as_deref(),
+            service.item_label.as_deref(),
+            &mut names,
+            error_detail,
+            messages,
+        );
+    }
+    if services.is_empty() && messages.is_empty() {
+        peers.warnings.push(IDLE_ENDPOINT_WARNING.to_owned());
+    }
+    (services, peers)
+}
+
+fn check_service_count(services: &[PreparedEndpointServiceConfig], messages: &mut Vec<String>) {
+    if services.len() > MAX_ENDPOINT_SERVICES {
+        messages.push(format!(
+            "at most {MAX_ENDPOINT_SERVICES} Services may be configured (found {})",
+            services.len()
+        ));
+    }
+}
+
+fn check_service_name(
+    index: usize,
+    name: Option<&str>,
+    item_label: Option<&str>,
+    seen: &mut HashSet<String>,
+    error_detail: ConfigErrorDetail,
+    messages: &mut Vec<String>,
+) {
+    let position = index + 1;
+    let fields = ItemFields {
+        table: "service",
+        item_label,
+    };
+    let subject = match (item_label, error_detail) {
+        (Some(label), _) => format!("{label}: name"),
+        (None, ConfigErrorDetail::Detailed) => {
+            format!("Service {position} (service[{index}].name)")
+        }
+        (None, ConfigErrorDetail::Redacted) => format!("Service {position} name"),
+    };
+    let Some(name) = name else {
+        let remedy = match (item_label, error_detail) {
+            (Some(_), _) => "add ,name=<name>",
+            (None, ConfigErrorDetail::Detailed) => "set name = \"<name>\"",
+            (None, ConfigErrorDetail::Redacted) => "set name",
+        };
+        messages.push(format!(
+            "{subject} is required; {remedy} ({INVALID_SERVICE_NAME})"
+        ));
+        return;
+    };
+    if !valid_name(name) {
+        messages.push(format!("{subject} is invalid: {INVALID_SERVICE_NAME}"));
+        return;
+    }
+    if !seen.insert(name.to_owned()) {
+        let message = match error_detail {
+            ConfigErrorDetail::Detailed => {
+                format!(
+                    "{} `{name}` is used by another Service",
+                    fields.field("name")
+                )
+            }
+            ConfigErrorDetail::Redacted => match item_label {
+                Some(_) => format!("{} is used by another Service", fields.field("name")),
+                None => format!("Service {position} name is used by another Service"),
+            },
+        };
+        messages.push(message);
+    }
+}
+
 /// Validates everything peers add. Returns the Services left for Visitors, by their TCP backend,
 /// for the ordinary checks.
 pub(super) fn validate(
     prepared: PreparedPeers,
     services: Vec<PreparedEndpointServiceConfig>,
-    services_from_items: bool,
     managed: bool,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
@@ -452,7 +528,6 @@ pub(super) fn validate(
         command,
         pins,
         forwards,
-        forwards_from_items,
     } = prepared;
     let known: HashSet<String> = pins.keys().cloned().collect();
     let mut peers = EndpointPeers {
@@ -485,38 +560,24 @@ pub(super) fn validate(
         }
         return (Vec::new(), peers);
     }
-    let from_items = services_from_items || forwards_from_items;
-    if services.is_empty() && forwards.is_empty() && !from_items {
-        messages.push("at least one [[service]] or [[forward]] entry is required".to_owned());
-    }
+    check_service_count(&services, messages);
 
     let mut visitors = Vec::new();
     let mut names = HashSet::new();
     for (index, service) in services.into_iter().enumerate() {
-        let position = index + 1;
-        let item_label = service.item_label.clone();
+        check_service_name(
+            index,
+            service.name.as_deref(),
+            service.item_label.as_deref(),
+            &mut names,
+            error_detail,
+            messages,
+        );
         let (visitor, offered) = validate_service(service, &known, error_detail, messages);
         visitors.extend(visitor);
-        let Some(offered) = offered else { continue };
-        if !names.insert(offered.name.clone()) {
-            let fields = ItemFields {
-                table: "service",
-                item_label: item_label.as_deref(),
-            };
-            let message = match error_detail {
-                ConfigErrorDetail::Detailed => format!(
-                    "{} `{}` is used by another Service",
-                    fields.field("name"),
-                    offered.name
-                ),
-                ConfigErrorDetail::Redacted => match item_label {
-                    Some(_) => format!("{} is used by another Service", fields.field("name")),
-                    None => format!("Service {position} name is used by another Service"),
-                },
-            };
-            messages.push(message);
+        if let Some(offered) = offered {
+            peers.services.push(offered);
         }
-        peers.services.push(offered);
     }
 
     let mut bound = HashSet::new();
@@ -540,6 +601,9 @@ pub(super) fn validate(
             ));
         }
         peers.forwards.push(forward);
+    }
+    if visitors.is_empty() && peers.services.is_empty() && peers.forwards.is_empty() {
+        peers.warnings.push(IDLE_ENDPOINT_WARNING.to_owned());
     }
     (visitors, peers)
 }
@@ -598,22 +662,8 @@ fn validate_service(
     let before = messages.len();
     let for_visitors = service.visitor_hostnames.is_some();
     let allow_peers = fields.sibling("allow-peers");
-    match (&service.allow_peers, &service.name) {
-        (None, _) if !for_visitors => {
-            messages.push(shape_message(&fields));
-        }
-        (Some(_), None) => messages.push(format!(
-            "{} is required with {allow_peers}",
-            fields.field("name")
-        )),
-        (None, Some(_)) => {
-            messages.push(format!("{} requires {allow_peers}", fields.field("name")));
-        }
-        (Some(_), Some(name)) if !valid_name(name) => messages.push(format!(
-            "{} is invalid: {INVALID_SERVICE_NAME}",
-            fields.field("name")
-        )),
-        _ => {}
+    if !for_visitors && service.allow_peers.is_none() {
+        messages.push(shape_message(&fields));
     }
     let proxy_key = ConfigRole::Endpoint.service_proxy_key();
     if service.proxy_protocol.is_some() && service.allow_peers.is_some() {
@@ -668,7 +718,9 @@ fn validate_service(
         .map(|callers| validate_callers(&fields, callers, known, error_detail, messages));
 
     let offered = match (&service.name, allow, &backends) {
-        (Some(name), Some(allow), Some(ByTransport { tcp, udp })) if messages.len() == before => {
+        (Some(name), Some(allow), Some(ByTransport { tcp, udp }))
+            if valid_name(name) && messages.len() == before =>
+        {
             Some(ServiceConfig {
                 name: name.clone(),
                 tcp: tcp.clone(),

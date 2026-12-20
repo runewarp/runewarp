@@ -74,6 +74,7 @@ The order matters: the unit fails to start until the identity key exists.
    identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
 
    [[service]]
+   name = "default"
    visitor-hostnames = ["*"]
    backend = "tcp://127.0.0.1:8443"
    ```
@@ -206,6 +207,7 @@ If your shell sets `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `RUNEWARP_CONFIG` or `RUN
    relays = ["relay.example.com"]
 
    [[service]]
+   name = "default"
    visitor-hostnames = ["*"]
    backend = "tcp://127.0.0.1:8443"
    ```

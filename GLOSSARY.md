@@ -95,7 +95,7 @@ The routing model where the **Relay** chooses the **Tunnel** from **Public hostn
 _Avoid_: Endpoint registration, Endpoint-authoritative routing
 
 **Service**:
-An Endpoint-side routing unit, one `[[service]]` block or `--service` item, that maps incoming admitted traffic to a **Local backend** through its **Service target**. **Visitors** select it by **Public hostname** and **Peers** by **Service name**.
+An Endpoint-side routing unit, one `[[service]]` block or `--service` item, identified by a unique **Service name**, that maps incoming admitted traffic to a **Local backend** through its **Service target**. **Visitors** select it by **Public hostname** and **Peers** by **Service name**.
 _Avoid_: Backend, process, app
 
 **Service target**:
@@ -107,7 +107,7 @@ The Endpoint-side rule that selects a **Service** from its configured **Public h
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:
-The one **Service** in an Endpoint configuration whose hostnames are written as `"*"` alone instead of explicit **Public hostnames**; an Endpoint has at most one, alongside any number of named Services. It receives every hostname admitted into its **Tunnel** that no named Service matches, and it always uses **TLS passthrough**, because terminating TLS needs known hostnames.
+The one **Service** in an Endpoint configuration whose hostnames are written as `"*"` alone instead of explicit **Public hostnames**; it still requires its own unique **Service name**, and an Endpoint has at most one, alongside any number of other named Services. It receives every hostname admitted into its **Tunnel** that no other Service matches, and it always uses **TLS passthrough**, because terminating TLS needs known hostnames.
 _Avoid_: Default service, wildcard service
 
 **Services snapshot**:
@@ -195,7 +195,7 @@ One TCP connection or one UDP conversation carried to a named **Service** over a
 _Avoid_: stream, session, Visitor stream
 
 **Service name**:
-The name a **Peer** uses to select a **Service**, unique within its **Endpoint**. Only a Service that admits Peers has one.
+The local identifier of a **Service**, unique within its **Endpoint**, required on every Service including the **Catch-all Service** regardless of whether it serves **Visitors**, **Peers**, or both. **Peers** also use it to select a Service.
 _Avoid_: Public hostname, alias
 
 **Forward**:
@@ -382,7 +382,7 @@ _Avoid_: Crash, Graceful shutdown
 - A **Forward** resolves its **Forward target** through a **Binding** and opens **Flows** to it
 - Every **Flow** needs a **Caller grant** on the host's **Tunnel** and the host **Service**'s own `allow-peers`
 - **Relay-authoritative routing** applies **Public hostname authorization** before **Service hostname matching**
-- A **Service** may serve **Visitors** by **Public hostname**, **Peers** by **Service name**, or both. It has at most one **Service target** per transport
+- A **Service** has a unique **Service name** within its **Endpoint** and may serve **Visitors** by **Public hostname**, **Peers** by **Service name**, or both. It has at most one **Service target** per transport
 - A Visitor-facing **Service** has one **TLS mode**. **TLS passthrough** leaves TLS termination to the **Local backend**. **Terminate mode** terminates Visitor TLS at the **Endpoint instance**. Peer flows carry application bytes unchanged
 - Only a **Service** in **Terminate mode** has a **Service certificate**, from **Endpoint ACME** or from its own files
 - **Hostname mirroring** repeats one explicit set of **Public hostnames** across **Tunnels** and **Services**, without requiring one-to-one grouping

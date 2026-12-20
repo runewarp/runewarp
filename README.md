@@ -88,7 +88,7 @@ You need:
 
    ```bash
    runewarp run --relays relay.example.com --acme \
-     --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
+     --service app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
    ```
 
    `endpoint ready: relay-address=relay.example.com:443` means the Tunnel connection is up. HTTPS works once `endpoint acme certificate issued: public-hostname=app.example.com` follows, which needs `app.example.com` to resolve to the Relay with TCP 443 open. With `--acme`, the Endpoint registers an account with Let's Encrypt and accepts its terms, and the issued hostname appears in public Certificate Transparency logs. A self-signed Relay (`runewarp relay cert`) also needs `--ca-file relay.crt`.
@@ -113,7 +113,7 @@ Your Control operator enrolls your Endpoint, assigns it Relays, and points Publi
 
    ```bash
    runewarp run --control control.example.com --acme \
-     --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
+     --service app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
    ```
 
    If Control uses a private CA, add `--ca-file <path>` and read [Managed trust](docs/usage.md#trust-for-control-and-relays) first: it replaces system roots for every Relay too.
@@ -132,7 +132,7 @@ Every flag also has an environment variable, which suits containers and service 
 
 ```bash
 RUNEWARP_RELAYS=relay.example.com RUNEWARP_ACME=true \
-  RUNEWARP_SERVICES=app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate runewarp run
+  RUNEWARP_SERVICES=app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate runewarp run
 ```
 
 Terminate mode forwards plaintext TCP and adds no HTTP forwarding headers such as `X-Forwarded-Proto`, so an app that builds absolute URLs may need its public `https://` URL configured. Repeat `--service` for more apps, or list them in `RUNEWARP_SERVICES` separated by spaces or newlines. For config files, TLS passthrough, running under Docker, logs, and troubleshooting, continue with the [operator guide](docs/usage.md).

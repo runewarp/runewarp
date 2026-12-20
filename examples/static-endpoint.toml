@@ -19,12 +19,14 @@ relays = ["relay.example.com"]
 
 # visitor-tls sets the mode: "passthrough" (the default) passes the Visitor's TLS through to a
 # backend that serves its own TLS; "terminate" terminates TLS here and forwards plaintext TCP.
-# `runewarp run --service HOST=TARGET` replaces every [[service]] below.
+# `runewarp run --service HOST=TARGET,name=NAME` replaces every [[service]] below.
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.com", "api.example.com"]
 backend = "tcp://localhost:8443"
 
 [[service]]
+name = "admin"
 visitor-hostnames = ["admin.example.com"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"

@@ -124,6 +124,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -216,6 +217,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 visitor-tcp-proxy-protocol = "v2"
@@ -306,6 +308,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 visitor-tcp-proxy-protocol = "v2"
@@ -403,7 +406,7 @@ identity-key = "endpoint-identity/endpoint.key"
     let endpoint_settings = resolve_selected_endpoint_config(
         SelectedEndpointConfig::Explicit(tempdir.path().join("endpoint.toml")),
         &EndpointRuntimeArgs::default()
-            .service(format!("*=tcp://{}", backend.0))
+            .service(format!("*=tcp://{},name=default", backend.0))
             .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
             identity_key: tempdir.path().join("unused-default"),
@@ -592,6 +595,7 @@ ca-file = "relay-a.pem"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-4"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -627,6 +631,7 @@ ca-file = "relay-b.pem"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-5"
 visitor-hostnames = ["*"]
 backend = "tcp://__BACKEND_ADDRESS__"
 "#
@@ -1404,6 +1409,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-6"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://__BACKEND_ADDRESS__"
 visitor-tls = "terminate"
@@ -1526,6 +1532,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-7"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://__BACKEND_ADDRESS__"
 visitor-tls = "terminate"
@@ -1642,6 +1649,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "endpoint-identity/endpoint.key"
 
 [[service]]
+name = "svc-8"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://{term_backend}"
 visitor-tls = "terminate"
@@ -1649,6 +1657,7 @@ cert-file = "service-cert/service.crt"
 key-file = "service-cert/service.key"
 
 [[service]]
+name = "svc-9"
 visitor-hostnames = ["api.example.test"]
 backend = "tcp://{pass_backend}"
 "#,
@@ -1770,6 +1779,7 @@ allow-hosts = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-0".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -1932,6 +1942,7 @@ allow-hosts = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-1".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -2082,6 +2093,7 @@ allow-hosts = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-2".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -2269,6 +2281,7 @@ allow-hosts = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-3".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: "localhost:80".to_owned(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -2403,6 +2416,7 @@ allow-hosts = ["{}"]
         relay_trust: runewarp::RelayTrust::CaFile(tempdir.path().join("relay-cert/relay.crt")),
         identity_key: tempdir.path().join("endpoint-identity/endpoint.key"),
         services: vec![ServiceConfig {
+            name: "svc-4".to_owned(),
             public_hostnames: Some(vec![public_hostname("app.example.test").into()]),
             backend_address: backend_address.to_string(),
             tls_mode: EndpointTlsMode::Terminate,
@@ -3374,9 +3388,11 @@ ca-file = "ca.pem"
 identity-key = "endpoint.key"
 graceful-shutdown-duration = "10s"
 [[service]]
+name = "svc-10"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://{staged_addr}"
 [[service]]
+name = "svc-11"
 visitor-hostnames = ["api.example.test"]
 backend = "tcp://{api_addr}"
 "#,
@@ -3660,7 +3676,7 @@ async fn wildcard_tunnels_route_one_label_end_to_end_and_reject_other_names() {
     .await;
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
-        &format!("[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_addr}\"\n"),
+        &format!("[[service]]\nname = \"svc-17\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://{backend_addr}\"\n"),
         |_| {},
     )
     .await;
@@ -3714,7 +3730,7 @@ async fn endpoint_and_relay_rejections_send_identical_unrecognized_name_alerts()
     let deployment = WildcardDeployment::start(
         r#""*.preview.example.test""#,
         &format!(
-            "[[service]]\nvisitor-hostnames = [\"pr-1.preview.example.test\"]\nbackend = \"tcp://{backend_addr}\"\n"
+            "[[service]]\nname = \"svc-18\"\nvisitor-hostnames = [\"pr-1.preview.example.test\"]\nbackend = \"tcp://{backend_addr}\"\n"
         ),
         |_| {},
     )
@@ -3856,10 +3872,12 @@ async fn exact_terminating_service_beats_a_wildcard_passthrough_service() {
         &format!(
             r#"
 [[service]]
+name = "svc-12"
 visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://{pass_addr}"
 
 [[service]]
+name = "svc-13"
 visitor-hostnames = ["carve.preview.example.test"]
 backend = "tcp://{term_addr}"
 visitor-tls = "terminate"
@@ -3912,6 +3930,7 @@ async fn wildcard_terminating_service_serves_an_operator_supplied_wildcard_certi
         &format!(
             r#"
 [[service]]
+name = "svc-14"
 visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://{backend_addr}"
 visitor-tls = "terminate"
@@ -4032,6 +4051,7 @@ identity-key = "endpoint-identity/endpoint.key"
 state-dir = "acme-state"
 
 [[service]]
+name = "svc-15"
 visitor-hostnames = ["replaced.example.test"]
 backend = "tcp://127.0.0.1:9"
 "#,
@@ -4041,7 +4061,7 @@ backend = "tcp://127.0.0.1:9"
         SelectedEndpointConfig::Explicit(tempdir.path().join("config.toml")),
         &EndpointRuntimeArgs::default()
             .service(format!(
-                "app.example.test=tcp://{backend_address},visitor-tls=terminate"
+                "app.example.test=tcp://{backend_address},name=app,visitor-tls=terminate"
             ))
             .flag("relays", "tunnel.example.test"),
         &EndpointConfigResolutionDefaults {
@@ -4193,6 +4213,7 @@ ca-file = "relay.crt"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "svc-16"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://[::1]:{}"
 "#,

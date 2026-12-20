@@ -355,6 +355,7 @@ ca-file = "ca.pem"
 identity-key = "endpoint.key"
 
 [[service]]
+name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 "#

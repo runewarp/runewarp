@@ -19,20 +19,22 @@ const RUN_EXAMPLES: &str = "\
 Examples:
   runewarp run
   runewarp run --relays relay.example.com --acme \\
-    --service app.example.com=tcp://127.0.0.1:8080,visitor-tls=terminate
+    --service app.example.com=tcp://127.0.0.1:8080,name=app,visitor-tls=terminate
   runewarp run --relays relay-a.example.com,relay-b.example.com \\
-    --service nas.example.com=tcp://127.0.0.1:5001 \\
-    --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,visitor-tls=terminate,cert-file=wiki.crt,key-file=wiki.key'
-  runewarp run --relays relay.example.com --service '*=tcp://127.0.0.1:443'
-  RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES='*=tcp://127.0.0.1:443' runewarp run
+    --service nas.example.com=tcp://127.0.0.1:5001,name=nas \\
+    --service 'wiki.example.com,docs.example.com=tcp://127.0.0.1:3000,name=wiki,visitor-tls=terminate,cert-file=wiki.crt,key-file=wiki.key'
+  runewarp run --relays relay.example.com --service '*=tcp://127.0.0.1:443,name=default'
+  RUNEWARP_RELAYS=relay.example.com RUNEWARP_SERVICES='*=tcp://127.0.0.1:443,name=default' runewarp run
 
 --service takes HOST[,HOST...]=TARGET[,TARGET][,key=value...]. The hostnames are
 visitor-hostnames and TARGET is tcp://HOST:PORT, plus udp://HOST:PORT for a Service peers use.
+Every Service requires a unique name (1-63 lowercase ASCII letters, digits or interior hyphens),
+including the Catch-all Service, whether it serves Visitors, peers or both.
 Options are [[service]] keys: name, allow-peers, visitor-tls (passthrough, the default, or
 terminate: Runewarp terminates TLS and forwards plaintext TCP), visitor-tcp-proxy-protocol,
-cert-file, key-file. '*=TARGET' is the Catch-all Service: at most one, passthrough only, receiving
-hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'. An item
-that starts with a URL is for peers only and takes no hostnames:
+cert-file, key-file. '*=TARGET,name=NAME' is the Catch-all Service: at most one, passthrough only,
+receiving hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'.
+An item that starts with a URL is for peers only and takes no hostnames:
 'tcp://127.0.0.1:22,name=ssh,allow-peers=laptop'.
 RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 

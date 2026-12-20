@@ -550,6 +550,7 @@ fn services_for_route_mode(
         EndpointRouteMode::CatchAll { backend_address } => (
             LiveServices::new(ServicesSnapshot::new(
                 vec![ServiceConfig {
+                    name: "svc-0".to_owned(),
                     public_hostnames: None,
                     backend_address,
                     tls_mode: EndpointTlsMode::Passthrough,
@@ -689,6 +690,7 @@ mod tests {
             server_name: "tunnel.example.test".to_owned(),
             services: super::LiveServices::new(super::ServicesSnapshot::new(
                 vec![crate::ServiceConfig {
+                    name: "svc-1".to_owned(),
                     public_hostnames: None,
                     backend_address: backend_address.to_owned(),
                     tls_mode: crate::EndpointTlsMode::Passthrough,

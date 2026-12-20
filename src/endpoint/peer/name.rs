@@ -102,7 +102,7 @@ impl TargetName {
 }
 
 pub(crate) const INVALID_SERVICE_NAME: &str =
-    "a Service name is 1-63 lowercase letters, digits or interior hyphens";
+    "a Service name is 1-63 lowercase ASCII letters, digits or interior hyphens";
 
 #[cfg(test)]
 mod tests {

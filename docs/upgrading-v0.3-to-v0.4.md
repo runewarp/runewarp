@@ -49,7 +49,7 @@ The old keys fail as unknown. `RUNEWARP_RELAY_VISITOR_PROXY_PROTOCOL` and `RUNEW
 | --- | --- | --- |
 | `runewarp serve` | `runewarp run` | `serve` is an unknown subcommand |
 | `serve --relay a --relay b` | `run --relays a,b` | One comma-separated value, like the `relays` key; repeating `--relays` is rejected |
-| `serve --backend 127.0.0.1:8443` | `run --service '*=tcp://127.0.0.1:8443'` | `--service` is repeatable and replaces every `[[service]]` in `config.toml`, where `--backend` applied only when the file had none |
+| `serve --backend 127.0.0.1:8443` | `run --service '*=tcp://127.0.0.1:8443,name=default'` | `--service` is repeatable and replaces every `[[service]]` in `config.toml`, where `--backend` applied only when the file had none |
 | `serve --control`, `--ca-file`, `--log-format` | `run --control`, `--ca-file`, `--log-format` | Unchanged apart from the subcommand |
 | `identity {init,show,rotate} --key <PATH>` | `identity {init,show,rotate} --identity-key <PATH>` | Matches the `identity-key` key; `RUNEWARP_IDENTITY_KEY` also works |
 | `relay --hostname`, `--control`, `--ca-file`, `--log-format` | Unchanged | |
@@ -66,7 +66,7 @@ Three `[[service]]` keys change:
 | `tls-mode = "passthrough"`, or no `tls-mode` | `visitor-tls = "passthrough"`, or no `visitor-tls` |
 | `tls-mode = "terminate"` | `visitor-tls = "terminate"` |
 
-So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X`. `hostnames` and `tls-mode` fail as unknown keys. Every migrated Visitor Service needs `visitor-hostnames` and a `tcp://` target. A Service that also admits peers can add a `udp://` target. A peer-only Service omits `visitor-hostnames` and needs `name` and `allow-peers`. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
+So `tls-mode = X` with `backend = "HOST:PORT"` becomes `backend = "tcp://HOST:PORT"` with `visitor-tls = X` and a unique `name`. `hostnames` and `tls-mode` fail as unknown keys. Every Service, including the Catch-all Service (`visitor-hostnames = ["*"]`), Visitor-only Services, Peer-only Services, and dual-audience Services, now requires a unique `name` of 1 to 63 lowercase ASCII letters, digits or interior hyphens, independent of `allow-peers`. Missing names fail with their location and remedy (`set name = "<name>"` in `config.toml`, or `add ,name=<name>` in `--service` / `RUNEWARP_SERVICES`). The effective Service list is bounded at 256 entries, and an idle config with no Services or Forwards is valid with a warning. Every migrated Visitor Service needs `visitor-hostnames` and a `tcp://` target. A Service that also admits peers can add a `udp://` target. A peer-only Service omits `visitor-hostnames` and needs `allow-peers`. The Catch-all Service still passes TLS through only, and `"*"` must be its only entry. `--service` items, new in v0.4, take `HOST[,HOST...]=TARGET[,key=value...]`, with `'*=TARGET,name=NAME'` for the Catch-all (quote `*` in the shell) and `visitor-tls=terminate` as an option. Live `SIGHUP` reload of Services is unchanged.
 
 ### Tunnels (`relay.toml`)
 
@@ -195,10 +195,12 @@ relays = ["relay.example.com"]
 email = "admin@example.com"  # optional in v0.4
 
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.com"]
 backend = "tcp://127.0.0.1:8443"
 
 [[service]]
+name = "grafana"
 visitor-hostnames = ["grafana.example.com"]
 backend = "tcp://127.0.0.1:3000"
 visitor-tls = "terminate"
@@ -222,7 +224,7 @@ allow-hosts = ["rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a"]
 
 ### 3. Update commands, units, and containers
 
-Replace `serve` with `run`, `--relay` with `--relays`, `--backend X` with `--service '*=tcp://X'`, and `identity --key` with `identity --identity-key`.
+Replace `serve` with `run`, `--relay` with `--relays`, `--backend X` with `--service '*=tcp://X,name=default'`, and `identity --key` with `identity --identity-key`.
 
 **v0.3 command line:**
 
@@ -234,7 +236,7 @@ runewarp identity show --key /etc/runewarp/identity.key
 **v0.4 command line:**
 
 ```bash
-runewarp run --relays relay-a.example.com,relay-b.example.com --service '*=tcp://127.0.0.1:8443'
+runewarp run --relays relay-a.example.com,relay-b.example.com --service '*=tcp://127.0.0.1:8443,name=default'
 runewarp identity show --identity-key /etc/runewarp/identity.key
 ```
 
@@ -286,8 +288,8 @@ services:
       RUNEWARP_RELAYS: relay.example.com
       RUNEWARP_ACME_EMAIL: admin@example.com
       RUNEWARP_SERVICES: |
-        app.example.com=tcp://127.0.0.1:8443
-        grafana.example.com=tcp://127.0.0.1:3000,visitor-tls=terminate
+        app.example.com=tcp://127.0.0.1:8443,name=app
+        grafana.example.com=tcp://127.0.0.1:3000,name=grafana,visitor-tls=terminate
     volumes:
       - ~/.local/share/runewarp:/data/runewarp # identity key
       - ~/.local/state/runewarp:/state/runewarp # ACME account and certificates
@@ -312,8 +314,9 @@ services:
 - [ ] Control requires and sends `runewarp-contract: 2`, validates `runewarp-relay-generation` on `/v1/relay/events` before session allocation, and reads the new Endpoint state document (Managed mode)
 - [ ] `visitor-proxy-protocol`, `visitor-proxy-trusted-networks` and Service `proxy-protocol` have their new names
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
-- [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`
+- [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X,name=default'`
 - [ ] `identity ... --key` replaced with `--identity-key`
+- [ ] Each Service (including Catch-all and Visitor-only Services) has a unique `name` of 1 to 63 lowercase ASCII letters, digits or interior hyphens, independent of `allow-peers`
 - [ ] Each migrated Visitor Service has `visitor-hostnames` (`["*"]` for the Catch-all), a `tcp://` target and `visitor-tls` in place of `tls-mode`
 - [ ] Every Tunnel has `allow-hosts` and at least one of `visitor-hostnames` and `allow-peers`. Control sends the corresponding `allow_hosts`, `visitor_hostnames` and `allow_peers` fields in Managed mode
 - [ ] Every Public hostname, in files, flags, variables, and Control's Relay input, has at least two labels (the Catch-all `"*"` is not a Public hostname)

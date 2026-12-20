@@ -1641,6 +1641,7 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/endpoint.key"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["*"]
 backend = "tcp://{backend_addr}"
 "#
@@ -1666,10 +1667,12 @@ ca-file = "relay-cert/relay.crt"
 identity-key = "{identity_dir}/endpoint.key"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["{APP_HOSTNAME}"]
 backend = "tcp://{app_backend_addr}"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["{API_HOSTNAME}"]
 backend = "tcp://{api_backend_addr}"
 "#

@@ -135,6 +135,7 @@ name = "ssh"
 allow-peers = ["laptop", "{NAS}"]
 
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://[::1]:8443"
 
@@ -212,12 +213,29 @@ target = "{NAS}/dns"
 }
 
 #[test]
-fn run_needs_services_forwards_or_both() {
-    rejected(
-        file(""),
-        "at least one [[service]] or [[forward]] entry is required",
+fn idle_config_is_valid_with_warning() {
+    let config = file("").expect("idle Static file");
+    assert!(config.services.is_empty() && config.peers.services.is_empty());
+    assert!(config.peers.forwards.is_empty());
+    assert_eq!(
+        config.peers.warnings.len(),
+        1,
+        "{:?}",
+        config.peers.warnings
     );
+
     let site = Site::new();
+    site.write_root("control = \"control.example.test\"", "");
+    let managed = site.resolve(run()).expect("idle Managed file");
+    assert!(managed.services.is_empty() && managed.peers.services.is_empty());
+    assert!(managed.peers.forwards.is_empty());
+    assert_eq!(
+        managed.peers.warnings.len(),
+        1,
+        "{:?}",
+        managed.peers.warnings
+    );
+
     let key = site.0.path().join("id.key").display().to_string();
     let args = || {
         run()
@@ -235,14 +253,15 @@ fn run_needs_services_forwards_or_both() {
         )
         .map_err(messages)
     };
-    rejected(
-        resolve(args()),
-        "--service or --forward (or RUNEWARP_SERVICES or RUNEWARP_FORWARDS)",
-    );
+    let cli_idle = resolve(args()).expect("idle CLI-only");
+    assert!(cli_idle.services.is_empty() && cli_idle.peers.forwards.is_empty());
+    assert_eq!(cli_idle.peers.warnings.len(), 1);
+
     let forwards =
         resolve(args().forward("tcp://localhost:2222=home/ssh")).expect("Forwards alone");
     assert!(forwards.services.is_empty() && forwards.peers.services.is_empty());
     assert_eq!(forwards.peers.forwards.len(), 1);
+    assert!(forwards.peers.warnings.is_empty());
     // Every address is kept, in the order given.
     let relays: Vec<_> = forwards
         .relay_addresses
@@ -250,8 +269,9 @@ fn run_needs_services_forwards_or_both() {
         .map(|relay| relay.hostname().as_str().to_owned())
         .collect();
     assert_eq!(relays, ["b.example.test", "a.example.test"]);
-    resolve(args().service("tcp://127.0.0.1:22,name=ssh,allow-peers=home"))
+    let svc = resolve(args().service("tcp://127.0.0.1:22,name=ssh,allow-peers=home"))
         .expect("Services alone");
+    assert!(svc.peers.warnings.is_empty());
 }
 
 #[test]
@@ -517,12 +537,55 @@ fn a_static_forward_to_an_unpinned_name_waits_for_a_pin() {
 }
 
 #[test]
-fn a_service_is_named_exactly_when_peers_may_reach_it() {
+fn every_service_requires_a_unique_valid_name_independent_of_peers() {
     let service = |body: &str| {
         file(&format!(
             "[peers]\nlaptop = \"{LAPTOP}\"\n[[service]]\nbackend = \"tcp://b:1\"\n{body}"
         ))
     };
+    // Valid Visitor-only, Catch-all, Peer-only, boundary names, and rw1 prefix.
+    let max_name = "a".repeat(63);
+    let visitor_only =
+        service("visitor-hostnames = [\"a.example.test\"]\nname = \"web-1\"").expect("visitor");
+    assert_eq!(visitor_only.services[0].name, "web-1");
+    assert!(visitor_only.peers.services.is_empty());
+
+    let catch_all =
+        service("visitor-hostnames = [\"*\"]\nname = \"default-0\"").expect("catch-all");
+    assert_eq!(catch_all.services[0].name, "default-0");
+
+    assert_eq!(
+        service(&format!(
+            "visitor-hostnames = [\"a.example.test\"]\nname = \"{max_name}\""
+        ))
+        .expect("63-char name")
+        .services[0]
+            .name,
+        max_name
+    );
+    assert_eq!(
+        service("visitor-hostnames = [\"a.example.test\"]\nname = \"rw1svc\"")
+            .expect("rw1 prefix allowed")
+            .services[0]
+            .name,
+        "rw1svc"
+    );
+
+    // Missing name reports location and remedy for Visitor-only, Catch-all, Peer-only.
+    for body in [
+        "visitor-hostnames = [\"a.example.test\"]",
+        "visitor-hostnames = [\"*\"]",
+        "allow-peers = []",
+    ] {
+        let errs = service(body).expect_err(body);
+        assert!(
+            errs.iter()
+                .any(|m| m.contains("Service 1 (service[0].name) is required")
+                    && m.contains("set name =")),
+            "expected location+remedy for {body}: {errs:#?}"
+        );
+    }
+
     for (body, reason) in [
         ("", "service[] needs visitor-hostnames, allow-peers or both"),
         (
@@ -530,19 +593,23 @@ fn a_service_is_named_exactly_when_peers_may_reach_it() {
             "service[] needs visitor-hostnames, allow-peers or both",
         ),
         (
-            "allow-peers = []",
-            "service[].name is required with service[].allow-peers",
-        ),
-        (
-            "visitor-hostnames = [\"a.example.test\"]\nname = \"x\"",
-            "service[].name requires service[].allow-peers",
-        ),
-        (
             "visitor-hostnames = []\nname = \"x\"\nallow-peers = []",
             "service[].visitor-hostnames must not be empty",
         ),
-        ("name = \"X\"\nallow-peers = []", "a Service name is 1-63"),
+        ("name = \"\"\nallow-peers = []", "a Service name is 1-63"),
+        (
+            "name = \"X\"\nvisitor-hostnames = [\"a.example.test\"]",
+            "a Service name is 1-63",
+        ),
         ("name = \"a.b\"\nallow-peers = []", "a Service name is 1-63"),
+        ("name = \"a_b\"\nallow-peers = []", "a Service name is 1-63"),
+        ("name = \"-ab\"\nallow-peers = []", "a Service name is 1-63"),
+        ("name = \"ab-\"\nallow-peers = []", "a Service name is 1-63"),
+        ("name = \"*\"\nallow-peers = []", "a Service name is 1-63"),
+        (
+            &format!("name = \"{}\"\nallow-peers = []", "a".repeat(64)),
+            "a Service name is 1-63",
+        ),
         (
             "name = \"x\"\nallow-peers = [\"*\", \"laptop\"]",
             "`*` must be the only entry",
@@ -574,14 +641,59 @@ fn a_service_is_named_exactly_when_peers_may_reach_it() {
     ] {
         rejected(service(body), reason);
     }
-    rejected(
-        file(
-            "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nallow-peers = []\n[[service]]\nbackend = \"tcp://b:2\"\nname = \"x\"\nallow-peers = [\"*\"]",
-        ),
-        "service[].name `x` is used by another Service",
-    );
+
+    // Duplicates rejected across Peer-only, Visitor-only, Catch-all, and mixed audiences.
+    for config_body in [
+        "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nallow-peers = []\n[[service]]\nbackend = \"tcp://b:2\"\nname = \"x\"\nallow-peers = [\"*\"]",
+        "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nvisitor-hostnames = [\"a.example.test\"]\n[[service]]\nbackend = \"tcp://b:2\"\nname = \"x\"\nvisitor-hostnames = [\"b.example.test\"]",
+        "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nvisitor-hostnames = [\"a.example.test\"]\n[[service]]\nbackend = \"tcp://b:2\"\nname = \"x\"\nallow-peers = []",
+        "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nvisitor-hostnames = [\"*\"]\n[[service]]\nbackend = \"tcp://b:2\"\nname = \"x\"\nvisitor-hostnames = [\"a.example.test\"]",
+    ] {
+        rejected(
+            file(config_body),
+            "service[].name `x` is used by another Service",
+        );
+    }
+
     // Repeated callers are one caller.
     service("name = \"x\"\nallow-peers = [\"laptop\", \"laptop\"]").expect("valid");
+}
+
+#[test]
+fn effective_service_list_is_bounded_at_256() {
+    let services = |count: usize| -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "[[service]]\nname = \"svc-{i}\"\nvisitor-hostnames = [\"s{i}.example.test\"]\nbackend = \"tcp://127.0.0.1:8080\"\n"
+                )
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        file(&services(256)).expect("256 allowed").services.len(),
+        256
+    );
+    rejected(file(&services(257)), "at most 256 Services");
+
+    // Precedence: --service and RUNEWARP_SERVICES replace >256 file entries with effective list.
+    let site = Site::new();
+    site.write(&services(260));
+    let from_flag = site
+        .resolve(run().service("a.example.test=tcp://127.0.0.1:8080,name=only"))
+        .expect("--service overrides oversized file list");
+    assert_eq!(from_flag.services.len(), 1);
+    assert_eq!(from_flag.services[0].name, "only");
+
+    let from_env = site
+        .resolve(run().env(
+            "RUNEWARP_SERVICES",
+            "a.example.test=tcp://127.0.0.1:8080,name=envonly",
+        ))
+        .expect("RUNEWARP_SERVICES overrides oversized file list");
+    assert_eq!(from_env.services.len(), 1);
+    assert_eq!(from_env.services[0].name, "envonly");
 }
 
 #[test]
@@ -589,10 +701,10 @@ fn backends_take_one_url_per_transport_and_udp_needs_peers() {
     let service =
         |backend: &str, rest: &str| file(&format!("[[service]]\nbackend = {backend}\n{rest}"));
     let peer = "name = \"x\"\nallow-peers = [\"*\"]";
-    let visitor = "visitor-hostnames = [\"a.example.test\"]";
-    let both = format!("{visitor}\n{peer}");
+    let visitor = "name = \"v\"\nvisitor-hostnames = [\"a.example.test\"]";
+    let both = "name = \"x\"\nallow-peers = [\"*\"]\nvisitor-hostnames = [\"a.example.test\"]";
     service("\"udp://b:1\"", peer).expect("UDP alone");
-    let config = service("[\"udp://b:1\", \"tcp://b:2\"]", &both).expect("both audiences");
+    let config = service("[\"udp://b:1\", \"tcp://b:2\"]", both).expect("both audiences");
     assert_eq!(config.services[0].backend_address, "b:2");
     assert_eq!(config.peers.services[0].udp.as_deref(), Some("b:1"));
     for (backend, rest, reason) in [
@@ -616,7 +728,7 @@ fn backends_take_one_url_per_transport_and_udp_needs_peers() {
         ),
         (
             "\"udp://b:1\"",
-            &both,
+            both,
             "service[].visitor-hostnames needs a tcp:// backend",
         ),
         ("5", peer, "expected a"),
@@ -631,14 +743,14 @@ fn visitor_rules_hold_beside_peers() {
     let first = "[[service]]\nbackend = \"tcp://b:1\"\nname = \"x\"\nallow-peers = [\"*\"]\n";
     // Omitted hostnames are no Catch-all, so a real one still fits beside them.
     let config = file(&format!(
-        "{first}[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n"
+        "{first}[[service]]\nname = \"default\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n"
     ))
     .expect("valid");
     assert_eq!(config.services.len(), 1);
     assert_eq!(config.services[0].tls_mode, EndpointTlsMode::Passthrough);
     rejected(
         file(
-            "[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n",
+            "[[service]]\nname = \"c1\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n[[service]]\nname = \"c2\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://b:2\"\n",
         ),
         "at most one [[service]]",
     );
@@ -654,7 +766,7 @@ fn visitor_rules_hold_beside_peers() {
 fn visitor_proxy_headers_never_reach_a_peer_service() {
     let service = |rest: &str| {
         file(&format!(
-            "[[service]]\nvisitor-hostnames = [\"a.example.test\"]\nbackend = \"tcp://b:1\"\n{rest}"
+            "[[service]]\nname = \"v\"\nvisitor-hostnames = [\"a.example.test\"]\nbackend = \"tcp://b:1\"\n{rest}"
         ))
     };
     let config = service("visitor-tcp-proxy-protocol = \"v2\"").expect("Visitors only");
@@ -668,11 +780,11 @@ fn visitor_proxy_headers_never_reach_a_peer_service() {
             "service[].visitor-tcp-proxy-protocol must be \"v2\"",
         ),
         (
-            "visitor-tcp-proxy-protocol = \"v2\"\nname = \"x\"\nallow-peers = [\"*\"]",
+            "visitor-tcp-proxy-protocol = \"v2\"\nallow-peers = [\"*\"]",
             "service[].visitor-tcp-proxy-protocol cannot be combined with service[].allow-peers",
         ),
         (
-            "visitor-tcp-proxy-protocol = \"v2\"\nname = \"x\"\nallow-peers = []",
+            "visitor-tcp-proxy-protocol = \"v2\"\nallow-peers = []",
             "service[].visitor-tcp-proxy-protocol cannot be combined with service[].allow-peers",
         ),
         ("proxy-protocol = \"v2\"", "unknown field `proxy-protocol`"),
@@ -718,10 +830,12 @@ fn service_items_read_the_first_piece_before_options() {
         Some(2)
     );
     assert_eq!(mixed.peers.services[0].udp.as_deref(), Some("b:1"));
-    let catch_all = service_item("*=tcp://b:1").expect("Catch-all");
+    let catch_all = service_item("*=tcp://b:1,name=default").expect("Catch-all");
     assert_eq!(catch_all.services[0].public_hostnames, None);
+    assert_eq!(catch_all.services[0].name, "default");
     let proxied =
-        service_item("a.example.test=tcp://b:1,visitor-tcp-proxy-protocol=v2").expect("PROXY");
+        service_item("a.example.test=tcp://b:1,name=proxied,visitor-tcp-proxy-protocol=v2")
+            .expect("PROXY");
     assert_eq!(
         proxied.services[0].proxy_protocol,
         Some(ProxyProtocolVersion::V2)
@@ -733,10 +847,9 @@ fn service_items_read_the_first_piece_before_options() {
             "tcp://b:1,name=x",
             "needs visitor-hostnames, allow-peers or both",
         ),
-        (
-            "tcp://b:1,allow-peers=*",
-            "name is required with allow-peers",
-        ),
+        ("tcp://b:1,allow-peers=*", "add ,name=<name>"),
+        ("a.example.test=tcp://b:1", "add ,name=<name>"),
+        ("*=tcp://b:1", "add ,name=<name>"),
         ("tcp://b:1=home", "values cannot contain `=`"),
         ("tcp://b:1,nonsense,name=x,allow-peers=*", "`nonsense`"),
         (
@@ -744,13 +857,16 @@ fn service_items_read_the_first_piece_before_options() {
             "expected HOST[,HOST...]=TARGET",
         ),
         (
-            "a.example.test=tcp://b:1,proxy-protocol=v2",
+            "a.example.test=tcp://b:1,name=x,proxy-protocol=v2",
             "unknown option `proxy-protocol`",
         ),
-        ("a.example.test=udp://b:1", "udp:// requires allow-peers"),
+        (
+            "a.example.test=udp://b:1,name=x",
+            "udp:// requires allow-peers",
+        ),
         ("=tcp://b:1", "empty hostname"),
         (
-            "*=tcp://b:1,visitor-tls=terminate",
+            "*=tcp://b:1,name=default,visitor-tls=terminate",
             "needs named visitor-hostnames",
         ),
     ] {

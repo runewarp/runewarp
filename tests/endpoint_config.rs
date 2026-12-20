@@ -50,6 +50,7 @@ relays = []
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-1"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 "#,
@@ -81,6 +82,7 @@ relays = [{addresses}]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-2"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 "#
@@ -132,6 +134,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-3"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 visitor-tcp-proxy-protocol = "v2"
@@ -151,6 +154,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-4"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 visitor-tcp-proxy-protocol = "v1"
@@ -176,6 +180,7 @@ relays = ["Tunnel.Example.Test.", "backup.example.test:9443"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-5"
 visitor-hostnames = ["App.Example.Test.", "api.example.test"]
 backend = "tcp://localhost:8443"
 "#,
@@ -227,6 +232,7 @@ relays = {relays}
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-6"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 "#
@@ -253,6 +259,7 @@ ca-file = "relay.crt"
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-7"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 "#,
@@ -287,6 +294,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-8"
 visitor-hostnames = ["app.example.test", "api.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -324,6 +332,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-9"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -346,6 +355,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-10"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -364,6 +374,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-11"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 cert-file = "only-app.crt"
@@ -385,6 +396,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-12"
 visitor-hostnames = ["app.example.test", "missing-san.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -405,6 +417,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-13"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -429,6 +442,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-14"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -463,6 +477,7 @@ email = "admin@example.test"
 state-dir = "acme-state"
 
 [[service]]
+name = "svc-15"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -487,6 +502,7 @@ email = "admin@example.test"
 state-dir = "acme-state"
 
 [[service]]
+name = "svc-16"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 "#,
@@ -512,6 +528,7 @@ identity-key = "endpoint-identity/identity.key"
 state-dir = "acme-state"
 
 [[service]]
+name = "svc-17"
 visitor-hostnames = ["own.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -519,6 +536,7 @@ cert-file = "own.crt"
 key-file = "own.key"
 
 [[service]]
+name = "svc-18"
 visitor-hostnames = ["issued.example.test"]
 backend = "tcp://localhost:8081"
 visitor-tls = "terminate"
@@ -555,6 +573,7 @@ identity-key = "endpoint-identity/identity.key"
 state-dir = "acme-state"
 
 [[service]]
+name = "svc-19"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -604,6 +623,7 @@ control = "control.example.test"
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-20"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 "#,
@@ -625,6 +645,7 @@ relays = ["tunnel.example.test"]
 identity-key = "endpoint-identity/identity.key"
 
 [[service]]
+name = "svc-21"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 "#,
@@ -644,7 +665,7 @@ fn capacity_config(extra: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     fs::write(
         &path,
         format!(
-            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[service]]\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n"
+            "relays = [\"tunnel.example.test\"]\nidentity-key = \"endpoint-identity/identity.key\"\n{extra}\n\n[[service]]\nname = \"svc-33\"\nvisitor-hostnames = [\"*\"]\nbackend = \"tcp://localhost:8443\"\n"
         ),
     )
     .unwrap();
@@ -749,10 +770,12 @@ identity-key = "endpoint-identity/identity.key"
 fn endpoint_config_accepts_one_catch_all_beside_named_services() {
     let services = r#"
 [[service]]
+name = "svc-22"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 
 [[service]]
+name = "svc-23"
 visitor-hostnames = ["media.example.test"]
 backend = "tcp://localhost:8096"
 visitor-tls = "terminate"
@@ -770,14 +793,17 @@ key-file = "service.key"
 fn endpoint_config_rejects_a_second_catch_all_service_once() {
     let services = r#"
 [[service]]
+name = "svc-24"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:8443"
 
 [[service]]
+name = "svc-25"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:9443"
 
 [[service]]
+name = "svc-26"
 visitor-hostnames = ["*"]
 backend = "tcp://localhost:7443"
 "#;
@@ -791,6 +817,7 @@ backend = "tcp://localhost:7443"
 fn endpoint_config_checks_wildcard_service_certificates_cover_the_wildcard() {
     let services = r#"
 [[service]]
+name = "svc-27"
 visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -822,6 +849,7 @@ state-dir = "acme-state"
         let terminating = format!(
             r#"{prefix}
 [[service]]
+name = "svc-28"
 visitor-hostnames = ["app.example.test", "*.preview.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -835,6 +863,7 @@ visitor-tls = "terminate"
     let with_files = format!(
         r#"{acme}
 [[service]]
+name = "svc-29"
 visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
@@ -850,11 +879,13 @@ key-file = "service.key"
     let passthrough_wildcard = format!(
         r#"{acme}
 [[service]]
+name = "svc-30"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8080"
 visitor-tls = "terminate"
 
 [[service]]
+name = "svc-31"
 visitor-hostnames = ["*.preview.example.test"]
 backend = "tcp://localhost:8443"
 "#
@@ -952,7 +983,8 @@ fn endpoint_acme_rejects_an_invalid_directory_or_ca_file() {
 
 /// Loads one `[[service]]` with `backend` and returns its mode and address, or the error.
 fn load_backend_target(service: &str) -> Result<(EndpointTlsMode, String), String> {
-    let acme_and_service = format!("[acme]\nstate-dir = \"acme-state\"\n\n[[service]]\n{service}");
+    let acme_and_service =
+        format!("[acme]\nstate-dir = \"acme-state\"\n\n[[service]]\nname = \"svc-34\"\n{service}");
     let directory = tempdir().map_err(|error| error.to_string())?;
     write_base_endpoint_identity(directory.path());
     fs::create_dir_all(directory.path().join("acme-state")).map_err(|error| error.to_string())?;
@@ -1125,6 +1157,7 @@ fn service_certificate_files_need_visitor_tls_terminate() {
     let error = load_endpoint_services(
         r#"
 [[service]]
+name = "svc-32"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 cert-file = "service.crt"

@@ -106,8 +106,8 @@ That keeps public hostname ownership explicit even when the Endpoint uses a diff
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
 | --- | --- | --- | --- |
 | **Hostname mirroring** | Explicit `visitor-hostnames` on each `[[tunnel]]` | Explicit `visitor-hostnames` on each `[[service]]` | The Endpoint needs per-host local routing decisions |
-| **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with `visitor-hostnames = ["*"]` | One backend should receive every hostname the Relay already authorized for that Tunnel |
-| **Named Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with `visitor-hostnames = ["*"]` beside `[[service]]` blocks that list hostnames | Some hostnames need their own Services, and one passthrough backend should receive the rest |
+| **Catch-all Service** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One sole `[[service]]` with `visitor-hostnames = ["*"]` and its own `name` | One backend should receive every hostname the Relay already authorized for that Tunnel |
+| **Explicit-hostname Services plus a Catch-all** | Explicit `visitor-hostnames` on each `[[tunnel]]` | One `[[service]]` with `visitor-hostnames = ["*"]` beside `[[service]]` blocks that list hostnames (each with its own unique `name`) | Some hostnames need their own Services, and one passthrough backend should receive the rest |
 
 These shapes describe public ingress. Peer-only Tunnels and Services can coexist with any of them and omit `visitor-hostnames`.
 

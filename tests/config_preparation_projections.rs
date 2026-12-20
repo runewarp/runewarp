@@ -137,6 +137,7 @@ relays = ["tunnel.example.test"]
 identity-key = "configured/identity/endpoint.key"
 
 [[service]]
+name = "app"
 visitor-hostnames = ["app.example.test"]
 backend = "tcp://localhost:8443"
 "#,

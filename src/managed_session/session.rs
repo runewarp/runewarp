@@ -139,7 +139,11 @@ impl ManagedSession {
                 outcome = self.run_one_connection(adapter, &mut on_event) => outcome,
             };
 
-            if let Err(error) = outcome {
+            if outcome.admitted {
+                consecutive_hosting_conflicts = 0;
+            }
+
+            if let Err(error) = outcome.result {
                 if error.is_hosting_slot_occupied() {
                     consecutive_hosting_conflicts += 1;
                     tracing::warn!(
@@ -154,11 +158,8 @@ impl ManagedSession {
                         });
                     }
                 } else {
-                    consecutive_hosting_conflicts = 0;
                     tracing::warn!(error = %error, "managed session failed");
                 }
-            } else {
-                consecutive_hosting_conflicts = 0;
             }
 
             let retry = self.reconnect.next_retry();
@@ -179,26 +180,53 @@ impl ManagedSession {
         &mut self,
         adapter: &mut A,
         on_event: &mut F,
-    ) -> Result<(), ManagedSessionAttemptError>
+    ) -> ConnectionAttemptOutcome
     where
         A: RoleAdapter,
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let tls = load_control_tls_material(&self.material, Some(&self.process_identity))
-            .map_err(ManagedSessionAttemptError::TlsMaterial)?;
-        let lifecycle =
-            ConnectionLifecycle::<A::Input>::connect(&self.address, &tls, self.role, self.limits)
-                .await
-                .map_err(ManagedSessionAttemptError::Lifecycle)?;
+        let tls = match load_control_tls_material(&self.material, Some(&self.process_identity)) {
+            Ok(tls) => tls,
+            Err(error) => {
+                return ConnectionAttemptOutcome {
+                    admitted: false,
+                    result: Err(ManagedSessionAttemptError::TlsMaterial(error)),
+                };
+            }
+        };
+        let lifecycle = match ConnectionLifecycle::<A::Input>::connect(
+            &self.address,
+            &tls,
+            self.role,
+            self.limits,
+        )
+        .await
+        {
+            Ok(lifecycle) => lifecycle,
+            Err(error) => {
+                return ConnectionAttemptOutcome {
+                    admitted: false,
+                    result: Err(ManagedSessionAttemptError::Lifecycle(error)),
+                };
+            }
+        };
         let outcome = lifecycle.run(adapter, &mut self.applied, on_event).await;
         if outcome.received_valid_snapshot {
             self.reconnect.reset();
         }
-        outcome
-            .result
-            .map_err(ManagedSessionAttemptError::Lifecycle)
+        ConnectionAttemptOutcome {
+            admitted: true,
+            result: outcome
+                .result
+                .map_err(ManagedSessionAttemptError::Lifecycle),
+        }
     }
+}
+
+struct ConnectionAttemptOutcome {
+    admitted: bool,
+    result: Result<(), ManagedSessionAttemptError>,
 }
 
 #[derive(Debug)]

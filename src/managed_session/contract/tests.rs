@@ -1362,3 +1362,42 @@ async fn hosting_409_consecutive_counter_resets_after_session_admission() {
         "1st 409 + 1 admitted session + 2 consecutive 409s after reconnect"
     );
 }
+
+#[tokio::test]
+async fn hosting_409_conflict_budget_does_not_reset_on_pre_admission_errors() {
+    let sequence = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Some(StatusCode::CONFLICT),
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        Some(StatusCode::CONFLICT),
+    ])));
+    let fixture = Fixture::start(Control::StatusSequence(sequence)).await;
+    let limits = ManagedSessionLimits {
+        max_hosting_conflict_attempts: 2,
+        ..ManagedSessionLimits::default()
+    };
+    let mut session = fixture.session_with_limits(
+        ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
+        limits,
+    );
+    let (apply_tx, _apply_rx) = mpsc::unbounded_channel();
+    let error = timeout(
+        STEP,
+        session.run(
+            &mut Applies(apply_tx),
+            |_| std::future::ready(()),
+            std::future::pending::<()>(),
+        ),
+    )
+    .await
+    .expect("hosting session exits after second 409 despite intervening 503")
+    .expect_err("hosting session must exit with HostingSlotOccupied");
+    assert_eq!(
+        error,
+        ManagedSessionRunError::HostingSlotOccupied { attempts: 2 }
+    );
+    assert_eq!(
+        fixture.seen(Method::GET).len(),
+        3,
+        "409 -> 503 -> 409 must not reset the hosting conflict budget before admission"
+    );
+}

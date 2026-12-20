@@ -206,6 +206,33 @@ struct ManagedEndpointHarness {
     stop_tx: Option<oneshot::Sender<()>>,
     runtime_task: JoinHandle<Result<(), String>>,
     controller_view: runewarp::AddressControllerView,
+    dial_attempts: Arc<AtomicUsize>,
+}
+
+struct CountingDial {
+    inner: EndpointTunnelAttempt,
+    attempts: Arc<AtomicUsize>,
+}
+
+impl runewarp::AddressWorkerDial for CountingDial {
+    fn establish(
+        &self,
+        address: runewarp::RelayAddress,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = runewarp::TunnelAttemptOutcome> + Send>>
+    {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.inner.establish(address)
+    }
+
+    fn establish_candidate(
+        &self,
+        address: runewarp::RelayAddress,
+        expected_generation: runewarp::RelayRuntimeGeneration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = runewarp::TunnelAttemptOutcome> + Send>>
+    {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.inner.establish_candidate(address, expected_generation)
+    }
 }
 
 impl ManagedEndpointHarness {
@@ -292,15 +319,20 @@ impl ManagedEndpointHarness {
         )
         .unwrap();
 
+        let dial_attempts = Arc::new(AtomicUsize::new(0));
         let factory: runewarp::AddressWorkerFactory = {
             let settings = Arc::clone(&settings);
             let instance = Arc::clone(&instance);
+            let dial_attempts = Arc::clone(&dial_attempts);
             Arc::new(move |relay_address, control| {
-                let dial = Arc::new(EndpointTunnelAttempt::new(
-                    Arc::clone(&settings),
-                    Arc::clone(&instance),
-                    endpoint_bind_addr,
-                ));
+                let dial = Arc::new(CountingDial {
+                    inner: EndpointTunnelAttempt::new(
+                        Arc::clone(&settings),
+                        Arc::clone(&instance),
+                        endpoint_bind_addr,
+                    ),
+                    attempts: Arc::clone(&dial_attempts),
+                });
                 Box::pin(async move {
                     runewarp::run_address_worker(
                         relay_address,
@@ -360,6 +392,7 @@ impl ManagedEndpointHarness {
             stop_tx: Some(stop_tx),
             runtime_task,
             controller_view,
+            dial_attempts,
         }
     }
 
@@ -437,6 +470,10 @@ impl ManagedEndpointHarness {
 
     fn worker_count(&self) -> usize {
         self.controller_view.worker_count()
+    }
+
+    fn dial_attempts(&self) -> usize {
+        self.dial_attempts.load(Ordering::SeqCst)
     }
 
     fn convergence(&self) -> EndpointAssignmentConvergence {
@@ -1482,11 +1519,50 @@ backend = "tcp://{}"
     backend.1.abort();
 }
 
+async fn spawn_tls_echo_backend(
+    certificate: &CertificateDer<'static>,
+    private_key: &[u8],
+    response: [u8; 4],
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(
+        RustlsServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], private_key_from_der(private_key))
+            .unwrap(),
+    ));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(tcp_stream).await else {
+                    return;
+                };
+                let mut request = [0_u8; 4];
+                while tls_stream.read_exact(&mut request).await.is_ok() {
+                    if tls_stream.write_all(&response).await.is_err() {
+                        break;
+                    }
+                    if tls_stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    (addr, task)
+}
+
 #[tokio::test]
 async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retiring_on_one_session()
 {
     let (backend_cert, backend_key) = make_self_signed_cert(APP_HOSTNAME);
-    let backend = spawn_tls_backend(&backend_cert, &backend_key, *b"pong").await;
+    let backend = spawn_tls_echo_backend(&backend_cert, &backend_key, *b"pong").await;
     let mut harness = ManagedEndpointHarness::start(backend.0, backend_cert.clone()).await;
     let relay_a = harness.spawn_relay_instance().await;
     let addr_a = format!("localhost:{}", relay_a.tunnel_addr.port());
@@ -1501,6 +1577,11 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
     );
     assert_eq!(
         harness.worker_count(),
+        0,
+        "initial empty assignment must spawn zero workers"
+    );
+    assert_eq!(
+        harness.dial_attempts(),
         0,
         "initial empty assignment must make zero Relay dials"
     );
@@ -1520,20 +1601,37 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
         1
     );
 
-    // 2. Transition to active assignment on the same hosting session: traffic flows.
+    // 2. Transition to active assignment on the same hosting session: open a live TLS stream.
     harness.push_assignment("rev-active", &[&addr_a]);
     wait_for_applied(&mut harness.event_rx, "rev-active").await;
     wait_for_state_revision(&harness.control.metrics, "rev-active").await;
-    wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
     wait_until(|| harness.convergence() == EndpointAssignmentConvergence::Converged).await;
     assert_eq!(harness.worker_count(), 1);
+    let dials_after_active = harness.dial_attempts();
+    assert_eq!(dials_after_active, 1, "active assignment dials Relay once");
+
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(root_store_with(&harness.backend_cert))
+            .with_no_client_auth(),
+    ));
+    let tcp = TcpStream::connect(relay_a.visitor_addr).await.unwrap();
+    let mut live_visitor = connector
+        .connect(ServerName::try_from(APP_HOSTNAME.to_owned()).unwrap(), tcp)
+        .await
+        .unwrap();
+    live_visitor.write_all(b"ping").await.unwrap();
+    let mut response = [0_u8; 4];
+    live_visitor.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response, b"pong");
     assert_eq!(
         harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
         1
     );
 
-    // 3. Return to empty assignment on the same session: converged with zero new dials,
-    //    complete empty relays map reported, and live Retiring connection still serves traffic.
+    // 3. Return to empty assignment on the same session: converged with zero new Relay dials,
+    //    complete empty relays map reported, and the existing live Visitor stream stays open
+    //    uninterrupted over the Retiring Tunnel connection.
     harness.push_assignment("rev-empty-2", &[]);
     wait_for_applied(&mut harness.event_rx, "rev-empty-2").await;
     wait_for_state_revision(&harness.control.metrics, "rev-empty-2").await;
@@ -1544,7 +1642,12 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
     assert_eq!(
         harness.worker_count(),
         1,
-        "returning to empty must preserve the Retiring connection without new dials"
+        "returning to empty must preserve the Retiring connection"
+    );
+    assert_eq!(
+        harness.dial_attempts(),
+        dials_after_active,
+        "returning to empty must make zero new Relay dials"
     );
     assert_eq!(
         harness
@@ -1557,15 +1660,26 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
             .cloned(),
         Some(json!({"revision": "rev-empty-2", "relays": {}}))
     );
-    wait_until_visitor_ok(relay_a.visitor_addr, &harness.backend_cert).await;
+    live_visitor.write_all(b"ping").await.unwrap();
+    live_visitor.read_exact(&mut response).await.unwrap();
+    assert_eq!(
+        &response, b"pong",
+        "established stream must remain uninterrupted across active -> empty"
+    );
+    drop(live_visitor);
     assert_eq!(
         harness.control.metrics.tls_accepts.load(Ordering::SeqCst),
         1
     );
 
-    // 4. Remote Relay closure ends the Retiring connection cleanly without reconnecting.
+    // 4. Remote Relay closure ends the Retiring connection cleanly with zero new dials.
     relay_a.close_remotely().await;
     wait_until(|| harness.worker_count() == 0).await;
+    assert_eq!(
+        harness.dial_attempts(),
+        dials_after_active,
+        "Retiring closure must not trigger any new Relay dial"
+    );
     assert_eq!(
         harness.convergence(),
         EndpointAssignmentConvergence::Converged

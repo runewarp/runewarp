@@ -1476,38 +1476,42 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
     );
     assert_eq!(static_out.stdout, b"static:ping");
 
-    // 3. Two simultaneous `runewarp connect` callers sharing the same Endpoint identity key
-    //    succeed independently on `caller` sessions alongside the hosting session.
-    let (caller_a, caller_b) = tokio::join!(
-        managed_site.connect(&["self-peer/echo"], b"caller-a", &[]),
-        managed_site.connect(&["self-peer/echo"], b"caller-b", &[]),
-    );
-    for (label, output, expected) in [
-        ("caller-a", caller_a, b"managed:caller-a".as_slice()),
-        ("caller-b", caller_b, b"managed:caller-b".as_slice()),
-    ] {
-        assert!(
-            output.status.success(),
-            "{label} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, expected);
-        assert!(
-            output.stderr.is_empty(),
-            "{label} stderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    // 3. Open two simultaneous `runewarp connect` callers sharing the same Endpoint identity key
+    //    and hold both caller sessions open while a competing hosting `runewarp run` receives
+    //    409 Conflict and exhausts its bounded retries.
+    let mut caller_a = managed_site.spawn_connect(&["self-peer/echo"], &[]);
+    let mut caller_b = managed_site.spawn_connect(&["self-peer/echo"], &[]);
+    let mut caller_a_stdin = caller_a.stdin.take().unwrap();
+    let mut caller_b_stdin = caller_b.stdin.take().unwrap();
+    // Wait until both caller sessions have reported on Control alongside the incumbent host.
+    {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let distinct_sessions: std::collections::HashSet<String> = control
+                .reports()
+                .into_iter()
+                .filter(|report| report.identity == home.endpoint_identity)
+                .map(|report| report.session)
+                .collect();
+            if distinct_sessions.len() >= 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected 3 distinct sessions (1 host + 2 callers), got: {distinct_sessions:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
-    // 4. A second competing hosting `runewarp run` receives 409 Conflict, exits cleanly after
-    //    bounded retries, and cannot displace the incumbent hosting session.
+    // 4. Start the competing hosting `runewarp run` while both callers remain open.
     let competing = managed_site
         .command(&["run", "--config", "config.toml"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let competing_output = tokio::task::spawn_blocking(move || {
+    let competing_task = tokio::task::spawn_blocking(move || {
         let mut child = competing;
         // 5 attempts with jittered backoff [1, 2, 3, 5]s takes at most 11s.
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1522,9 +1526,33 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
             std::thread::sleep(Duration::from_millis(25));
         }
         child.wait_with_output().unwrap()
-    })
-    .await
-    .unwrap();
+    });
+
+    // Wait for the competing host's first 409 Conflict, then finish caller A during retries.
+    {
+        let deadline = Instant::now() + STEP;
+        while control.hosting_conflicts() < 1 {
+            assert!(Instant::now() < deadline, "expected first 409 Conflict");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    std::io::Write::write_all(&mut caller_a_stdin, b"caller-a").unwrap();
+    drop(caller_a_stdin);
+    let caller_a_out = exited(caller_a).await;
+    assert!(
+        caller_a_out.status.success(),
+        "caller-a failed during conflict: {}",
+        String::from_utf8_lossy(&caller_a_out.stderr)
+    );
+    assert_eq!(caller_a_out.stdout, b"managed:caller-a");
+    assert!(
+        caller_a_out.stderr.is_empty(),
+        "caller-a stderr: {}",
+        String::from_utf8_lossy(&caller_a_out.stderr)
+    );
+
+    // Competing host exhausts its 5 bounded attempts and exits nonzero without displacing incumbent.
+    let competing_output = competing_task.await.unwrap();
     assert!(
         !competing_output.status.success(),
         "competing hosting process must exit nonzero"
@@ -1540,7 +1568,23 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
         "competing host must stop after the bounded 5 attempts"
     );
 
-    // Incumbent hosting process was never displaced and still serves calls.
+    // Caller B, held open across the entire conflict and exit, finishes cleanly.
+    std::io::Write::write_all(&mut caller_b_stdin, b"caller-b").unwrap();
+    drop(caller_b_stdin);
+    let caller_b_out = exited(caller_b).await;
+    assert!(
+        caller_b_out.status.success(),
+        "caller-b failed after conflict exhaustion: {}",
+        String::from_utf8_lossy(&caller_b_out.stderr)
+    );
+    assert_eq!(caller_b_out.stdout, b"managed:caller-b");
+    assert!(
+        caller_b_out.stderr.is_empty(),
+        "caller-b stderr: {}",
+        String::from_utf8_lossy(&caller_b_out.stderr)
+    );
+
+    // Incumbent hosting process was never displaced and still serves fresh calls.
     let after_conflict = managed_site
         .connect(&["self-peer/echo"], b"still-alive", &[])
         .await;

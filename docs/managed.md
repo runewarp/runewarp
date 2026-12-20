@@ -83,7 +83,7 @@ Relative `ca-file` and `identity-key` paths in TOML resolve from the selected co
 | Control TLS trust | System roots (default) or root `ca-file` / `--ca-file` | Validates the certificate Control presents |
 | Tunnel listener | Relay certificate (`[acme]` or `cert-file`/`key-file`) / Endpoint identity | Unchanged data-path trust; separate from Relay identity |
 
-**Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key, and creates it only when the defaulted path is missing on first start; it never rotates or watches it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Identity keys and trust material are reloaded for each new Managed-session connection attempt, not per HTTP request.
+**Relay identity** is not the **Relay certificate**. Core validates and loads the Relay identity key, and creates it only when the defaulted path is missing on first start; it never rotates or watches it. Core builds each role's identity certificate in memory from its key; Control admits it by SPKI fingerprint alone, without CA chain checks. Each Managed Relay and Managed Endpoint records its SPKI identity fingerprint at startup. On each new Managed-session connection attempt (and on Managed Endpoint `SIGHUP` reload or Tunnel reconnect), Core reloads trust roots (`ca-file` or system) and rebuilds the in-memory certificate, permitting Control/Relay CA updates and same-SPKI certificate regeneration without a restart, while refusing any key whose SPKI fingerprint differs with an actionable restart requirement. No new Managed stream is opened under a changed identity, and no prior authorization or grants are carried onto another identity. Changing a Managed process's identity requires restarting the process, which then waits for fresh Control input before serving or dialing traffic.
 
 ## Transport contract
 
@@ -424,7 +424,8 @@ Service selection, Services, Forwards, Local backends, and TLS mode remain Endpo
 | SSE / invalid session-incarnation header / silence / first-snapshot / malformed or unknown event / connection loss | Close HTTP/2 connection; reconnect in-process |
 | Invalid snapshot input or apply error | `Rejected`; SSE stays open; prior live state retained |
 | State `PUT` failure | Close HTTP/2 connection; reconnect in-process; report the new connection's first snapshot |
-| Post-start TLS material reload failure | Recoverable in-process via reconnect |
+| Post-start TLS material reload failure (missing/unreadable CA or key) | Recoverable in-process via reconnect |
+| Changed identity fingerprint on Managed reconnect or reload | Refused with an actionable restart requirement; no new Managed stream or Tunnel dial is opened under the changed key; restart required (fresh process waits for fresh Control input) |
 | Control TLS terminator without TLS 1.3 or X25519MLKEM768 | Handshake fails; reconnect in-process; log names the upgrade |
 | Per-address DNS / connect / authorization failures (Endpoint) | Isolated worker retry |
 | Unrecoverable Endpoint controller or worker-task failure | Exit nonzero |
@@ -493,6 +494,7 @@ Successful response: `204` with an empty body.
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
 | Snapshot with empty `"revision":""` | Session failure → reconnect | Unit coverage in `src/managed_session/snapshot.rs` |
 | Snapshot over 4 MiB | Session failure → reconnect, before any parsing | Unit coverage in `src/managed_session/snapshot.rs` |
+| Identity key replaced with a different SPKI fingerprint under a running Managed process | Refused before opening a new Control TLS/HTTP/2 stream or Tunnel dial, logging an actionable restart requirement; same-SPKI cert regeneration and CA updates continue to succeed | `tests/managed_session_downlink.rs`, `tests/managed_relay_authorization.rs`, `tests/managed_endpoint_assignment.rs` |
 | Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
 
 Black-box fixtures under `tests/managed_session_*.rs`, `tests/managed_relay_authorization.rs`, and `tests/managed_endpoint_assignment.rs` are the executable reference for session, Relay, and Endpoint outcomes.
@@ -573,6 +575,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Gate managed Relay readiness on the first successful apply; retain authorization through later Control loss
 - [ ] Keep **Relay readiness** available for a valid empty Tunnel collection while authorizing no work
 - [ ] Maintain managed Endpoint assignments independently per address; Retire removals without local close; re-adopt on re-add
+- [ ] Pin the process's startup SPKI identity fingerprint and refuse a changed identity key on reload or live reconnect with an actionable restart requirement, opening no new Managed stream under the changed identity while still permitting same-SPKI certificate regeneration and Control CA updates without restart
 - [ ] Keep applied state memory-only across process restart
 - [ ] Keep the Managed session active through Relay graceful shutdown until final process exit, and after a Managed drain until the process is terminated
 - [ ] Finish a Managed drain within `graceful-shutdown-duration` (from `relay.toml`) of its start

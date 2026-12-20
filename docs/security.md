@@ -178,7 +178,7 @@ The Managed-session protocol, endpoints, and Control interoperability checklist 
 
 The successful Managed downlink must carry exactly one `runewarp-contract: 2` and exactly one canonical UUIDv7 `runewarp-session-id`. On `GET /v1/relay/events`, the Relay also sends exactly one canonical UUIDv7 `runewarp-relay-generation` identifying the running Relay process before Control allocates a session or sends grants, keeping the same value across reconnects within that process and minting a fresh one on restart. Core validates the response headers before accepting snapshots and echoes the session ID on every state PUT for that downlink. Control validates the Relay generation at stream open (rejecting missing, invalid, and conflicting bindings before session allocation) and compares the session incarnation before report mutation alongside the existing identity, role and source-connection checks. Neither header replaces mTLS or grants authority, and `runewarp-session-id` stays distinct from `runewarp-relay-generation`. UUIDv7 reveals its mint time, so both IDs are correlation metadata rather than secrets. Both runtime roles and Control require a coordinated compatible upgrade.
 
-Identity keys and trust material are loaded when establishing each new Managed-session connection. Post-start reload failures remain recoverable in-process through the existing reconnect policy.
+Trust material and the in-memory identity certificate are reloaded when establishing each new Managed-session connection, so Control CA updates and same-SPKI certificate regeneration take effect without a restart. Each Managed Relay and Managed Endpoint pins its startup SPKI identity fingerprint and refuses any key with a different fingerprint on reload or live reconnect with an actionable restart requirement, opening no new Managed stream or Tunnel dial under the changed identity and carrying no prior authorization onto another identity. Other post-start reload failures remain recoverable in-process through the existing reconnect policy.
 
 ## Crypto provider and key exchange
 
@@ -259,7 +259,7 @@ At startup, `runewarp relay` checks only that `key-file` matches the leaf in `ce
 
 Existing QUIC connections continue with the certificate from their original handshake until they reconnect.
 
-Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (`ca-file` or system) and `identity-key`. Material replacement therefore takes effect on reconnect without changing established Tunnel connections.
+Each new Tunnel-connection attempt reloads the Endpoint's selected trust roots (`ca-file` or system) and rebuilds its in-memory certificate from `identity-key`. In Static mode, replacing `identity-key` or `ca-file` takes effect on reconnect without changing established Tunnel connections. In Managed mode, CA updates and same-SPKI certificate regeneration take effect on reconnect, while a changed `identity-key` SPKI fingerprint is refused until process restart.
 
 ### Service certificates (TLS termination)
 

@@ -17,13 +17,15 @@ use crate::metrics::EndpointMetrics;
 use crate::startup::ServiceTlsSources;
 use crate::tls_material::LeafTlsMaterial;
 use crate::{
-    ConfigReloadOutcome, ConfigReloadRequests, EndpointConfig, EndpointConfigSource,
-    OrderlyShutdown, RelayAddress, ServiceConfig, runtime_log,
+    ConfigReloadOutcome, ConfigReloadRequests, EndpointAdmission, EndpointConfig,
+    EndpointConfigSource, EndpointIdentity, IdentityKey, IdentityRole, OrderlyShutdown,
+    RelayAddress, ServiceConfig, runtime_log,
 };
 
 /// Applies reload requests to one Endpoint instance's Services snapshot and, in Static mode,
 /// its address controller.
 pub(crate) struct EndpointConfigReloader {
+    process_identity: EndpointIdentity,
     services: LiveServices,
     /// Pins and peer Services, and in Static mode the Relays peers are reached through.
     forwarding: Arc<Forwarding>,
@@ -39,7 +41,9 @@ pub(crate) struct EndpointConfigReloader {
 }
 
 impl EndpointConfigReloader {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        process_identity: EndpointIdentity,
         services: LiveServices,
         forwarding: Arc<Forwarding>,
         tls: ServiceTlsSources,
@@ -49,6 +53,7 @@ impl EndpointConfigReloader {
         running: EndpointConfig,
     ) -> Self {
         Self {
+            process_identity,
             services,
             forwarding,
             relays: None,
@@ -99,15 +104,33 @@ impl EndpointConfigReloader {
         }
         let source = self.source.clone();
         let running = self.running.clone();
-        let candidate =
-            tokio::task::spawn_blocking(move || source.reload_candidate(&running)).await;
+        let process_identity = self.process_identity.clone();
+        let candidate = tokio::task::spawn_blocking(move || {
+            let candidate = source
+                .reload_candidate(&running)
+                .map_err(|rejection| rejection.to_string())?;
+            if running.admission == EndpointAdmission::Managed {
+                let key = IdentityKey::read(&candidate.config.identity_key)
+                    .map_err(|error| error.to_string())?;
+                let found = key.endpoint_identity();
+                if found != process_identity {
+                    return Err(crate::identity::format_identity_change_error(
+                        IdentityRole::Endpoint,
+                        &process_identity,
+                        &found,
+                    ));
+                }
+            }
+            Ok::<_, String>(candidate)
+        })
+        .await;
         // Shutdown may have started while the files were read: apply nothing new.
         if shutdown.mode().is_some() {
             return None;
         }
         let candidate = match candidate {
             Ok(Ok(candidate)) => candidate,
-            Ok(Err(rejection)) => return Some(self.reject(&rejection.to_string())),
+            Ok(Err(rejection)) => return Some(self.reject(&rejection)),
             Err(error) => {
                 return Some(self.reject(&format!("config reload task failed: {error}")));
             }
@@ -867,5 +890,99 @@ backend = "tcp://127.0.0.1:6443"
         for outcome in ConfigReloadOutcome::ALL {
             assert_eq!(fixture.reloads(outcome.as_str()), 0.0);
         }
+    }
+
+    #[tokio::test]
+    async fn managed_reload_refuses_changed_identity_fingerprint_and_keeps_running_services() {
+        let directory = tempfile::tempdir().unwrap();
+        let key_path = directory.path().join("identity.key");
+        let original_key = crate::IdentityKey::generate().unwrap();
+        fs::write(&key_path, original_key.to_pem()).unwrap();
+        let config_path = directory.path().join("config.toml");
+        let managed_toml = |services: &str| {
+            format!(
+                r#"
+control = "control.example.test"
+identity-key = "identity.key"
+{services}
+"#
+            )
+        };
+        fs::write(
+            &config_path,
+            managed_toml(&passthrough("app.example.test", 8443)),
+        )
+        .unwrap();
+        let source = EndpointConfigSource::from_cli(
+            Some(config_path.clone()),
+            EndpointRuntimeArgs::default(),
+        )
+        .unwrap();
+        let running = source.resolve().unwrap();
+        let instance = EndpointInstancePrep::prepare(&running).await.unwrap();
+        let mut reloader = instance.config_reloader(source, running);
+        let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+
+        // Replace identity key on disk with a different key and add a new Service.
+        let replacement_key = crate::IdentityKey::generate().unwrap();
+        fs::write(&key_path, replacement_key.to_pem()).unwrap();
+        fs::write(
+            &config_path,
+            managed_toml(&format!(
+                "{}{}",
+                passthrough("app.example.test", 8443),
+                passthrough("new.example.test", 7443),
+            )),
+        )
+        .unwrap();
+
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Rejected)
+        );
+        let services = instance.live_services();
+        assert!(
+            services
+                .load()
+                .select(&crate::PublicHostname::try_from("new.example.test").unwrap())
+                .is_none(),
+            "rejected Managed reload must keep the running Services snapshot"
+        );
+
+        // Restoring the original key (same SPKI) lets reload succeed without restart.
+        fs::write(&key_path, original_key.to_pem()).unwrap();
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Applied)
+        );
+        assert!(
+            services
+                .load()
+                .select(&crate::PublicHostname::try_from("new.example.test").unwrap())
+                .is_some(),
+            "restored same-SPKI key must allow Managed reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_reload_permits_changed_identity_on_disk() {
+        let mut fixture = Fixture::new(&passthrough("app.example.test", 8443)).await;
+        let replacement_key = crate::IdentityKey::generate().unwrap();
+        fs::write(
+            fixture.directory.path().join("identity.key"),
+            replacement_key.to_pem(),
+        )
+        .unwrap();
+        fixture.edit(&format!(
+            "{}{}",
+            passthrough("app.example.test", 8443),
+            passthrough("new.example.test", 7443),
+        ));
+
+        assert_eq!(fixture.reload().await, Some(ConfigReloadOutcome::Applied));
+        assert_eq!(
+            fixture.backend("new.example.test").as_deref(),
+            Some("127.0.0.1:7443")
+        );
     }
 }

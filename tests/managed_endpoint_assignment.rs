@@ -75,6 +75,7 @@ impl FixtureMetrics {
 
 struct ControlFixture {
     port: u16,
+    admission: PinnedSpkiAdmission,
     metrics: Arc<FixtureMetrics>,
     snapshot_tx: mpsc::UnboundedSender<String>,
     shutdown: Arc<tokio::sync::Notify>,
@@ -92,7 +93,8 @@ impl ControlFixture {
     ) -> Self {
         let listener = TcpListener::bind(localhost(0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let acceptor = build_control_acceptor(material);
+        let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
+        let acceptor = build_control_acceptor(material, &admission);
         let metrics = Arc::new(FixtureMetrics::with_contract_markers(contract_markers));
         let (snapshot_tx, snapshot_rx) = mpsc::unbounded_channel();
         let snapshot_rx = Arc::new(AsyncMutex::new(snapshot_rx));
@@ -137,6 +139,7 @@ impl ControlFixture {
 
         Self {
             port,
+            admission,
             metrics,
             snapshot_tx,
             shutdown,
@@ -1076,9 +1079,11 @@ fn root_store_with(certificate: &CertificateDer<'static>) -> RootCertStore {
     roots
 }
 
-fn build_control_acceptor(material: &ControlMtlsMaterial) -> TlsAcceptor {
-    let endpoint_verifier =
-        PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]).verifier();
+fn build_control_acceptor(
+    material: &ControlMtlsMaterial,
+    admission: &PinnedSpkiAdmission,
+) -> TlsAcceptor {
+    let endpoint_verifier = admission.verifier();
 
     let control_certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_slice_iter(material.control_cert_pem.as_bytes())
@@ -1269,4 +1274,175 @@ async fn managed_endpoint_requires_contract_marker_2_before_apply_or_dialing() {
     relay.close_remotely().await;
     backend.1.abort();
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_endpoint_refuses_identity_change_on_reconnect_and_fresh_process_requires_fresh_input()
+ {
+    let (backend_cert, backend_key) = make_self_signed_cert(APP_HOSTNAME);
+    let backend = spawn_tls_backend(&backend_cert, &backend_key, *b"pong").await;
+
+    let material = generate_control_mtls_material("runewarp-endpoint-id-a");
+    let replacement_key_pem = runewarp::IdentityKey::generate().unwrap().to_pem();
+    let identity_a = identity_from_key_pem(&material.endpoint_key_pem);
+    let identity_b = identity_from_key_pem(&replacement_key_pem);
+
+    let control = ControlFixture::start(&material).await;
+    control.admission.pin_key(&replacement_key_pem);
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let _control_paths = write_control_ca_and_certs(tempdir.path(), &material);
+    let identity_path = tempdir.path().join("endpoint.key");
+    fs::write(&identity_path, &material.endpoint_key_pem).unwrap();
+
+    // Start a Relay authorizing both identity A and identity B, trusting both CAs in one bundle.
+    let relay_certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let relay_cert_pem = relay_certified.cert.pem();
+    let relay_key = relay_certified.signing_key.serialize_der();
+    let relay_cert = CertificateDer::from(relay_certified.cert);
+    let combined_ca_path = tempdir.path().join("combined-ca.crt");
+    fs::write(
+        &combined_ca_path,
+        format!("{}\n{relay_cert_pem}", material.ca_cert_pem),
+    )
+    .unwrap();
+    let relay_hostname = RelayHostname::try_from("localhost").unwrap();
+    let authorization = RelayAuthorization::from_static_tunnels(
+        &relay_hostname,
+        &[RelayTunnelConfig {
+            id: None,
+            public_hostnames: vec![PublicHostname::try_from(APP_HOSTNAME).unwrap().into()],
+            authorized_endpoint_identities: vec![identity_a, identity_b],
+            http_redirect: false,
+            visitor_networks: None,
+        }],
+    )
+    .unwrap();
+    let relay = Relay::bind(RelayBindConfig {
+        visitor_bind_addrs: vec![localhost(0)],
+        tunnel_connection_bind_addrs: vec![first_localhost_address(0).await],
+        readiness_bind_addrs: Vec::new(),
+        metrics_bind_addrs: Vec::new(),
+        relay_hostname,
+        authorization: authorization.clone(),
+        visitor_tls_config: None,
+        quic_server_config: make_relay_tunnel_h3_config(
+            vec![relay_cert],
+            private_key_from_der(&relay_key),
+            Arc::new(authorization),
+        )
+        .unwrap(),
+        admission: RelayAdmission::Static,
+        transport_keys: runewarp::RelayTransportKeys::generate(),
+    })
+    .await
+    .unwrap();
+    let relay_visitor_addr = relay.visitor_addr().unwrap();
+    let relay_tunnel_addr = format!("localhost:{}", relay.tunnel_addr().unwrap().port());
+    let relay_task = tokio::spawn(relay.run());
+
+    let config_path = tempdir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+control = "localhost:{}"
+ca-file = "combined-ca.crt"
+identity-key = "endpoint.key"
+
+[[service]]
+visitor-hostnames = ["{APP_HOSTNAME}"]
+backend = "tcp://{}"
+"#,
+            control.port, backend.0
+        ),
+    )
+    .unwrap();
+    let endpoint_config = || runewarp::load_endpoint_config(&config_path).unwrap();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // 1. Running Managed Endpoint receives assignment and serves Visitor traffic.
+            let runtime1 = runewarp::EndpointRuntime::prepare(&endpoint_config(), localhost(0))
+                .await
+                .expect("endpoint runtime 1 prepares");
+            let (shutdown1_tx, shutdown1_rx) = tokio::sync::oneshot::channel();
+            let task1 = tokio::task::spawn_local(async move {
+                let _ = runtime1
+                    .run(async move {
+                        let _ = shutdown1_rx.await;
+                        Ok(runewarp::ShutdownMode::Fast)
+                    })
+                    .await;
+            });
+
+            control.push_snapshot(snapshot_sse(
+                "ep-1",
+                &format!(r#"{{"relays":["{relay_tunnel_addr}"]}}"#),
+            ));
+            wait_until_visitor_ok(relay_visitor_addr, &backend_cert).await;
+            assert_eq!(control.metrics.tls_accepts.load(Ordering::SeqCst), 1);
+
+            // 2. Replace Endpoint identity key on disk under the running process and force reconnect.
+            fs::write(&identity_path, &replacement_key_pem).unwrap();
+            control.push_snapshot("event: patch\ndata: {}\n\n".to_owned());
+
+            sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                control.metrics.tls_accepts.load(Ordering::SeqCst),
+                1,
+                "running Managed Endpoint must refuse changed identity and never open a new Control stream"
+            );
+
+            let _ = shutdown1_tx.send(());
+            let _ = timeout(Duration::from_secs(5), task1).await;
+
+            // 3. Fresh Managed Endpoint process with the replacement key must require fresh Control input
+            //    before dialing any Relay or serving Visitor traffic.
+            let runtime2 = runewarp::EndpointRuntime::prepare(&endpoint_config(), localhost(0))
+                .await
+                .expect("endpoint runtime 2 prepares with replacement key");
+            let (shutdown2_tx, shutdown2_rx) = tokio::sync::oneshot::channel();
+            let task2 = tokio::task::spawn_local(async move {
+                let _ = runtime2
+                    .run(async move {
+                        let _ = shutdown2_rx.await;
+                        Ok(runewarp::ShutdownMode::Fast)
+                    })
+                    .await;
+            });
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if control.metrics.tls_accepts.load(Ordering::SeqCst) >= 2 {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("fresh Endpoint process with replacement key must connect to Control");
+
+            assert!(
+                visitor_ping(relay_visitor_addr, &backend_cert)
+                    .await
+                    .is_err(),
+                "fresh Endpoint process must not dial Relays until fresh Control input applies"
+            );
+
+            control.push_snapshot(snapshot_sse(
+                "ep-2",
+                &format!(r#"{{"relays":["{relay_tunnel_addr}"]}}"#),
+            ));
+            wait_until_visitor_ok(relay_visitor_addr, &backend_cert).await;
+
+            let _ = shutdown2_tx.send(());
+            let _ = timeout(Duration::from_secs(5), task2).await;
+        })
+        .await;
+
+    relay_task.abort();
+    control.shutdown().await;
+    backend.1.abort();
 }

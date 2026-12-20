@@ -1461,4 +1461,121 @@ backend = "tcp://127.0.0.1:443"
             "material load failure must not send packets to IPv4 candidate"
         );
     }
+
+    #[tokio::test]
+    async fn managed_changed_identity_fails_at_once_without_dialing_candidates() {
+        let mut fixture = DualStackFixture::new().await;
+        let mut settings = (*fixture.settings).clone();
+        settings.admission = crate::EndpointAdmission::Managed;
+        settings.relay_addresses.clear();
+        settings.control = Some(crate::ControlConfig {
+            address: crate::ControlAddress::parse("control.example.test").unwrap(),
+            trust: crate::ControlTrust::System,
+        });
+        fixture.settings = Arc::new(settings);
+        fixture.instance = EndpointInstancePrep::prepare(&fixture.settings)
+            .await
+            .unwrap();
+
+        let replacement = crate::generate_endpoint_identity().unwrap();
+        std::fs::write(&fixture.settings.identity_key, &replacement.private_key_pem).unwrap();
+
+        let peer_v6 = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        peer_v6.set_nonblocking(true).unwrap();
+        let peer_v4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_v4.set_nonblocking(true).unwrap();
+
+        let dial = EndpointTunnelAttempt::with_resolver(
+            Arc::clone(&fixture.settings),
+            Arc::clone(&fixture.instance),
+            Arc::new(ScriptedResolver {
+                results: Mutex::new(VecDeque::from([Ok(vec![
+                    peer_v6.local_addr().unwrap(),
+                    peer_v4.local_addr().unwrap(),
+                ])])),
+            }),
+        );
+
+        let outcome = dial
+            .establish(RelayAddress::parse("tunnel.example.test").unwrap())
+            .await;
+
+        match outcome {
+            TunnelAttemptOutcome::FatalLocalMaterial(message) => {
+                assert!(
+                    message.contains("identity fingerprint changed")
+                        && message.contains("restart the process"),
+                    "expected actionable restart-required diagnostic, got: {message}"
+                );
+            }
+            TunnelAttemptOutcome::Connected { .. } => {
+                panic!("managed Endpoint must refuse changed identity on Tunnel reconnect")
+            }
+            TunnelAttemptOutcome::Retryable(failure) => {
+                panic!(
+                    "expected FatalLocalMaterial, got Retryable: {}",
+                    failure.message
+                )
+            }
+        }
+        let mut buf = [0_u8; 64];
+        assert_eq!(
+            peer_v6.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "changed identity must not send packets to IPv6 candidate"
+        );
+        assert_eq!(
+            peer_v4.recv_from(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "changed identity must not send packets to IPv4 candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_changed_identity_reloads_on_tunnel_reconnect() {
+        let mut fixture = DualStackFixture::new().await;
+        let replacement = crate::generate_endpoint_identity().unwrap();
+        fixture.endpoint_identity = replacement.endpoint_identity.clone();
+        let (relay_addr, _generation, relay_task) = fixture
+            .start_relay(
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            )
+            .await;
+
+        std::fs::write(&fixture.settings.identity_key, &replacement.private_key_pem).unwrap();
+
+        let dial = EndpointTunnelAttempt::with_resolver(
+            Arc::clone(&fixture.settings),
+            Arc::clone(&fixture.instance),
+            Arc::new(ScriptedResolver {
+                results: Mutex::new(VecDeque::from([Ok(vec![relay_addr])])),
+            }),
+        );
+
+        let outcome = dial
+            .establish(RelayAddress::parse("tunnel.example.test").unwrap())
+            .await;
+
+        match outcome {
+            TunnelAttemptOutcome::Connected {
+                resolved_relay_addr,
+                ..
+            } => {
+                assert_eq!(resolved_relay_addr, Some(relay_addr));
+            }
+            TunnelAttemptOutcome::FatalLocalMaterial(message) => {
+                panic!("Static mode must keep reloading identity key on reconnect: {message}")
+            }
+            TunnelAttemptOutcome::Retryable(failure) => {
+                panic!(
+                    "Static mode should connect with replacement key, got Retryable: {}",
+                    failure.message
+                )
+            }
+        }
+
+        relay_task.abort();
+        let _ = relay_task.await;
+    }
 }

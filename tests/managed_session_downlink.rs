@@ -72,6 +72,7 @@ struct FixtureMetrics {
     tls_accepts: AtomicUsize,
     request_paths: Mutex<Vec<String>>,
     peer_cert_fingerprints: Mutex<Vec<String>>,
+    peer_cert_ders: Mutex<Vec<Vec<u8>>>,
     concurrent_sse: AtomicUsize,
     max_concurrent_sse: AtomicUsize,
     redirect_target_hits: AtomicUsize,
@@ -87,6 +88,7 @@ impl FixtureMetrics {
             tls_accepts: AtomicUsize::new(0),
             request_paths: Mutex::new(Vec::new()),
             peer_cert_fingerprints: Mutex::new(Vec::new()),
+            peer_cert_ders: Mutex::new(Vec::new()),
             concurrent_sse: AtomicUsize::new(0),
             max_concurrent_sse: AtomicUsize::new(0),
             redirect_target_hits: AtomicUsize::new(0),
@@ -100,6 +102,7 @@ impl FixtureMetrics {
         &self,
         alpn: Option<Vec<u8>>,
         peer_fingerprint: Option<String>,
+        peer_cert_der: Option<Vec<u8>>,
         group: Option<NamedGroup>,
     ) {
         self.tls_accepts.fetch_add(1, Ordering::SeqCst);
@@ -109,6 +112,9 @@ impl FixtureMetrics {
                 .lock()
                 .unwrap()
                 .push(fingerprint);
+        }
+        if let Some(der) = peer_cert_der {
+            self.peer_cert_ders.lock().unwrap().push(der);
         }
         self.negotiated_alpn.lock().unwrap().push(alpn);
     }
@@ -141,6 +147,7 @@ impl FixtureMetrics {
 struct ControlFixture {
     port: u16,
     admission: PinnedSpkiAdmission,
+    acceptor: Arc<Mutex<TlsAcceptor>>,
     metrics: Arc<FixtureMetrics>,
     shutdown: Arc<Notify>,
     task: JoinHandle<()>,
@@ -161,12 +168,15 @@ impl ControlFixture {
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
-        let acceptor = build_control_acceptor(material, &admission, tls);
+        let acceptor = Arc::new(Mutex::new(build_control_acceptor(
+            material, &admission, tls,
+        )));
         let metrics = Arc::new(FixtureMetrics::new());
         let behavior = Arc::new(Mutex::new(behavior));
         let shutdown = Arc::new(Notify::new());
         let shutdown_wait = shutdown.clone();
 
+        let acceptor_task = acceptor.clone();
         let metrics_task = metrics.clone();
         let behavior_task = behavior.clone();
         let task = tokio::spawn(async move {
@@ -178,7 +188,7 @@ impl ControlFixture {
                 let Ok((tcp, _)) = accept else {
                     break;
                 };
-                let acceptor = acceptor.clone();
+                let acceptor = acceptor_task.lock().unwrap().clone();
                 let metrics = metrics_task.clone();
                 let behavior = behavior_task.clone();
                 tokio::spawn(async move {
@@ -195,14 +205,15 @@ impl ControlFixture {
                     };
                     let (_, connection) = tls.get_ref();
                     let alpn = connection.alpn_protocol().map(|value| value.to_vec());
-                    let peer_fingerprint = connection
+                    let peer_cert = connection
                         .peer_certificates()
-                        .and_then(|certs| certs.first())
-                        .map(cert_fingerprint);
+                        .and_then(|certs| certs.first());
+                    let peer_fingerprint = peer_cert.map(cert_fingerprint);
+                    let peer_cert_der = peer_cert.map(|cert| cert.as_ref().to_vec());
                     let group = connection
                         .negotiated_key_exchange_group()
                         .map(|group| group.name());
-                    metrics.record_tls_accept(alpn, peer_fingerprint, group);
+                    metrics.record_tls_accept(alpn, peer_fingerprint, peer_cert_der, group);
 
                     let service = service_fn({
                         let metrics = metrics.clone();
@@ -225,10 +236,16 @@ impl ControlFixture {
         Self {
             port,
             admission,
+            acceptor,
             metrics,
             shutdown,
             task,
         }
+    }
+
+    fn replace_server_tls(&self, material: &ControlMtlsMaterial) {
+        let next = build_control_acceptor(material, &self.admission, ControlTls::Default);
+        *self.acceptor.lock().unwrap() = next;
     }
 
     fn control_address(&self) -> ControlAddress {
@@ -1173,66 +1190,178 @@ async fn wrong_content_type_is_treated_as_session_failure() {
 }
 
 #[tokio::test]
-async fn replaced_identity_key_reaches_control_after_reconnect() {
-    let material_a = generate_control_mtls_material("runewarp-endpoint-a");
-    let endpoint_b_key_pem = generate_control_endpoint_identity();
-    let fixture = ControlFixture::start(&material_a, SseBehavior::SuccessSnapshot).await;
-    fixture.admission.pin_key(&endpoint_b_key_pem);
-    let dir = tempdir().unwrap();
-    let paths = write_control_ca_and_certs(dir.path(), &material_a);
-    let session = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
+async fn changed_identity_key_is_refused_on_live_reconnect_for_both_roles() {
+    let logs = log_capture::Logs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
 
-    let mut handle = spawn_endpoint_session(fixture.control_address(), session).await;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_for_applied(&mut handle.event_rx),
-    )
-    .await
-    .expect("first snapshot should apply before identity reload");
+    for role in [
+        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ] {
+        let material_a = generate_control_mtls_material("runewarp-role-a");
+        let replacement_key_pem = generate_control_endpoint_identity();
+        let fixture = ControlFixture::start(&material_a, SseBehavior::SuccessSnapshot).await;
+        fixture.admission.pin_key(&replacement_key_pem);
+        let dir = tempdir().unwrap();
+        let paths = write_control_ca_and_certs(dir.path(), &material_a);
+        let logged_before = logs.read().len();
 
-    let first_fingerprint = {
-        let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
-        fingerprints[0].clone()
-    };
+        let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_applied(&mut handle.event_rx),
+        )
+        .await
+        .expect("first snapshot should apply before identity replacement");
 
-    fs::write(&paths.endpoint_key, &endpoint_b_key_pem).unwrap();
+        let first_fingerprint = {
+            let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
+            fingerprints[0].clone()
+        };
 
-    // Force reconnect so the next handshake reloads identity paths from disk.
-    tokio::time::pause();
-    tokio::time::advance(MANAGED_SESSION_SILENCE_TIMEOUT + Duration::from_secs(1)).await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_for_reconnecting(&mut handle.event_rx),
-    )
-    .await
-    .expect("silence should force reconnect after identity rewrite");
-    tokio::time::resume();
+        // Replace the identity key on disk under the running ManagedSession.
+        fs::write(&paths.endpoint_key, &replacement_key_pem).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if fixture.metrics.tls_accepts.load(Ordering::SeqCst) >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Force reconnect via silence timeout; the reconnect attempt must refuse the changed key.
+        tokio::time::pause();
+        tokio::time::advance(MANAGED_SESSION_SILENCE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
         }
-    })
-    .await
-    .expect("identity reload requires a second TLS handshake");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_reconnecting(&mut handle.event_rx),
+        )
+        .await
+        .expect("silence should trigger reconnect");
 
-    {
-        let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
-        assert!(fingerprints.len() >= 2);
-        assert_ne!(fingerprints[0], fingerprints[1]);
-        assert_eq!(fingerprints[0], first_fingerprint);
-        let expected_b = key_fingerprint(&endpoint_b_key_pem);
-        assert_eq!(fingerprints[1], expected_b);
+        // Advance past the first reconnect backoff so the refused attempt runs.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_reconnecting(&mut handle.event_rx),
+        )
+        .await
+        .expect("changed identity key must be refused and enter backoff");
+
+        assert_eq!(
+            fixture.metrics.tls_accepts.load(Ordering::SeqCst),
+            1,
+            "{role:?}: changed identity must not open a new Managed TLS connection or stream"
+        );
+        assert_eq!(
+            fixture
+                .metrics
+                .peer_cert_fingerprints
+                .lock()
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&first_fingerprint)
+        );
+
+        // Restore the original key (same SPKI): reconnect must succeed and regenerate a fresh cert.
+        fs::write(&paths.endpoint_key, &material_a.endpoint_key_pem).unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_applied(&mut handle.event_rx),
+        )
+        .await
+        .expect("same-SPKI key must reconnect and apply fresh input without restart");
+
+        assert!(fixture.metrics.tls_accepts.load(Ordering::SeqCst) >= 2);
+        {
+            let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
+            let ders = fixture.metrics.peer_cert_ders.lock().unwrap();
+            assert_eq!(fingerprints[0], first_fingerprint);
+            assert_eq!(fingerprints[1], first_fingerprint);
+            assert_ne!(
+                ders[0], ders[1],
+                "same-SPKI certificate regeneration must be permitted without restart"
+            );
+        }
+
+        handle.stop().await;
+
+        let captured = &logs.read()[logged_before..];
+        assert!(
+            captured.contains("identity fingerprint changed")
+                && captured.contains("restart the process"),
+            "{role:?}: expected actionable restart-required diagnostic, got logs:\n{captured}"
+        );
+
+        fixture.shutdown().await;
     }
+}
 
-    handle.stop().await;
-    fixture.shutdown().await;
+#[tokio::test]
+async fn control_ca_update_succeeds_on_reconnect_without_restart_for_both_roles() {
+    for role in [
+        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ] {
+        let material_a = generate_control_mtls_material("runewarp-ca-a");
+        let material_b = generate_control_mtls_material("runewarp-ca-b");
+        let fixture = ControlFixture::start(&material_a, SseBehavior::SuccessSnapshot).await;
+        let dir = tempdir().unwrap();
+        let paths = write_control_ca_and_certs(dir.path(), &material_a);
+
+        let mut handle = spawn_role_session(role, fixture.control_address(), &paths).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_applied(&mut handle.event_rx),
+        )
+        .await
+        .expect("first snapshot should apply under initial Control CA");
+
+        // Update Control's server certificate to a new CA and update ca-file on disk.
+        fixture.replace_server_tls(&material_b);
+        fs::write(&paths.ca_cert, &material_b.ca_cert_pem).unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(MANAGED_SESSION_SILENCE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_reconnecting(&mut handle.event_rx),
+        )
+        .await
+        .expect("silence should trigger reconnect after CA update");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::time::resume();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_applied(&mut handle.event_rx),
+        )
+        .await
+        .expect("Control CA update must succeed on reconnect without restart");
+
+        assert!(fixture.metrics.tls_accepts.load(Ordering::SeqCst) >= 2);
+        {
+            let expected_fingerprint = key_fingerprint(&material_a.endpoint_key_pem);
+            let fingerprints = fixture.metrics.peer_cert_fingerprints.lock().unwrap();
+            assert_eq!(fingerprints[0], expected_fingerprint);
+            assert_eq!(fingerprints[1], expected_fingerprint);
+        }
+
+        handle.stop().await;
+        fixture.shutdown().await;
+    }
 }
 
 #[tokio::test]

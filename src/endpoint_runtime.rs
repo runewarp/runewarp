@@ -314,6 +314,15 @@ where
         crate::ManagedSessionRole::Endpoint,
         material,
     )?;
+    if session.process_identity() != instance.process_identity() {
+        return Err(Box::new(io::Error::other(
+            crate::identity::format_identity_change_error(
+                crate::IdentityRole::Endpoint,
+                instance.process_identity(),
+                session.process_identity(),
+            ),
+        )));
+    }
 
     let (session_stop_tx, session_stop_rx) = oneshot::channel();
     let session_runtime = session.run(

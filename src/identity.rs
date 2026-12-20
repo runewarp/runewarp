@@ -122,6 +122,25 @@ impl IdentityRole {
             Self::Relay => "runewarp-relay",
         }
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Endpoint => "endpoint",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+/// Actionable diagnostic when a running Managed process observes a different identity key on disk.
+pub(crate) fn format_identity_change_error(
+    role: IdentityRole,
+    expected: &EndpointIdentity,
+    found: &EndpointIdentity,
+) -> String {
+    format!(
+        "managed {} identity fingerprint changed from {expected} to {found}; restart the process to use a new identity",
+        role.as_str()
+    )
 }
 
 /// A loaded or generated ECDSA P-256 identity key.

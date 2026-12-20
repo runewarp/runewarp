@@ -241,6 +241,7 @@ impl ManagedEndpointHarness {
         fs::write(tempdir.path().join("relay-ca.pem"), &relay_cert_pem).unwrap();
 
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: 16_384,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),

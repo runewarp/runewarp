@@ -160,6 +160,7 @@ impl EndpointConfigReloader {
         let peers_changed = self.running.peers.pins != candidate.config.peers.pins
             || self.running.peers.services != candidate.config.peers.services;
         if changes.is_empty()
+            && self.running.managed_services == candidate.config.managed_services
             && !peers_changed
             && relay_changes.is_empty()
             && acme_added.is_empty()
@@ -226,6 +227,7 @@ impl EndpointConfigReloader {
             acme_hostnames_removed: acme_removed.len(),
         });
         if self.running.services.is_empty()
+            && self.running.managed_services.is_empty()
             && self.running.peers.services.is_empty()
             && self.running.peers.forwards.is_empty()
         {

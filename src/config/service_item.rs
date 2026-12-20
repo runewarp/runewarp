@@ -12,6 +12,7 @@ use super::keys::ConfigRole;
 /// One item split into `[[service]]` keys, before validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ServiceItem {
+    pub(crate) managed_hostnames: bool,
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: RawUrls,
     pub(crate) name: Option<String>,
@@ -30,7 +31,7 @@ const SHAPE: ItemShape = ItemShape {
 
 /// Splits one item. The error is the reason alone; callers name the flag or variable and item.
 pub(crate) fn parse_service_item(role: ConfigRole, item: &str) -> Result<ServiceItem, String> {
-    // A URL first means no hostnames: a Service for peers alone.
+    // A URL first means no hostnames: a Peer Service or a Managed hostname opt-in.
     let first = item.split([',', '=']).next().unwrap_or_default();
     let parsed = if first.contains("://") {
         super::compact_item::parse_unnamed_item(item, role.items().options)?
@@ -59,6 +60,10 @@ fn service(role: ConfigRole, parsed: CompactItem, backend: RawUrls) -> ServiceIt
         _ => None,
     };
     ServiceItem {
+        managed_hostnames: matches!(
+            parsed.option("managed-hostnames"),
+            Some(OptionValue::Bool(true))
+        ),
         backend,
         name: text("name"),
         allow_peers: parsed.list("allow-peers"),

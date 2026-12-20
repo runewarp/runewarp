@@ -26,6 +26,7 @@ async fn endpoint_runtime_tears_down_after_shutdown_signal_failure() {
     )
     .unwrap();
     let config = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),

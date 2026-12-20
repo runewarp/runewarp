@@ -1906,6 +1906,7 @@ mod tests {
     async fn endpoint_acme_builds_one_runtime_per_terminating_hostname() {
         let tempdir = tempfile::tempdir().unwrap();
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -1981,6 +1982,7 @@ mod tests {
         fs::write(&key_file, key.serialize_pem()).unwrap();
 
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2152,6 +2154,7 @@ mod tests {
         fs::write(&key_file, key.serialize_pem()).unwrap();
 
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2199,6 +2202,7 @@ mod tests {
         )
         .expect("identity key");
         EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2373,6 +2377,7 @@ mod tests {
         state_directory: std::path::PathBuf,
     ) -> EndpointConfig {
         EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2556,6 +2561,7 @@ mod tests {
         fs::write(&blocked_parent, "not a directory")?;
         let state_directory = blocked_parent.join("acme");
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2689,6 +2695,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_endpoint_connect_rejects_empty_relay_addresses_without_panicking() {
         let settings = EndpointConfig {
+            managed_services: Default::default(),
             peers: Default::default(),
             max_visitor_streams: crate::visitor_capacity::DEFAULT_VISITOR_CAPACITY,
             graceful_shutdown_duration: std::time::Duration::from_secs(60),

@@ -786,3 +786,84 @@ fn peer_service_forward_and_unknown_field_reloads_omit_private_details_while_sta
         );
     }
 }
+
+#[test]
+fn managed_hostname_opt_in_reserves_a_tcp_target_without_a_visitor_route() {
+    let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
+    let service = "[[service]]\nname = \"app\"\nbackend = \"tcp://private.test:8443\"\nmanaged-hostnames = true\n";
+    let deployment = Deployment::start(&format!("{root}{service}"), EndpointRuntimeArgs::default());
+    assert!(deployment.running.services.is_empty());
+    let local = deployment
+        .reload(&format!("{root}{APP_PASSTHROUGH}"))
+        .unwrap();
+    assert_eq!(backends(&local.config), ["127.0.0.1:8443"]);
+    assert!(local.config.managed_services.is_empty());
+
+    let peer = format!(
+        "{root}{}allow-peers = []\n",
+        service.replace("true", "false")
+    );
+    let candidate = deployment.reload(&peer).unwrap();
+    assert!(candidate.config.managed_services.is_empty());
+    let file = runewarp::load_endpoint_config(&deployment.path("config.toml")).unwrap();
+    assert!(file.managed_services.is_empty());
+}
+
+#[test]
+fn managed_hostnames_validate_at_startup_and_reload_without_disclosing_private_values() {
+    let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
+    let opt = "[[service]]\nname = \"private-app\"\nmanaged-hostnames = true\nbackend = \"tcp://private.test:8443\"\n";
+    let deployment = Deployment::start(&format!("{root}{opt}"), EndpointRuntimeArgs::default());
+    let path = deployment.path("config.toml");
+    let loaded = runewarp::load_endpoint_config(&path).unwrap();
+    assert_eq!(loaded.managed_services["private-app"], "private.test:8443");
+    assert!(loaded.services.is_empty());
+    for (invalid, reason) in [
+        (config_toml("", opt), "Managed mode"),
+        (
+            format!("{root}{opt}visitor-hostnames = [\"private.example.test\"]"),
+            "visitor-hostnames",
+        ),
+        (
+            format!("{root}{opt}visitor-hostnames = [\"*\"]"),
+            "visitor-hostnames",
+        ),
+        (
+            format!("{root}{opt}visitor-tls = \"terminate\""),
+            "visitor-tls",
+        ),
+        (
+            format!("{root}{opt}visitor-tcp-proxy-protocol = \"v2\""),
+            "visitor-tcp-proxy-protocol",
+        ),
+        (
+            format!("{root}{}allow-peers = []", opt.replace("tcp://", "udp://")),
+            "tcp://",
+        ),
+        (format!("{root}{}", opt.replace("true", "false")), "needs"),
+    ] {
+        let error = deployment.reload(&invalid).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("private"), "{error}");
+        assert!(runewarp::load_endpoint_config(&path).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn managed_hostname_overrides_stay_frozen_on_reload() {
+    let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
+    let item = "tcp://private.test:443,name=web,managed-hostnames=true";
+    for runtime in [
+        EndpointRuntimeArgs::default().env("RUNEWARP_SERVICES", item),
+        EndpointRuntimeArgs::default()
+            .env("RUNEWARP_SERVICES", "bad")
+            .service(item),
+    ] {
+        let deployment = Deployment::start(&format!("{root}{APP_PASSTHROUGH}"), runtime);
+        let candidate = deployment
+            .reload(&format!("{root}[[service]]\nmanaged-hostnames = 1"))
+            .unwrap();
+        assert!(candidate.config.services.is_empty());
+        assert_eq!(candidate.config.managed_services["web"], "private.test:443");
+    }
+}

@@ -61,6 +61,7 @@ pub(crate) struct PreparedEndpointConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedEndpointServiceConfig {
+    pub(crate) managed_hostnames: bool,
     pub(crate) visitor_hostnames: Option<Vec<String>>,
     pub(crate) backend: Option<RawUrls>,
     pub(crate) name: Option<String>,
@@ -127,20 +128,36 @@ pub(crate) fn select_endpoint_config(
 pub(crate) fn prepare_endpoint_config_from_path(
     path: &Path,
 ) -> Result<PreparedEndpointConfig, ConfigFileError> {
-    let document = load_config_document(path, "endpoint")?;
+    let mut document = load_config_document(path, "endpoint")?;
+    let (_, layer) = crate::config::peers::Layer::take(
+        &mut document,
+        &EndpointRuntimeArgs::default(),
+        ConfigErrorDetail::Detailed,
+    );
     let unknown_field_messages = collect_endpoint_unknown_field_messages(
         ConfigRole::Endpoint,
         &document,
         ConfigErrorDetail::Detailed,
     );
-    let raw = deserialize_document::<RawEndpointConfig>(path, "endpoint", &document)?;
-    Ok(prepare_raw_endpoint_config(
+    let mut raw = deserialize_document::<RawEndpointConfig>(path, "endpoint", &document)?;
+    let pins = std::mem::take(&mut raw.peers);
+    let forwards = std::mem::take(&mut raw.forward);
+    let mut prepared = prepare_raw_endpoint_config(
         Some(path.to_path_buf()),
         raw,
         unknown_field_messages,
         Vec::new(),
         &default_identity_key_path,
-    ))
+    );
+    // Services without local Visitor routes need the same audience checks as run.
+    if prepared
+        .services
+        .iter()
+        .any(|s| s.managed_hostnames || s.allow_peers.is_some())
+    {
+        layer.apply(&mut prepared, pins, forwards);
+    }
+    Ok(prepared)
 }
 
 /// Layers `runtime` onto the selected file, or onto an empty document when none is selected.
@@ -228,6 +245,7 @@ fn apply_service_items(
         .filter_map(
             |LabeledItem { item, label }| match parse_service_item(role, &item) {
                 Ok(service) => Some(PreparedEndpointServiceConfig {
+                    managed_hostnames: service.managed_hostnames,
                     visitor_hostnames: service.visitor_hostnames,
                     backend: Some(service.backend),
                     name: service.name,
@@ -351,6 +369,7 @@ fn prepare_endpoint_service(
     config_dir: &Path,
 ) -> PreparedEndpointServiceConfig {
     PreparedEndpointServiceConfig {
+        managed_hostnames: raw.managed_hostnames,
         visitor_hostnames: raw.visitor_hostnames,
         backend: raw.backend,
         name: raw.name,
@@ -565,6 +584,7 @@ mod tests {
                     state_dir: None,
                 }),
                 service: vec![RawServiceConfig {
+                    managed_hostnames: false,
                     visitor_hostnames: Some(vec!["app.example.test".to_owned()]),
                     backend: Some(RawUrls::One("tcp://127.0.0.1:8080".to_owned())),
                     name: None,

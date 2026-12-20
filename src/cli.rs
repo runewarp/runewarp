@@ -30,11 +30,13 @@ Examples:
 visitor-hostnames and TARGET is tcp://HOST:PORT, plus udp://HOST:PORT for a Service peers use.
 Every Service requires a unique name (1-63 lowercase ASCII letters, digits or interior hyphens),
 including the Catch-all Service, whether it serves Visitors, peers or both.
-Options are [[service]] keys: name, allow-peers, visitor-tls (passthrough, the default, or
+Options are [[service]] keys: name, allow-peers, managed-hostnames,
+visitor-tls (passthrough, the default, or
 terminate: Runewarp terminates TLS and forwards plaintext TCP), visitor-tcp-proxy-protocol,
 cert-file, key-file. '*=TARGET,name=NAME' is the Catch-all Service: at most one, passthrough only,
 receiving hostnames no other item matches. Quote * and wildcard hostnames, e.g. '*.example.com'.
-An item that starts with a URL is for peers only and takes no hostnames:
+A URL first omits local hostnames. Use managed-hostnames=true in Managed mode to opt into
+assignment without opening a route, or allow-peers for private access, for example
 'tcp://127.0.0.1:22,name=ssh,allow-peers=laptop'.
 RUNEWARP_SERVICES takes the same items separated by spaces or newlines.
 

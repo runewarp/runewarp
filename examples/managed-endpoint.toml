@@ -25,6 +25,13 @@ name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 
+# Optional local opt-in for a named TCP Service. This grants no access.
+# The Catch-all above still handles unmatched traffic. Save and send SIGHUP to reload.
+# [[service]]
+# name = "web"
+# managed-hostnames = true
+# backend = "tcp://127.0.0.1:8443"
+
 # Private Services for other Endpoints, and Forwards to theirs. Control decides who may call you and
 # can name the peers you call. Only names you list here may appear in a Service's allow-peers.
 # Guide: docs/usage.md#reach-a-peer

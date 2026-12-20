@@ -119,27 +119,36 @@ impl EndpointProcess {
         trusted: &[&TestRelay],
         services: &str,
     ) -> Self {
+        let ports: Vec<_> = relays.iter().map(|relay| relay.tunnel_port).collect();
+        let trust = trusted
+            .iter()
+            .map(|relay| relay.certificate_pem.as_str())
+            .collect::<String>();
+        let process = Self::spawn(
+            identity,
+            ports[0],
+            &trust,
+            &relays_config_toml(&ports, services),
+        );
+        process.line("endpoint ready", 0).await;
+        process
+    }
+
+    fn spawn(
+        identity: &common::GeneratedEndpointIdentity,
+        tunnel_port: u16,
+        trust: &str,
+        config: &str,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(
-            directory.path().join("relay-ca.pem"),
-            trusted
-                .iter()
-                .map(|relay| relay.certificate_pem.as_str())
-                .collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(directory.path().join("relay-ca.pem"), trust).unwrap();
         std::fs::write(
             directory.path().join("identity.key"),
             &identity.private_key_pem,
         )
         .unwrap();
         restrict(&directory.path().join("identity.key"));
-        let ports: Vec<_> = relays.iter().map(|relay| relay.tunnel_port).collect();
-        std::fs::write(
-            directory.path().join("config.toml"),
-            relays_config_toml(&ports, services),
-        )
-        .unwrap();
+        std::fs::write(directory.path().join("config.toml"), config).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_runewarp"))
             .current_dir(directory.path())
             .args(["run", "--config", "config.toml"])
@@ -155,14 +164,12 @@ impl EndpointProcess {
                 collected.lock().unwrap().push(line);
             }
         });
-        let process = Self {
+        Self {
             child,
             lines,
             directory,
-            tunnel_port: ports[0],
-        };
-        process.line("endpoint ready", 0).await;
-        process
+            tunnel_port,
+        }
     }
 
     /// How many lines contain `needle` so far.
@@ -205,6 +212,10 @@ impl EndpointProcess {
     /// Write `config.toml`, send SIGHUP, and return the outcome line of the `nth` reload.
     async fn reload(&self, config_toml: &str, nth: usize) -> String {
         std::fs::write(self.path("config.toml"), config_toml).unwrap();
+        self.signal(nth).await
+    }
+
+    async fn signal(&self, nth: usize) -> String {
         let status = Command::new("kill")
             .args(["-HUP", &self.child.id().to_string()])
             .status()
@@ -692,4 +703,90 @@ async fn a_sighup_adds_and_removes_acme_hostnames() {
     assert_eq!(exchange(&mut fresh, b"fresh").await.unwrap(), b'T');
     assert_eq!(endpoint.count(&issued("secure.example.test")), 1);
     assert_eq!(fake.orders(), 2, "one order per hostname");
+}
+
+#[tokio::test]
+async fn only_explicit_valid_reloads_change_new_visitor_traffic() {
+    let (certificate, tls) = backend_tls();
+    let a = spawn_tagged_backend(b'A', Some(tls.clone())).await;
+    let b = spawn_tagged_backend(b'B', Some(tls)).await;
+    let host = "app.example.test";
+    for managed in [false, true] {
+        let identity = generate_endpoint_identity().unwrap();
+        let relay = start_relay(&identity.endpoint_identity).await;
+        let address = format!("localhost:{}", relay.tunnel_port);
+        let mut trust = relay.certificate_pem.clone();
+        let control = if managed {
+            let material = common::generate_control_mtls_material("endpoint");
+            trust.push_str(&material.ca_cert_pem);
+            let input = serde_json::json!({"relays": [address]});
+            Some(
+                common::fake_control::FakeControl::start(
+                    &material,
+                    &[(&identity.private_key_pem, input)],
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let dialing = match &control {
+            Some(server) => format!("control = \"localhost:{}\"", server.port),
+            None => format!("relays = [\"{address}\"]"),
+        };
+        let root =
+            format!("{dialing}\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n");
+        let config = |backend| format!("{root}{}", passthrough(host, backend));
+        let endpoint = EndpointProcess::spawn(&identity, relay.tunnel_port, &trust, &config(a));
+        endpoint
+            .line(
+                if managed {
+                    "status=converged"
+                } else {
+                    "endpoint ready"
+                },
+                0,
+            )
+            .await;
+        let check = async |tag| {
+            let mut stream = visitor(&relay, &certificate, host).await;
+            assert_eq!(exchange(&mut stream, b"new").await.unwrap(), tag);
+        };
+        check(b'A').await;
+        std::fs::write(endpoint.path("config.toml"), config(b)).unwrap();
+        check(b'A').await;
+        assert_eq!(field(&endpoint.signal(0).await, "outcome"), "applied");
+        check(b'B').await;
+        let rejected = endpoint
+            .reload(
+                &format!("{root}log-level = \"debug\"\nmax-visitor-streams = 777\n"),
+                1,
+            )
+            .await;
+        assert_eq!(field(&rejected, "outcome"), "rejected");
+        assert!(
+            rejected.contains("log-level") && rejected.contains("max-visitor-streams"),
+            "{rejected}"
+        );
+        check(b'B').await;
+        assert_eq!(
+            field(&endpoint.reload(&root, 2).await, "outcome"),
+            "applied"
+        );
+        endpoint.line("Endpoint is idle", 0).await;
+        assert!(try_visitor(&relay, &certificate, host).await.is_none());
+        if managed {
+            let opt = config(a).replace(
+                "visitor-hostnames = [\"app.example.test\"]",
+                "managed-hostnames = true",
+            );
+            assert_eq!(field(&endpoint.reload(&opt, 3).await, "outcome"), "applied");
+            assert!(try_visitor(&relay, &certificate, host).await.is_none());
+            assert_eq!(
+                field(&endpoint.reload(&root, 4).await, "outcome"),
+                "applied"
+            );
+            endpoint.line("Endpoint is idle", 1).await;
+        }
+    }
 }

@@ -1766,6 +1766,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -1929,6 +1930,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2077,6 +2079,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2268,6 +2271,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),
@@ -2403,6 +2407,7 @@ allow-hosts = ["{}"]
     let relay_task = tokio::spawn(relay.run());
 
     let endpoint_settings = EndpointConfig {
+        managed_services: Default::default(),
         peers: Default::default(),
         max_visitor_streams: 16_384,
         graceful_shutdown_duration: std::time::Duration::from_secs(60),

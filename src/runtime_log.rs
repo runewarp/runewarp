@@ -1306,7 +1306,7 @@ pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &s
 
 pub fn managed_session_event(role: ManagedSessionRole, event: &ManagedSessionEvent) {
     let role = match role {
-        ManagedSessionRole::Relay => "relay",
+        ManagedSessionRole::Relay(_) => "relay",
         ManagedSessionRole::Endpoint => "endpoint",
     };
     match event {

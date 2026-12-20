@@ -11,6 +11,11 @@ pub(super) const CONTRACT_HEADER: HeaderName = HeaderName::from_static("runewarp
 
 pub(super) const CONTRACT: HeaderValue = HeaderValue::from_static("2");
 
+/// Carried on Relay events requests (`/v1/relay/events`) to bind the running Relay instance's
+/// runtime generation before Control admits the session or sends any authorization snapshot.
+pub(super) const RELAY_GENERATION_HEADER: HeaderName =
+    HeaderName::from_static("runewarp-relay-generation");
+
 /// Why a successful SSE response failed contract-marker validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContractMarkerError {

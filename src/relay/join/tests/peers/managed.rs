@@ -173,7 +173,10 @@ impl ManagedRelay {
             harness.events.clone(),
             drain.clone(),
         );
-        let session = Session::start(control.session(ManagedSessionRole::Relay), adapter);
+        let session = Session::start(
+            control.session(ManagedSessionRole::Relay(adapter.relay_generation())),
+            adapter,
+        );
         session.applied(&revision).await;
         let ended = harness.end_after(&shutdown, &drain);
         Self {

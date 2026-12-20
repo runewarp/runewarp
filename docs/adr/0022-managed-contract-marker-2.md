@@ -15,5 +15,5 @@ Core distinguishes confirmed contract incompatibility on a `200` event-stream re
 ## Consequences
 
 - Control, Relays, and Endpoints upgrade together for v0.4. A marker-2 Core rejects a marker-1 or unmarked Control before any snapshot applies or any state PUT is sent, and a marker-2 Control must reject a marker-1 or unmarked participant before allocating a session.
-- Executable fixture cases in `tests/fixtures/v1-managed/contract-markers.json` pin marker `2` for both request and response validation. Automated fixture tests prove Core's wire behavior against stand-in servers; live cutover still requires verifying a matching Control deployment.
+- Executable fixture cases in `tests/fixtures/v1-managed/contract-markers.json` and `tests/fixtures/v1-managed/relay-generation-headers.json` pin marker `2` and the Relay stream-open `runewarp-relay-generation` header. Automated fixture tests prove Core's wire behavior against stand-in servers; live cutover still requires verifying a matching Control deployment.
 - Any further incompatible Managed break after v0.4.0 requires its own explicit decision and a new marker.

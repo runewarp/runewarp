@@ -26,7 +26,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use runewarp::{
     ControlAddress, ControlRoleIdentityMaterial, ControlTrust, ManagedSession, ManagedSessionEvent,
-    ManagedSessionRole, SessionMaterial,
+    ManagedSessionRole, RelayRuntimeGeneration, SessionMaterial,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -615,7 +615,16 @@ async fn spawn_endpoint_session(
 }
 
 async fn spawn_relay_session(address: ControlAddress, material: SessionMaterial) -> SessionHandle {
-    let mut session = ManagedSession::new(address, ManagedSessionRole::Relay, material).unwrap();
+    spawn_relay_session_with_generation(address, material, RelayRuntimeGeneration::generate()).await
+}
+
+async fn spawn_relay_session_with_generation(
+    address: ControlAddress,
+    material: SessionMaterial,
+    generation: RelayRuntimeGeneration,
+) -> SessionHandle {
+    let mut session =
+        ManagedSession::new(address, ManagedSessionRole::Relay(generation), material).unwrap();
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let runner = tokio::spawn(async move {
@@ -1228,7 +1237,10 @@ async fn replaced_identity_key_reaches_control_after_reconnect() {
 
 #[tokio::test]
 async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_roles() {
-    for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+    for role in [
+        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ] {
         for headers in [
             &[][..],
             &["not-a-uuid"][..],
@@ -1252,8 +1264,13 @@ async fn invalid_session_incarnations_fail_before_snapshot_or_apply_for_both_rol
                 ManagedSessionRole::Endpoint => {
                     spawn_endpoint_session(fixture.control_address(), material).await
                 }
-                ManagedSessionRole::Relay => {
-                    spawn_relay_session(fixture.control_address(), material).await
+                ManagedSessionRole::Relay(generation) => {
+                    spawn_relay_session_with_generation(
+                        fixture.control_address(),
+                        material,
+                        generation,
+                    )
+                    .await
                 }
             };
             let first = tokio::time::timeout(Duration::from_secs(5), handle.event_rx.recv())
@@ -1299,16 +1316,19 @@ async fn spawn_role_session(
             let material = session_material("localhost", &paths.ca_cert, &paths.endpoint_key);
             spawn_endpoint_session(address, material).await
         }
-        ManagedSessionRole::Relay => {
+        ManagedSessionRole::Relay(generation) => {
             let material = relay_session_material(&paths.ca_cert, &paths.endpoint_key);
-            spawn_relay_session(address, material).await
+            spawn_relay_session_with_generation(address, material, generation).await
         }
     }
 }
 
 #[tokio::test]
 async fn both_roles_negotiate_hybrid_key_exchange_with_control() {
-    for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+    for role in [
+        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ] {
         let material = generate_control_mtls_material("runewarp-participant");
         let fixture = ControlFixture::start(&material, SseBehavior::SuccessSnapshot).await;
         let dir = tempdir().unwrap();
@@ -1346,7 +1366,10 @@ async fn both_roles_fail_closed_against_a_control_without_hybrid_tls_1_3() {
     let expected = "control TLS handshake failed: Control's TLS terminator must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't: ";
 
     for tls in [ControlTls::ClassicalOnly, ControlTls::Tls12Only] {
-        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+        for role in [
+            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        ] {
             let material = generate_control_mtls_material("runewarp-participant");
             let fixture =
                 ControlFixture::start_with_tls(&material, SseBehavior::SuccessSnapshot, tls).await;
@@ -1428,7 +1451,10 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
         let expected = format!(
             "incompatible Control contract: control SSE response requires exactly one `runewarp-contract: 2` header ({expected_reason}); upgrade Control, Relays and Endpoints together"
         );
-        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+        for role in [
+            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        ] {
             let material = generate_control_mtls_material("runewarp-participant");
             let fixture =
                 ControlFixture::start(&material, SseBehavior::ContractHeaders(markers)).await;
@@ -1472,7 +1498,10 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
     let ambiguous_expected = "control SSE response was not status 200 event-stream";
     let confirmed_prefix = "incompatible Control contract";
     for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
-        for role in [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay] {
+        for role in [
+            ManagedSessionRole::Endpoint,
+            ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        ] {
             let material = generate_control_mtls_material("runewarp-participant");
             let fixture = ControlFixture::start(&material, SseBehavior::Status(status)).await;
             let dir = tempdir().unwrap();

@@ -24,8 +24,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use runewarp::{
     ApplyError, ControlAddress, ControlRoleIdentityMaterial, ControlTrust, EndpointManagedInput,
     ManagedSession, ManagedSessionEvent, ManagedSessionLimits, ManagedSessionRole,
-    RelayManagedInput, RoleAdapter, RoleState, SessionMaterial, StateFields, parse_endpoint_input,
-    parse_relay_input,
+    RelayManagedInput, RelayRuntimeGeneration, RoleAdapter, RoleState, SessionMaterial,
+    StateFields, parse_endpoint_input, parse_relay_input,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -564,7 +564,7 @@ async fn state_documents_carry_role_facts_and_coalesce_changes_to_one_per_second
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         session_material,
     )
     .unwrap();
@@ -1013,6 +1013,141 @@ async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
         1,
         "equal applied revision must not re-apply"
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision_repeats() {
+    let material = generate_control_mtls_material("runewarp-endpoint-a");
+    let fixture = ControlFixture::start(
+        &material,
+        vec![snapshot_sse(
+            "rev-1",
+            r#"{"relays":["relay-a.example.test"]}"#,
+        )],
+    )
+    .await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Endpoint,
+        session_material,
+    )
+    .unwrap();
+    let mut adapter = RecordingAdapter::new();
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+        adapter
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                event_rx.recv().await,
+                Some(ManagedSessionEvent::Applied { revision }) if revision == "rev-1"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial snapshot should apply");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !fixture.metrics.state_bodies.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial state PUT should arrive");
+
+    let reports_before = fixture.metrics.state_bodies.lock().unwrap().len();
+    fixture.push_snapshot("event: patch\ndata: {}\n\n".to_owned());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                event_rx.recv().await,
+                Some(ManagedSessionEvent::Reconnecting { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("patch event should force reconnect");
+
+    // Reconnect delivers fresh input under the exact same Revision text.
+    fixture.push_snapshot(snapshot_sse(
+        "rev-1",
+        r#"{"relays":["relay-b.example.test"]}"#,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                event_rx.recv().await,
+                Some(ManagedSessionEvent::Applied { revision }) if revision == "rev-1"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("fresh input with repeated Revision text must apply after reconnect");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.metrics.state_bodies.lock().unwrap().len() > reports_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fresh full state PUT must be sent after reconnect");
+
+    let ids = fixture.metrics.session_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "reconnect must use a fresh session ID");
+
+    let _ = stop_tx.send(());
+    let adapter = runner.await.unwrap();
+    {
+        let applied = adapter.applied.lock().unwrap();
+        assert_eq!(
+            applied.len(),
+            2,
+            "reconnect must apply fresh input even when Revision text repeats"
+        );
+        assert_eq!(
+            applied[0].relays[0].hostname().as_str(),
+            "relay-a.example.test"
+        );
+        assert_eq!(
+            applied[1].relays[0].hostname().as_str(),
+            "relay-b.example.test"
+        );
+    }
     fixture.shutdown().await;
 }
 
@@ -1910,7 +2045,7 @@ async fn snapshot_at_every_cardinality_maximum_with_longest_values_applies() {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         session_material,
     )
     .unwrap();
@@ -2287,7 +2422,7 @@ async fn relay_managed_apply_spans_export_with_the_runtime_generation_resource()
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         session_material,
     )
     .unwrap();
@@ -2463,7 +2598,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
     let mut session = ManagedSession::new(
         fixture.control_address(),
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         session_material,
     )
     .unwrap();
@@ -2478,7 +2613,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
                     async move {
                         // Log each event as the Relay runtime does.
                         runewarp::runtime_log::managed_session_event(
-                            ManagedSessionRole::Relay,
+                            ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
                             &event,
                         );
                         let _ = event_tx.send(event);
@@ -2738,8 +2873,12 @@ async fn relay_sessions_use_relay_paths_and_send_fixture_state_documents() {
     ] {
         let adapter =
             FixedStateAdapter::<RelayManagedInput>::new(fixture_facts(state, RELAY_FACTS));
-        let (exchange, adapter) =
-            exchange_fixture(ManagedSessionRole::Relay, snapshot, adapter).await;
+        let (exchange, adapter) = exchange_fixture(
+            ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+            snapshot,
+            adapter,
+        )
+        .await;
         assert_eq!(
             exchange.request_paths,
             ["GET /v1/relay/events", "PUT /v1/relay/state"],
@@ -2921,7 +3060,7 @@ async fn reject_inputs_with_logs(json: bool) {
     relay_snapshots.push(format!("event: {LEAK}\u{7}type\ndata: {{}}\n\n"));
     reject_with_session(
         "runewarp-relay-a",
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         &mut AcceptingRelayAdapter,
         relay_snapshots,
         relay_inputs.len(),

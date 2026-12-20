@@ -72,6 +72,11 @@ impl ManagedSession {
         })
     }
 
+    /// Runtime role for this Managed session.
+    pub fn role(&self) -> ManagedSessionRole {
+        self.role
+    }
+
     /// Last successfully applied revision retained in this process only.
     pub fn applied_revision(&self) -> Option<&str> {
         self.applied.get()

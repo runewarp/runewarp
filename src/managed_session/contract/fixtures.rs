@@ -385,7 +385,7 @@ async fn a_rejected_input_leaves_its_session_open_for_the_next() {
         assert!(states.iter().all(|state| state.connection == 0));
     }
     check(
-        ManagedSessionRole::Relay,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
         Relays,
         ["relay-snapshot.json", "relay-snapshot-drain.json"],
         "relay-inputs-rejected.json",

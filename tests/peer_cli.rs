@@ -1048,8 +1048,15 @@ async fn a_managed_connect_follows_its_own_input_and_reports_its_one_relay() {
     reported(&[[0, 1, 0]]).await;
     three.connections([0, 2, 1]).await;
 
-    // A daemon under the same key, with nothing but a Forward, joins every address beside it.
-    let laptop = site.run_until("status=converged").await;
+    // A daemon under the same key, with nothing but a Forward (pinned locally via `--peer`), joins
+    // every address beside the unpinned one-shot `connect`.
+    let peer_pin = format!("home={}", three.home.endpoint_identity);
+    let laptop = site
+        .spawn_until(
+            &["run", "--config", "config.toml", "--peer", &peer_pin],
+            "status=converged",
+        )
+        .await;
     reported(&[[0, 1, 0], [1, 1, 1]]).await;
     three.connections([1, 3, 2]).await;
     assert_eq!(ask(port, b"hi").await, b"echo:hi");
@@ -1975,4 +1982,535 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
     assert_eq!(stale_old_host_status, http::StatusCode::CONFLICT);
     assert_eq!(control.reports().len(), reports_before_old_host_put);
     drop(post_reconnect_session);
+}
+
+/// Counting TCP backend that prefixes each request with `tag:` and tracks accepted connections.
+async fn counting_tagged_tcp_backend(
+    tag: &'static str,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                if stream.read_to_end(&mut request).await.is_ok() {
+                    let _ = stream.write_all(format!("{tag}:").as_bytes()).await;
+                    let _ = stream.write_all(&request).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+    (address, hits)
+}
+
+/// Interactive line-echoing TCP backend for long-lived active flow tests.
+async fn streaming_tagged_tcp_backend(tag: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut reply = format!("{tag}:").into_bytes();
+                    reply.extend_from_slice(&buf[..n]);
+                    if stream.write_all(&reply).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+/// Counting UDP backend that prefixes each datagram with `tag:` and tracks received datagrams.
+async fn counting_tagged_udp_backend(
+    tag: &'static str,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    tokio::spawn(async move {
+        let mut message = [0; 2048];
+        while let Ok((length, from)) = socket.recv_from(&mut message).await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut reply = format!("{tag}:").into_bytes();
+            reply.extend_from_slice(&message[..length]);
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    (address, hits)
+}
+
+/// Probe a UDP Forward and confirm no reply arrives within a bounded window.
+async fn assert_udp_refused(forward: SocketAddr, payload: &[u8]) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut answer = [0; 2048];
+    for _ in 0..3 {
+        socket.send_to(payload, forward).await.unwrap();
+        let waiting = timeout(Duration::from_millis(150), socket.recv(&mut answer)).await;
+        assert!(
+            waiting.is_err(),
+            "expected UDP forward {forward} to refuse traffic, but got reply"
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup_and_restart() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::Ordering;
+
+    let (host_a, host_b, laptop, bystander, newcomer) = (
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+        generate_endpoint_identity().unwrap(),
+    );
+
+    // Real `runewarp relay` process with SIGHUP-reloadable `relay.toml`.
+    let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let relay_dir = tempfile::tempdir().unwrap();
+    let in_relay = |name: &str| relay_dir.path().join(name);
+    std::fs::write(in_relay("relay.crt"), certified.cert.pem()).unwrap();
+    std::fs::write(in_relay("relay.key"), certified.signing_key.serialize_pem()).unwrap();
+    restrict(&in_relay("relay.key"));
+    let (visitors_port, tunnels_port) = (free_port(), free_port());
+    let relay_config = |include_newcomer: bool| {
+        let mut host_a_peers = vec![
+            format!("\"{}\"", laptop.endpoint_identity),
+            format!("\"{}\"", bystander.endpoint_identity),
+        ];
+        if include_newcomer {
+            host_a_peers.push(format!("\"{}\"", newcomer.endpoint_identity));
+        }
+        format!(
+            "hostname = \"localhost\"\n\
+             cert-file = \"relay.crt\"\n\
+             key-file = \"relay.key\"\n\
+             visitor-listeners = [\"127.0.0.1:{visitors_port}\"]\n\
+             tunnel-listeners = [\"127.0.0.1:{tunnels_port}\", \"[::1]:{tunnels_port}\"]\n\
+             [[tunnel]]\n\
+             allow-hosts = [\"{}\"]\n\
+             allow-peers = [{}]\n\
+             [[tunnel]]\n\
+             allow-hosts = [\"{}\"]\n\
+             allow-peers = [\"{}\"]\n",
+            host_a.endpoint_identity,
+            host_a_peers.join(", "),
+            host_b.endpoint_identity,
+            laptop.endpoint_identity,
+        )
+    };
+    std::fs::write(in_relay("config.toml"), relay_config(false)).unwrap();
+    let relay_site = Site {
+        directory: relay_dir,
+    };
+    let relay = relay_site
+        .spawn_until(
+            &["relay", "--config", "config.toml"],
+            "tunnel listener ready: bind-address=[::1]",
+        )
+        .await;
+    let relay_addr = format!("localhost:{tunnels_port}");
+    let relay_cert = certified.cert.pem();
+
+    // Distinct counting TCP/UDP backends on host A and host B, plus streaming/open backends on A.
+    let (tcp_a, tcp_a_hits) = counting_tagged_tcp_backend("host-a").await;
+    let (udp_a, udp_a_hits) = counting_tagged_udp_backend("host-a").await;
+    let (tcp_b, tcp_b_hits) = counting_tagged_tcp_backend("host-b").await;
+    let (udp_b, udp_b_hits) = counting_tagged_udp_backend("host-b").await;
+    let stream_a = streaming_tagged_tcp_backend("stream-a").await;
+    let (open_a, _) = counting_tagged_tcp_backend("open-a").await;
+
+    let static_root = format!(
+        "relays = [\"{relay_addr}\"]\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n"
+    );
+    let host_a_config = |allow_game: &str| {
+        format!(
+            "{static_root}\
+             [peers]\n\
+             laptop = \"{}\"\n\
+             bystander = \"{}\"\n\
+             [[service]]\n\
+             name = \"game\"\n\
+             backend = [\"tcp://{tcp_a}\", \"udp://{udp_a}\"]\n\
+             allow-peers = [{allow_game}]\n\
+             [[service]]\n\
+             name = \"live\"\n\
+             backend = \"tcp://{stream_a}\"\n\
+             allow-peers = [{allow_game}]\n\
+             [[service]]\n\
+             name = \"open\"\n\
+             backend = \"tcp://{open_a}\"\n\
+             allow-peers = [\"*\"]\n",
+            laptop.endpoint_identity, bystander.endpoint_identity,
+        )
+    };
+    let host_a_site = Site::trusting(
+        &host_a,
+        &relay_cert,
+        &host_a_config("\"laptop\", \"bystander\""),
+    );
+    let host_a_run = host_a_site.run().await;
+
+    let host_b_site = Site::trusting(
+        &host_b,
+        &relay_cert,
+        &format!(
+            "{static_root}\
+             [peers]\n\
+             laptop = \"{}\"\n\
+             [[service]]\n\
+             name = \"game\"\n\
+             backend = [\"tcp://{tcp_b}\", \"udp://{udp_b}\"]\n\
+             allow-peers = [\"laptop\"]\n",
+            laptop.endpoint_identity,
+        ),
+    );
+    let _host_b_run = host_b_site.run().await;
+
+    // Stand-in Control serving laptop's Managed Relay assignment and peer directory.
+    let material = generate_control_mtls_material("laptop");
+    let control = FakeControl::start(
+        &material,
+        &[(
+            &laptop.private_key_pem,
+            json!({
+                "relays": [&relay_addr],
+                "peers": {"home": host_a.endpoint_identity.to_string()},
+            }),
+        )],
+    )
+    .await;
+    let ca_bundle = format!("{relay_cert}{}", material.ca_cert_pem);
+    let managed_root = format!(
+        "control = \"localhost:{}\"\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n",
+        control.port
+    );
+
+    let wait_laptop_revision = async |revision: &str| {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if control.reports().into_iter().any(|r| {
+                r.identity == laptop.endpoint_identity
+                    && r.state["revision"] == json!(revision)
+                    && r.state.get("services").is_some()
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "laptop daemon did not report {revision}: {:?}",
+                control.reports()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // 1. Start Managed laptop daemon with persistent TCP + UDP Forwards pinned locally to host A.
+    let fwd_port = free_port();
+    let fwd_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, fwd_port));
+    let laptop_config = |pin_target: Option<&EndpointIdentity>| {
+        let peers = match pin_target {
+            Some(id) => format!("[peers]\nhome = \"{id}\"\n"),
+            None => String::new(),
+        };
+        format!(
+            "{managed_root}\
+             {peers}\
+             [[forward]]\n\
+             listen = [\"tcp://127.0.0.1:{fwd_port}\", \"udp://127.0.0.1:{fwd_port}\"]\n\
+             target = \"home/game\"\n"
+        )
+    };
+    let laptop_site = Site::trusting(
+        &laptop,
+        &ca_bundle,
+        &laptop_config(Some(&host_a.endpoint_identity)),
+    );
+    let laptop_run = laptop_site.run_until("status=converged").await;
+    wait_laptop_revision("rev-1").await;
+
+    // Persistent TCP & UDP Forwards reach host A.
+    assert_eq!(ask(fwd_port, b"tcp1").await, b"host-a:tcp1");
+    assert_eq!(ask_udp(fwd_addr, b"udp1").await, b"host-a:udp1");
+
+    // 2. Parallel `runewarp connect` calls (unpinned Control directory + local pin ahead of Control)
+    //    run cleanly beside persistent TCP & UDP Forwards.
+    let unpinned_connect_site = Site::trusting(&laptop, &ca_bundle, &managed_root);
+    let override_connect_site = Site::trusting(
+        &laptop,
+        &ca_bundle,
+        &format!(
+            "{managed_root}[peers]\nhome = \"{}\"\n",
+            host_b.endpoint_identity
+        ),
+    );
+    let (unpinned_out, override_out) = tokio::join!(
+        unpinned_connect_site.connect(&["home/game"], b"unpinned-1", &[]),
+        override_connect_site.connect(&["home/game"], b"pinned-override", &[]),
+    );
+    assert!(
+        unpinned_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unpinned_out.stderr)
+    );
+    assert_eq!(unpinned_out.stdout, b"host-a:unpinned-1");
+    assert!(
+        override_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    assert_eq!(override_out.stdout, b"host-b:pinned-override");
+
+    // 3. Control changes alias `home` to host B. Persistent TCP & UDP Forwards stay pinned to
+    //    host A; unpinned `connect` follows Control to host B.
+    let tcp_b_before = tcp_b_hits.load(Ordering::SeqCst);
+    let udp_b_before = udp_b_hits.load(Ordering::SeqCst);
+    control.update_input(
+        &laptop.endpoint_identity,
+        "rev-2",
+        json!({
+            "relays": [&relay_addr],
+            "peers": {"home": host_b.endpoint_identity.to_string()},
+        }),
+    );
+    wait_laptop_revision("rev-2").await;
+
+    assert_eq!(ask(fwd_port, b"tcp2").await, b"host-a:tcp2");
+    assert_eq!(ask_udp(fwd_addr, b"udp2").await, b"host-a:udp2");
+    assert_eq!(tcp_b_hits.load(Ordering::SeqCst), tcp_b_before);
+    assert_eq!(udp_b_hits.load(Ordering::SeqCst), udp_b_before);
+
+    let moved_connect = unpinned_connect_site
+        .connect(&["home/game"], b"unpinned-2", &[])
+        .await;
+    assert!(
+        moved_connect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved_connect.stderr)
+    );
+    assert_eq!(moved_connect.stdout, b"host-b:unpinned-2");
+
+    // 4. Pin removal via SIGHUP stops both TCP and UDP Forwards; denied traffic reaches neither
+    //    backend even after further Control directory updates.
+    let outcome = laptop_run
+        .reload(&laptop_site, &laptop_config(None), 0)
+        .await;
+    assert!(outcome.contains("outcome=applied"), "{outcome}");
+
+    let counts_before_denied = (
+        tcp_a_hits.load(Ordering::SeqCst),
+        udp_a_hits.load(Ordering::SeqCst),
+        tcp_b_hits.load(Ordering::SeqCst),
+        udp_b_hits.load(Ordering::SeqCst),
+    );
+    assert!(ask(fwd_port, b"denied-tcp-1").await.is_empty());
+    assert_udp_refused(fwd_addr, b"denied-udp-1").await;
+
+    // Further Control directory updates (to host A, then host B) never wake the unpinned Forward.
+    control.update_input(
+        &laptop.endpoint_identity,
+        "rev-3",
+        json!({
+            "relays": [&relay_addr],
+            "peers": {"home": host_a.endpoint_identity.to_string()},
+        }),
+    );
+    wait_laptop_revision("rev-3").await;
+    assert!(ask(fwd_port, b"denied-tcp-2").await.is_empty());
+    assert_udp_refused(fwd_addr, b"denied-udp-2").await;
+
+    control.update_input(
+        &laptop.endpoint_identity,
+        "rev-4",
+        json!({
+            "relays": [&relay_addr],
+            "peers": {"home": host_b.endpoint_identity.to_string()},
+        }),
+    );
+    wait_laptop_revision("rev-4").await;
+    assert!(ask(fwd_port, b"denied-tcp-3").await.is_empty());
+    assert_udp_refused(fwd_addr, b"denied-udp-3").await;
+
+    assert_eq!(
+        (
+            tcp_a_hits.load(Ordering::SeqCst),
+            udp_a_hits.load(Ordering::SeqCst),
+            tcp_b_hits.load(Ordering::SeqCst),
+            udp_b_hits.load(Ordering::SeqCst),
+        ),
+        counts_before_denied,
+        "denied TCP and UDP traffic must reach neither backend"
+    );
+
+    // 5. Process restart without the pin still warns and refuses both TCP and UDP Forwards.
+    drop(laptop_run);
+    let known_sessions: std::collections::HashSet<String> =
+        control.reports().into_iter().map(|r| r.session).collect();
+    let restarted = laptop_site.run_until("status=converged").await;
+    restarted
+        .line("carries nothing until [peers] has its target's name")
+        .await;
+    {
+        let deadline = Instant::now() + STEP;
+        loop {
+            if control.reports().into_iter().any(|r| {
+                r.identity == laptop.endpoint_identity
+                    && !known_sessions.contains(&r.session)
+                    && r.state["revision"] == json!("rev-4")
+                    && r.state.get("services").is_some()
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restarted laptop daemon did not report rev-4"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert!(ask(fwd_port, b"denied-after-restart-tcp").await.is_empty());
+    assert_udp_refused(fwd_addr, b"denied-after-restart-udp").await;
+    assert_eq!(
+        (
+            tcp_a_hits.load(Ordering::SeqCst),
+            udp_a_hits.load(Ordering::SeqCst),
+            tcp_b_hits.load(Ordering::SeqCst),
+            udp_b_hits.load(Ordering::SeqCst),
+        ),
+        counts_before_denied,
+        "restarted unpinned daemon must not forward traffic to either backend"
+    );
+
+    // 6. Deliberate local rebind in `[peers]` routes both TCP and UDP Forwards to host B.
+    let outcome = restarted
+        .reload(
+            &laptop_site,
+            &laptop_config(Some(&host_b.endpoint_identity)),
+            0,
+        )
+        .await;
+    assert!(outcome.contains("outcome=applied"), "{outcome}");
+    assert_eq!(ask(fwd_port, b"rebound-tcp").await, b"host-b:rebound-tcp");
+    assert_eq!(
+        ask_udp(fwd_addr, b"rebound-udp").await,
+        b"host-b:rebound-udp"
+    );
+
+    // 7. Local `allow-peers` restriction on SIGHUP ends affected active Flows while unrelated
+    //    traffic survives, and explicit `allow-peers = ["*"]` admits a newly Relay-authorized
+    //    caller without host reload.
+    let bystander_site = Site::trusting(
+        &bystander,
+        &relay_cert,
+        &format!(
+            "{static_root}[peers]\nhost-a = \"{}\"\n",
+            host_a.endpoint_identity
+        ),
+    );
+    let mut bystander_flow = bystander_site.spawn_connect(&["host-a/live"], &[]);
+    let bystander_in = bystander_flow.stdin.take().unwrap();
+    let bystander_out = bystander_flow.stdout.take().unwrap();
+
+    let mut laptop_flow =
+        unpinned_connect_site.spawn_connect(&[&format!("{}/live", host_a.endpoint_identity)], &[]);
+    let laptop_in = laptop_flow.stdin.take().unwrap();
+    let laptop_out = laptop_flow.stdout.take().unwrap();
+
+    // Confirm both active flows are carrying bytes before reload (off the current_thread runtime).
+    let exchange = async |mut stdin: std::process::ChildStdin,
+                          mut stdout: std::process::ChildStdout,
+                          msg: &'static [u8]| {
+        timeout(
+            STEP,
+            tokio::task::spawn_blocking(move || {
+                stdin.write_all(msg).unwrap();
+                stdin.flush().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stdout.read(&mut buf).unwrap();
+                (stdin, stdout, buf[..n].to_vec())
+            }),
+        )
+        .await
+        .expect("interactive flow answered in time")
+        .unwrap()
+    };
+    let (bystander_in, mut bystander_out, reply) =
+        exchange(bystander_in, bystander_out, b"b1").await;
+    assert_eq!(reply, b"stream-a:b1");
+
+    let (laptop_in, laptop_out, reply) = exchange(laptop_in, laptop_out, b"l1").await;
+    assert_eq!(reply, b"stream-a:l1");
+
+    // Reload host A removing `bystander` from `live` (and `game`), keeping `laptop`.
+    let outcome = host_a_run
+        .reload(&host_a_site, &host_a_config("\"laptop\""), 0)
+        .await;
+    assert!(outcome.contains("outcome=applied"), "{outcome}");
+
+    // Affected active flow (`bystander`) ends immediately.
+    let bystander_ended = tokio::task::spawn_blocking(move || {
+        let mut tail = Vec::new();
+        let _ = bystander_out.read_to_end(&mut tail);
+        drop(bystander_in);
+        wait_for(bystander_flow)
+    })
+    .await
+    .unwrap();
+    assert!(
+        !bystander_ended.status.success(),
+        "revoked active flow must fail"
+    );
+
+    // Unrelated active flow (`laptop` on `host_a/live`) and persistent Forward (`laptop` -> `host_b`)
+    // both survive untouched.
+    let (laptop_in, laptop_out, reply) = exchange(laptop_in, laptop_out, b"l2").await;
+    assert_eq!(reply, b"stream-a:l2");
+    drop((laptop_in, laptop_out));
+    let laptop_finished = exited(laptop_flow).await;
+    assert!(laptop_finished.status.success());
+    assert_eq!(ask(fwd_port, b"still-b").await, b"host-b:still-b");
+
+    // Explicit `allow-peers = ["*"]` on `host_a/open`: newcomer is denied before Relay grant,
+    // then admitted after Relay SIGHUP reload without reloading host A.
+    let newcomer_site = Site::trusting(
+        &newcomer,
+        &relay_cert,
+        &format!(
+            "{static_root}[peers]\nhost-a = \"{}\"\n",
+            host_a.endpoint_identity
+        ),
+    );
+    let denied_newcomer = newcomer_site
+        .connect(&["host-a/open"], b"before-grant", &[])
+        .await;
+    assert!(!denied_newcomer.status.success());
+
+    let relay_outcome = relay.reload(&relay_site, &relay_config(true), 0).await;
+    assert!(relay_outcome.contains("outcome=applied"), "{relay_outcome}");
+
+    let allowed_newcomer = newcomer_site
+        .connect(&["host-a/open"], b"welcome", &[])
+        .await;
+    assert!(
+        allowed_newcomer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed_newcomer.stderr)
+    );
+    assert_eq!(allowed_newcomer.stdout, b"open-a:welcome");
 }

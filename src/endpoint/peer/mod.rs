@@ -29,7 +29,7 @@ use crate::endpoint::links::LinkSetup;
 use crate::metrics::{LabelledCounter, label_enum};
 use crate::tunnel::DatagramDrop;
 
-pub(crate) use bindings::{Bindings, ReloadError, Retire, Selected, ServiceConfig};
+pub(crate) use bindings::{Bindings, OneShotBinding, ReloadError, Retire, Selected, ServiceConfig};
 #[cfg(test)]
 pub(crate) use carriage::PAD_FROM;
 pub(crate) use carriage::SharedEndpoint;

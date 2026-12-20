@@ -30,7 +30,8 @@ impl World {
         control.publish(&assigned(assigned_first, &[("home", &home_key)]).to_string());
         let hosting = Local::hosting(vec![offered("ssh", &ssh, &[&laptop_key])], false);
         let home = Daemon::start(&home_key, &home_control, &network, hosting).await;
-        let calling = Local::calling(&["home"]);
+        let mut calling = Local::calling(&["home"]);
+        calling.pins = vec![("home".to_owned(), home_key.endpoint_identity.clone())];
         let laptop = Daemon::start(&laptop_key, &control, &network, calling).await;
         let to_ssh = laptop.forward("home", "ssh").await;
         Echo::soon(&to_ssh).await;
@@ -134,8 +135,13 @@ async fn leaving_a_key_ends_its_links_over_retiring_addresses_too() {
     let mut on_b = Echo::soon(&world.to_ssh).await;
     world.carries([2, 2]).await;
 
-    let moved = assigned(&["b.test"], &[("home", &key())]);
-    world.control.publish(&moved.to_string());
+    let mut rebound = Local::calling(&["home"]);
+    rebound.pins = vec![("home".to_owned(), key().endpoint_identity)];
+    world
+        .laptop
+        .forwarding
+        .reload(rebound.config())
+        .expect("valid");
 
     on_a.ends().await;
     on_b.ends().await;

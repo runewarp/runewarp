@@ -77,7 +77,6 @@ impl Peering {
             descriptors.clone(),
             &config.peers.names(),
             LocalConfig::of(config),
-            Vec::new(),
         )
         .map_err(io::Error::other)?;
         if config.admission == crate::EndpointAdmission::Static {
@@ -114,7 +113,8 @@ pub(crate) struct Forwarding {
 }
 
 impl Forwarding {
-    /// Start from this process's own inputs: its config and, in Managed mode, a fresh `directory`.
+    /// Start from this process's local config. Persistent Forwards resolve literal `rw1` keys and
+    /// local `[peers]` pins only, never Control's peer directory.
     pub(crate) fn start(
         endpoint: &Arc<SharedEndpoint>,
         timing: PeerTiming,
@@ -122,7 +122,6 @@ impl Forwarding {
         descriptors: Arc<Semaphore>,
         forwards: &[PeerName],
         config: LocalConfig,
-        directory: Vec<(String, EndpointIdentity)>,
     ) -> Result<Self, ReloadError> {
         let relays = Arc::new(JoinedRelays::default());
         let handshakes = Arc::new(Semaphore::new(MAX_LINK_HANDSHAKES));
@@ -137,7 +136,6 @@ impl Forwarding {
         );
         let bindings = Bindings::start(
             config.pins.clone(),
-            directory,
             forwards,
             services.clone(),
             links.clone(),
@@ -185,14 +183,10 @@ impl Forwarding {
         Ok(())
     }
 
-    /// Apply a complete Managed revision: the Relay addresses to maintain and the directory.
-    pub(crate) fn apply_managed(
-        &self,
-        relays: Vec<RelayAddress>,
-        directory: Vec<(String, EndpointIdentity)>,
-    ) {
+    /// Apply a complete Managed revision's Relay addresses. Control's peer directory is for
+    /// one-shot `runewarp connect` only and never affects persistent Forwards.
+    pub(crate) fn apply_managed(&self, relays: Vec<RelayAddress>) {
         self.relays.assign(relays);
-        self.bindings.apply_managed(directory);
     }
 
     /// What a new connection offers to host.

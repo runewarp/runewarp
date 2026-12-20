@@ -29,7 +29,7 @@ pub(crate) struct EndpointAssignmentApply {
 #[derive(Debug)]
 pub struct EndpointAssignmentAdapter {
     apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
-    /// Takes each revision's directory and reports what every assigned address joined.
+    /// Applies each revision's Relay addresses and reports what every assigned address joined.
     forwarding: Option<Arc<Forwarding>>,
 }
 
@@ -41,9 +41,9 @@ impl EndpointAssignmentAdapter {
         }
     }
 
-    /// Apply each revision's Relay addresses and directory to `instance`'s Forwards and peer
-    /// Services too, and report the connections it joined. Without it, a revision only moves
-    /// the Address controller and the state document carries no `relays`.
+    /// Apply each revision's Relay addresses to `instance`'s Forwards and peer Services too, and
+    /// report the connections it joined. Without it, a revision only moves the Address controller
+    /// and the state document carries no `relays`.
     pub fn with_instance(self, instance: &crate::EndpointInstancePrep) -> Self {
         self.with_forwarding(instance.forwarding())
     }
@@ -79,7 +79,7 @@ impl RoleAdapter for EndpointAssignmentAdapter {
             .await
             .map_err(|_| ApplyError::new("address controller dropped apply acknowledgment"))??;
         if let Some(forwarding) = &self.forwarding {
-            forwarding.apply_managed(input.relays, input.peers);
+            forwarding.apply_managed(input.relays);
         }
         Ok(())
     }

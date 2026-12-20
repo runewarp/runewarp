@@ -474,5 +474,5 @@ The 60-second first-snapshot/silence windows and Tunnel reconnect backoff apply 
 - multiple Endpoint instances across different Tunnels are supported
 - one Tunnel connection carries Visitor streams, hosted links and the links its own Endpoint calls, as its join allows
 - a link joins two connections on one Relay instance and carries one caller's flows to one exact key; flows never move between links or Relays
-- a Forward's pinned key never changes silently during a process lifetime ([configuration](configuration.md#endpoint-reload))
+- a persistent Forward resolves only a literal `rw1` key or a local `[peers]` pin and never consults Control's peer directory, across reloads and restarts ([ADR 0023](adr/0023-persistent-forwards-require-local-pins.md), [configuration](configuration.md#endpoint-reload))
 - orderly runtime shutdown offers a bounded graceful-drain opportunity but does not guarantee stream completion or migration

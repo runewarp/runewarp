@@ -602,8 +602,8 @@ pub(super) fn validate(
                 ));
             }
         }
-        // Control's directory may still name it, and a later pin always can.
-        if !managed && unpinned(&forward.target, &known).is_some() {
+        // Persistent Forwards resolve only literal `rw1` keys and local `[peers]` in both modes.
+        if unpinned(&forward.target, &known).is_some() {
             peers.warnings.push(format!(
                 "Forward {position} carries nothing until [peers] has its target's name"
             ));

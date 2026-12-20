@@ -46,7 +46,11 @@ impl World {
         home.visitors = true;
         let home = Daemon::start(&home_key, &home_control, &network, home).await;
         let idle = Daemon::start(&idle_key, &idle_control, &network, hosting()).await;
-        let calling = Local::calling(&["home", "idle"]);
+        let mut calling = Local::calling(&["home", "idle"]);
+        calling.pins = vec![
+            ("home".to_owned(), home_key.endpoint_identity.clone()),
+            ("idle".to_owned(), idle_key.endpoint_identity.clone()),
+        ];
         let laptop = Daemon::start(&laptop_key, &laptop_control, &network, calling).await;
         let to_ssh = laptop.forward("home", "ssh").await;
         Echo::soon(&to_ssh).await;

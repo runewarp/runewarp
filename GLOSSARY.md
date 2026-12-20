@@ -210,7 +210,7 @@ A **Peer** and one of its **Service names**, written `PEER/SERVICE`. The Peer pa
 _Avoid_: Service target, backend
 
 **Peer name**:
-A local single-label shorthand for one **Endpoint identity**, from `[peers]` or, for outbound calls only, from **Control**'s per-caller directory. A local name shadows Control's. Only local names may grant inbound access.
+A local single-label shorthand for one **Endpoint identity**, from `[peers]` or, for one-shot `runewarp connect` calls only, from **Control**'s per-caller directory. Local `[peers]` pins stay ahead of Control's directory. Persistent **Forwards** and inbound `allow-peers` resolve only local `[peers]` pins and exact **Identity fingerprints**.
 _Avoid_: alias when writing docs, hostname, Endpoint ID
 
 **Binding**:

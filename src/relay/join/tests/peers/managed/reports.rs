@@ -29,7 +29,8 @@ impl World {
         laptop_control.publish(&assigned(&["r.test"], &[("home", &home_key)]).to_string());
         let hosting = Local::hosting(vec![offered("ssh", &ssh, &[&laptop_key])], true);
         let home = Daemon::start(&home_key, &home_control, &network, hosting).await;
-        let calling = Local::calling(&["home"]);
+        let mut calling = Local::calling(&["home"]);
+        calling.pins = vec![("home".to_owned(), home_key.endpoint_identity.clone())];
         let laptop = Daemon::start(&laptop_key, &laptop_control, &network, calling).await;
         let to_ssh = laptop.forward("home", "ssh").await;
         Echo::soon(&to_ssh).await;
@@ -202,11 +203,31 @@ async fn a_forward_never_falls_through_from_its_pin_to_the_directory() {
     Echo::soon(&to_home).await;
     assert_eq!(hidden.accepted(), 0);
 
-    // A new process has no pin to miss, so its fresh input decides.
+    // A restarted process without the local pin still refuses the Forward and never falls back to
+    // Control's directory; only an explicit local rebind selects a key.
     drop(laptop);
     let calling = Local::calling(&["home"]);
     let laptop = Daemon::start(&laptop_key, &control, &network, calling).await;
-    Echo::soon(&laptop.forward("home", "ssh").await).await;
+    // Wait until the restarted daemon has received Control's directory snapshot and converged on
+    // the Relay so refusal proves the directory was ignored rather than not yet applied.
+    laptop.session().applied("rev-3").await;
+    timeout(STEP, async {
+        while laptop.view.assignment_convergence()
+            != crate::EndpointAssignmentConvergence::Converged
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("restarted daemon converges");
+    let to_home = laptop.forward("home", "ssh").await;
+    Echo::connect(&to_home).await.refuses().await;
+    assert_eq!(hidden.accepted(), 0);
+
+    let mut rebound = Local::calling(&["home"]);
+    rebound.pins = vec![("home".to_owned(), shadowed.endpoint_identity.clone())];
+    laptop.forwarding.reload(rebound.config()).expect("valid");
+    Echo::soon(&to_home).await;
     assert_eq!(hidden.accepted(), 1);
 }
 

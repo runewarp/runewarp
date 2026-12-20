@@ -310,9 +310,9 @@ impl World {
                 .member(relays, host, Local::hosting(vec![service], false), None)
                 .await;
             let peer = ("home".to_owned(), host.endpoint_identity.clone());
-            world
-                .member(relays, caller, Local::calling(&["home"]), Some(peer))
-                .await;
+            let mut calling = Local::calling(&["home"]);
+            calling.pins = vec![peer.clone()];
+            world.member(relays, caller, calling, Some(peer)).await;
             let calling = world.members.last().expect("added");
             let forward = calling.daemon.forward("home", "bulk").await;
             let seen = Arc::new(StdMutex::new(Seen::default()));

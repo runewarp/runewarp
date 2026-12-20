@@ -512,28 +512,31 @@ fn forward_tables_are_complete_and_exact() {
 }
 
 #[test]
-fn a_static_forward_to_an_unpinned_name_waits_for_a_pin() {
+fn a_forward_to_an_unpinned_name_waits_for_a_local_pin_in_both_modes() {
     // A pin may come back with a reload, so the config stands and says why nothing connects.
-    let config = file("[[forward]]\nlisten = \"tcp://:1\"\ntarget = \"hmoe/ssh\"").expect("valid");
-    let [warning] = &config.peers.warnings[..] else {
-        panic!("one warning: {:?}", config.peers.warnings);
+    let assert_warns = |config: EndpointConfig| {
+        let [warning] = &config.peers.warnings[..] else {
+            panic!("one warning: {:?}", config.peers.warnings);
+        };
+        assert!(
+            warning.starts_with("Forward 1 ") && warning.contains("[peers]"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("localhost") && !warning.contains("hmoe"),
+            "{warning}"
+        );
     };
-    assert!(
-        warning.starts_with("Forward 1 ") && warning.contains("[peers]"),
-        "{warning}"
-    );
-    assert!(
-        !warning.contains("localhost") && !warning.contains("hmoe"),
-        "{warning}"
-    );
-    // Control's directory may name it.
+    assert_warns(file("[[forward]]\nlisten = \"tcp://:1\"\ntarget = \"hmoe/ssh\"").expect("valid"));
+
+    // Managed mode requires a local pin for persistent Forwards too; Control's directory is for
+    // one-shot `connect` only.
     let site = Site::new();
     site.write_root(
         "control = \"control.example.test\"",
         "[[forward]]\nlisten = \"tcp://:1\"\ntarget = \"hmoe/ssh\"",
     );
-    let config = site.resolve(run()).expect("Managed");
-    assert!(config.peers.warnings.is_empty());
+    assert_warns(site.resolve(run()).expect("Managed"));
 }
 
 #[test]

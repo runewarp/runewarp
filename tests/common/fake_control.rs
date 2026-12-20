@@ -37,6 +37,7 @@ pub struct Report {
 }
 
 struct ControlState {
+    inputs: Mutex<HashMap<EndpointIdentity, (String, String)>>,
     reports: Mutex<Vec<Report>>,
     hosting_slots: Mutex<HashMap<EndpointIdentity, String>>,
     active_sessions: Mutex<HashSet<String>>,
@@ -45,10 +46,11 @@ struct ControlState {
     end_downlinks: Notify,
 }
 
-impl Default for ControlState {
-    fn default() -> Self {
+impl ControlState {
+    fn new(inputs: HashMap<EndpointIdentity, (String, String)>) -> Self {
         let (republish, _) = broadcast::channel(16);
         Self {
+            inputs: Mutex::new(inputs),
             reports: Mutex::default(),
             hosting_slots: Mutex::default(),
             active_sessions: Mutex::default(),
@@ -56,6 +58,13 @@ impl Default for ControlState {
             republish,
             end_downlinks: Notify::new(),
         }
+    }
+
+    fn snapshot_bytes(&self, identity: &EndpointIdentity) -> Bytes {
+        let (revision, input) = self.inputs.lock().unwrap()[identity].clone();
+        Bytes::from(format!(
+            "event: snapshot\ndata: {{\"revision\":\"{revision}\",\"input\":{input}}}\n\n"
+        ))
     }
 }
 
@@ -130,22 +139,23 @@ impl FakeControl {
             .unwrap();
         tls.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
         let acceptor = TlsAcceptor::from(Arc::new(tls));
-        let inputs: Arc<HashMap<EndpointIdentity, String>> = Arc::new(
-            inputs
-                .iter()
-                .map(|(key, input)| {
-                    let key = runewarp::IdentityKey::from_pem(key).unwrap();
-                    (key.endpoint_identity(), input.to_string())
-                })
-                .collect(),
-        );
+        let inputs: HashMap<EndpointIdentity, (String, String)> = inputs
+            .iter()
+            .map(|(key, input)| {
+                let key = runewarp::IdentityKey::from_pem(key).unwrap();
+                (
+                    key.endpoint_identity(),
+                    ("rev-1".to_owned(), input.to_string()),
+                )
+            })
+            .collect();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(ControlState::default());
+        let state = Arc::new(ControlState::new(inputs));
         let shared = state.clone();
         let task = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let (acceptor, inputs) = (acceptor.clone(), inputs.clone());
+                let acceptor = acceptor.clone();
                 let state = shared.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
@@ -155,16 +165,9 @@ impl FakeControl {
                     let identity =
                         runewarp::endpoint_identity_from_certificate_der(certificate.as_ref())
                             .unwrap();
-                    let input = inputs[&identity].clone();
                     let session = uuid::Uuid::now_v7().to_string();
                     let service = service_fn(move |request| {
-                        answer(
-                            request,
-                            identity.clone(),
-                            session.clone(),
-                            input.clone(),
-                            state.clone(),
-                        )
+                        answer(request, identity.clone(), session.clone(), state.clone())
                     });
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(tls), service)
@@ -173,6 +176,17 @@ impl FakeControl {
             }
         });
         Self { port, state, task }
+    }
+
+    /// Replace `identity`'s snapshot input with a new `revision` and push it to open downlinks.
+    #[allow(dead_code)]
+    pub fn update_input(&self, identity: &EndpointIdentity, revision: &str, input: Value) {
+        self.state
+            .inputs
+            .lock()
+            .unwrap()
+            .insert(identity.clone(), (revision.to_owned(), input.to_string()));
+        let _ = self.state.republish.send(());
     }
 
     /// Every report so far, oldest first.
@@ -297,7 +311,6 @@ async fn answer(
     request: Request<Incoming>,
     identity: EndpointIdentity,
     session: String,
-    input: String,
     state: Arc<ControlState>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
     const SESSION: &str = "runewarp-session-id";
@@ -354,23 +367,27 @@ async fn answer(
                     .unwrap());
             }
         };
-        let snapshot_bytes = Bytes::from(format!(
-            "event: snapshot\ndata: {{\"revision\":\"rev-1\",\"input\":{input}}}\n\n"
-        ));
-        let first = futures_util::stream::iter([Ok(Frame::data(snapshot_bytes.clone()))]);
+        let first_bytes = state.snapshot_bytes(&identity);
+        let first = futures_util::stream::iter([Ok(Frame::data(first_bytes))]);
         let republish_rx = state.republish.subscribe();
-        let repeated = futures_util::stream::unfold(
-            (republish_rx, snapshot_bytes),
-            |(mut rx, bytes)| async move {
+        let stream_state = state.clone();
+        let stream_identity = identity.clone();
+        let repeated = futures_util::stream::unfold(republish_rx, move |mut rx| {
+            let stream_state = stream_state.clone();
+            let stream_identity = stream_identity.clone();
+            async move {
                 loop {
                     match rx.recv().await {
-                        Ok(()) => return Some((Ok(Frame::data(bytes.clone())), (rx, bytes))),
+                        Ok(()) => {
+                            let bytes = stream_state.snapshot_bytes(&stream_identity);
+                            return Some((Ok(Frame::data(bytes)), rx));
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
-            },
-        );
+            }
+        });
         let end = state.clone();
         let tail = repeated.take_until(async move { end.end_downlinks.notified().await });
         let body = StreamBody::new(GuardedStream {

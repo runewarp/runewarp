@@ -539,7 +539,6 @@ impl Daemon {
                 descriptors.clone(),
                 &local.forwards,
                 local.config(),
-                Vec::new(),
             )
             .expect("valid config"),
         );

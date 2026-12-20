@@ -1,5 +1,6 @@
 //! Managed sessions against a Control stand-in over mutually authenticated HTTP/2.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -20,15 +21,23 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::super::*;
-use crate::{ControlAddress, ControlTrust, GeneratedEndpointIdentity, IdentityRole};
+use crate::{
+    ControlAddress, ControlTrust, GeneratedEndpointIdentity, IdentityRole, RelayRuntimeGeneration,
+};
 
 const STEP: Duration = Duration::from_secs(10);
 const SESSION_HEADER: &str = "runewarp-session-id";
 // Spelled out here, so a change to what goes on the wire fails these tests.
 const CONTRACT_HEADER: &str = "runewarp-contract";
 const CONTRACT: &str = "2";
-const BOTH_ROLES: [ManagedSessionRole; 2] =
-    [ManagedSessionRole::Endpoint, ManagedSessionRole::Relay];
+const RELAY_GENERATION_HEADER: &str = "runewarp-relay-generation";
+
+fn both_roles() -> [ManagedSessionRole; 2] {
+    [
+        ManagedSessionRole::Endpoint,
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+    ]
+}
 
 /// How a Control stand-in treats the contract.
 #[derive(Clone)]
@@ -67,6 +76,14 @@ struct Script {
     revision: usize,
     input: Option<String>,
     downlinks: Vec<mpsc::UnboundedSender<Bytes>>,
+    /// Relay generations bound to their owning mTLS identity at stream open.
+    relay_generations: HashMap<RelayRuntimeGeneration, crate::EndpointIdentity>,
+    /// Active session ID per accepted connection.
+    connection_sessions: HashMap<usize, String>,
+    /// Latest admitted session ID per Relay generation (older sessions are superseded).
+    latest_relay_sessions: HashMap<RelayRuntimeGeneration, String>,
+    /// Relay generation bound to each accepted connection (if any).
+    connection_generations: HashMap<usize, RelayRuntimeGeneration>,
 }
 
 impl Script {
@@ -89,6 +106,7 @@ impl Script {
 pub(crate) struct Fixture {
     address: ControlAddress,
     key_path: PathBuf,
+    second_key_path: PathBuf,
     ca_path: PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// Ends every open downlink.
@@ -116,20 +134,25 @@ impl Fixture {
 
     async fn start(control: Control) -> Self {
         let key: GeneratedEndpointIdentity = crate::generate_endpoint_identity().expect("identity");
+        let second_key: GeneratedEndpointIdentity =
+            crate::generate_endpoint_identity().expect("second identity");
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("Control certificate");
         let directory = tempfile::tempdir().expect("directory");
         let key_path = directory.path().join("identity.key");
+        let second_key_path = directory.path().join("second-identity.key");
         let ca_path = directory.path().join("ca.pem");
         std::fs::write(&ca_path, certified.cert.pem()).expect("CA file");
         std::fs::write(&key_path, &key.private_key_pem).expect("key file");
+        std::fs::write(&second_key_path, &second_key.private_key_pem).expect("second key file");
 
         let mut tls = crate::quic::pinned_endpoint_auth_tls_crypto(
             vec![CertificateDer::from(certified.cert)],
             PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
             Arc::new(
                 crate::quic::StaticEndpointIdentityAdmission::from_identities(&[
-                    key.endpoint_identity
+                    key.endpoint_identity,
+                    second_key.endpoint_identity,
                 ]),
             ),
         )
@@ -172,9 +195,19 @@ impl Fixture {
                         let Ok(tls) = acceptor.accept(tcp).await else {
                             return;
                         };
+                        let peer_identity = tls
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .and_then(|cert| {
+                                crate::endpoint_identity_from_certificate_der(cert.as_ref()).ok()
+                            })
+                            .expect("authenticated peer identity");
                         let service = service_fn(move |request: Request<Incoming>| {
-                            let (control, seen, end, script, mut holding) = (
+                            let (control, peer_identity, seen, end, script, mut holding) = (
                                 control.clone(),
+                                peer_identity.clone(),
                                 seen.clone(),
                                 end.clone(),
                                 script.clone(),
@@ -196,7 +229,8 @@ impl Fixture {
                                 if request.method == Method::PUT {
                                     let _ = holding.wait_for(|held| !held).await;
                                 }
-                                let response = respond(&control, &request, end, &script);
+                                let response =
+                                    respond(&control, peer_identity, &request, end, &script);
                                 Ok::<_, Infallible>(response)
                             }
                         });
@@ -210,6 +244,7 @@ impl Fixture {
         Self {
             address: ControlAddress::parse(&format!("localhost:{port}")).expect("address"),
             key_path,
+            second_key_path,
             ca_path,
             seen,
             end_downlinks,
@@ -271,7 +306,7 @@ impl Fixture {
                 trust: ControlTrust::CaFile(self.ca_path.clone()),
                 identity: ControlRoleIdentityMaterial {
                     role: match role {
-                        ManagedSessionRole::Relay => IdentityRole::Relay,
+                        ManagedSessionRole::Relay(_) => IdentityRole::Relay,
                         ManagedSessionRole::Endpoint => IdentityRole::Endpoint,
                     },
                     key_path: self.key_path.clone(),
@@ -317,11 +352,23 @@ fn marked(headers: &HeaderMap) -> bool {
         .eq([CONTRACT].iter())
 }
 
+/// Parse exactly one canonical lowercase hyphenated UUIDv7 Relay generation header.
+fn parse_relay_generation_header(headers: &HeaderMap) -> Option<RelayRuntimeGeneration> {
+    let mut values = headers.get_all(RELAY_GENERATION_HEADER).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = first.to_str().ok()?;
+    RelayRuntimeGeneration::parse(text)
+}
+
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// Every downlink delivers a valid snapshot at once, so only the contract can hold it back.
 fn respond(
     control: &Control,
+    peer_identity: crate::EndpointIdentity,
     request: &Seen,
     end: Arc<Notify>,
     script: &Mutex<Script>,
@@ -333,17 +380,52 @@ fn respond(
             .expect("response")
     };
     if request.method == Method::PUT {
+        let session_header = {
+            let mut values = request.headers.get_all(SESSION_HEADER).iter();
+            match (values.next(), values.next()) {
+                (Some(value), None) => value.to_str().ok(),
+                _ => None,
+            }
+        };
+        let script = script.lock().expect("script");
+        let expected_connection_session = script.connection_sessions.get(&request.connection);
+        let matches_connection =
+            session_header.is_some_and(|id| expected_connection_session.is_some_and(|e| e == id));
+        let superseded = script
+            .connection_generations
+            .get(&request.connection)
+            .and_then(|generation| script.latest_relay_sessions.get(generation))
+            .is_some_and(|latest| session_header != Some(latest.as_str()));
+        if !matches_connection || superseded {
+            return empty(StatusCode::CONFLICT);
+        }
         return empty(StatusCode::NO_CONTENT);
     }
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "text/event-stream");
     let mut session_ids = vec![session_id(request.connection)];
+    let mut bound_relay_generation = None;
     match control {
         Control::Old => {}
         Control::Status(status) => return empty(*status),
         _ if !marked(&request.headers) => return empty(StatusCode::BAD_REQUEST),
         Control::New(markers) => {
+            if request.path == "/v1/relay/events" {
+                let Some(generation) = parse_relay_generation_header(&request.headers) else {
+                    return empty(StatusCode::BAD_REQUEST);
+                };
+                let mut script = script.lock().expect("script");
+                if let Some(owner) = script.relay_generations.get(&generation)
+                    && *owner != peer_identity
+                {
+                    return empty(StatusCode::CONFLICT);
+                }
+                script.relay_generations.insert(generation, peer_identity);
+                bound_relay_generation = Some(generation);
+            } else if request.headers.contains_key(RELAY_GENERATION_HEADER) {
+                return empty(StatusCode::BAD_REQUEST);
+            }
             for marker in markers {
                 response = response.header(CONTRACT_HEADER, marker);
             }
@@ -353,12 +435,24 @@ fn respond(
             session_ids = ids.iter().map(|id| (*id).to_owned()).collect();
         }
     }
-    for id in session_ids {
+    for id in &session_ids {
         response = response.header(SESSION_HEADER, id);
     }
     let (later, snapshots) = mpsc::unbounded_channel();
     let first = {
         let mut script = script.lock().expect("script");
+        if session_ids.len() == 1 {
+            let admitted_id = session_ids[0].clone();
+            script
+                .connection_sessions
+                .insert(request.connection, admitted_id.clone());
+            if let Some(generation) = bound_relay_generation {
+                script
+                    .connection_generations
+                    .insert(request.connection, generation);
+                script.latest_relay_sessions.insert(generation, admitted_id);
+            }
+        }
         script.downlinks.push(later);
         script.snapshot(request.connection)
     };
@@ -455,7 +549,7 @@ impl Running {
 
 #[tokio::test]
 async fn matching_peers_exchange_one_marker_before_data() {
-    for role in BOTH_ROLES {
+    for role in both_roles() {
         let fixture = Fixture::start(Control::New(vec!["2".to_owned()])).await;
         let mut running = Running::start(fixture.session(role));
         let applied = timeout(STEP, running.applied.recv())
@@ -478,7 +572,7 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
         serde_json::from_value(fixture[case].clone()).expect("markers")
     };
     for markers in markers("accepted") {
-        for role in BOTH_ROLES {
+        for role in both_roles() {
             let fixture = Fixture::start(Control::New(markers.clone())).await;
             let mut running = Running::start(fixture.session(role));
             let applied = timeout(STEP, running.applied.recv()).await;
@@ -488,7 +582,7 @@ async fn core_rejects_a_response_without_exactly_one_matching_marker() {
     let rejected = markers("rejected");
     assert!(!rejected.is_empty());
     for markers in rejected {
-        for role in BOTH_ROLES {
+        for role in both_roles() {
             let case = format!("{role:?} {markers:?}");
             let fixture = Fixture::start(Control::New(markers.clone())).await;
             Running::start(fixture.session(role))
@@ -504,7 +598,7 @@ async fn a_new_core_refuses_an_old_control_and_never_drops_its_marker() {
         ("unmarked Control", Control::Old),
         ("marker-1 Control", Control::New(vec!["1".to_owned()])),
     ] {
-        for role in BOTH_ROLES {
+        for role in both_roles() {
             let fixture = Fixture::start(control.clone()).await;
             let mut running = Running::start(fixture.session(role));
             running
@@ -544,7 +638,7 @@ async fn the_marker_does_not_replace_the_session_id() {
 
 #[tokio::test]
 async fn reports_stay_on_the_admitted_connection_and_name_its_incarnation() {
-    for role in BOTH_ROLES {
+    for role in both_roles() {
         let fixture = Fixture::start(Control::New(vec!["2".to_owned()])).await;
         let _running = Running::start(fixture.session(role));
         fixture.wait_for(Method::PUT, 1).await;
@@ -587,7 +681,7 @@ async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker
     })
     .expect("tls material");
 
-    for role in BOTH_ROLES {
+    for role in both_roles() {
         for values in &rejected {
             let tcp = tokio::net::TcpStream::connect(("localhost", control.address.port()))
                 .await
@@ -647,7 +741,7 @@ async fn control_fixture_rejects_requests_with_missing_duplicate_or_wrong_marker
 #[tokio::test]
 async fn ambiguous_server_error_fails_session_without_applying_or_reporting() {
     for status in [StatusCode::BAD_REQUEST, StatusCode::INTERNAL_SERVER_ERROR] {
-        for role in BOTH_ROLES {
+        for role in both_roles() {
             let fixture = Fixture::start(Control::Status(status)).await;
             Running::start(fixture.session(role))
                 .is_refused(&fixture, &format!("{role:?} {status}"))
@@ -656,4 +750,324 @@ async fn ambiguous_server_error_fails_session_without_applying_or_reporting() {
             assert!(events.iter().all(|request| marked(&request.headers)));
         }
     }
+}
+
+async fn open_raw_h2(
+    control: &Fixture,
+    key_path: &std::path::Path,
+    role: IdentityRole,
+) -> (
+    hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>,
+    tokio::task::JoinHandle<Result<(), hyper::Error>>,
+) {
+    let tls_material = tls::load_control_tls_material(&SessionMaterial {
+        control_hostname: "localhost".to_owned(),
+        trust: ControlTrust::CaFile(control.ca_path.clone()),
+        identity: ControlRoleIdentityMaterial {
+            role,
+            key_path: key_path.to_path_buf(),
+        },
+    })
+    .expect("tls material");
+    let tcp = tokio::net::TcpStream::connect(("localhost", control.address.port()))
+        .await
+        .expect("tcp");
+    let server_name = rustls::pki_types::ServerName::try_from("localhost")
+        .expect("server name")
+        .to_owned();
+    let tls = tokio_rustls::TlsConnector::from(tls_material.client_config)
+        .connect(server_name, tcp)
+        .await
+        .expect("tls");
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .expect("h2");
+    (sender, tokio::spawn(conn))
+}
+
+#[tokio::test]
+async fn relay_events_open_binds_generation_before_first_snapshot_and_keeps_it_distinct() {
+    let generation = RelayRuntimeGeneration::generate();
+    let generation_text = generation.to_string();
+    let fixture = Fixture::speaking().await;
+    let _running = Running::start(fixture.session(ManagedSessionRole::Relay(generation)));
+
+    let first_put = fixture.wait_for(Method::PUT, 1).await;
+    let first_events = fixture.seen(Method::GET);
+    assert_eq!(first_events.len(), 1);
+    let generation_headers: Vec<_> = first_events[0]
+        .headers
+        .get_all(RELAY_GENERATION_HEADER)
+        .iter()
+        .collect();
+    assert_eq!(generation_headers, [generation_text.as_str()]);
+    assert!(marked(&first_events[0].headers));
+    assert!(
+        first_put[0].headers.get(RELAY_GENERATION_HEADER).is_none(),
+        "state PUTs carry session ID and body generation, not the stream-open generation header"
+    );
+    assert!(first_put[0].headers.get(CONTRACT_HEADER).is_none());
+    let first_session_id = first_put[0].session_id().expect("session ID").to_owned();
+    assert_ne!(
+        first_session_id, generation_text,
+        "session incarnation must stay distinct from Relay runtime generation"
+    );
+
+    // Reconnect within the same ManagedSession sends the exact same Relay generation
+    // and receives a fresh session incarnation.
+    fixture.end_downlinks();
+    let reports = fixture.wait_for(Method::PUT, 2).await;
+    let events = fixture.seen(Method::GET);
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        let values: Vec<_> = event
+            .headers
+            .get_all(RELAY_GENERATION_HEADER)
+            .iter()
+            .collect();
+        assert_eq!(values, [generation_text.as_str()]);
+    }
+    let second_session_id = reports[1].session_id().expect("second session ID");
+    assert_ne!(second_session_id, first_session_id);
+    assert_ne!(second_session_id, generation_text);
+
+    // Endpoint events must never carry runewarp-relay-generation.
+    let endpoint_fixture = Fixture::speaking().await;
+    let _endpoint = Running::start(endpoint_fixture.session(ManagedSessionRole::Endpoint));
+    endpoint_fixture.wait_for(Method::PUT, 1).await;
+    let endpoint_events = endpoint_fixture.seen(Method::GET);
+    assert!(
+        endpoint_events
+            .iter()
+            .all(|event| event.headers.get(RELAY_GENERATION_HEADER).is_none()),
+        "Endpoint events must not send runewarp-relay-generation"
+    );
+}
+
+#[tokio::test]
+async fn control_fixture_rejects_missing_invalid_and_conflicting_relay_generation_at_stream_open() {
+    let fixture_json = super::fixtures::json("relay-generation-headers.json");
+    assert_eq!(fixture_json["header"], RELAY_GENERATION_HEADER);
+    let accepted: Vec<Vec<String>> =
+        serde_json::from_value(fixture_json["accepted"].clone()).expect("accepted");
+    let rejected: Vec<Vec<String>> =
+        serde_json::from_value(fixture_json["rejected"].clone()).expect("rejected");
+    assert!(!accepted.is_empty());
+    assert!(!rejected.is_empty());
+
+    let control = Fixture::speaking().await;
+
+    // Missing and invalid headers are rejected with 400 before session allocation or snapshot.
+    for values in &rejected {
+        let (mut sender, driver) =
+            open_raw_h2(&control, &control.key_path, IdentityRole::Relay).await;
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://localhost:{}/v1/relay/events",
+                control.address.port()
+            ))
+            .header(http::header::ACCEPT, "text/event-stream")
+            .header(CONTRACT_HEADER, CONTRACT);
+        for value in values {
+            request = request.header(RELAY_GENERATION_HEADER, value);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{values:?}");
+        assert!(
+            response.headers().get(SESSION_HEADER).is_none(),
+            "{values:?}: must not allocate a session ID"
+        );
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(body.is_empty(), "{values:?}: must stream no data");
+        driver.abort();
+    }
+
+    // Accepted canonical UUIDv7 binds the generation to the first Relay identity.
+    for values in &accepted {
+        let (mut sender, driver) =
+            open_raw_h2(&control, &control.key_path, IdentityRole::Relay).await;
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "https://localhost:{}/v1/relay/events",
+                control.address.port()
+            ))
+            .header(http::header::ACCEPT, "text/event-stream")
+            .header(CONTRACT_HEADER, CONTRACT);
+        for value in values {
+            request = request.header(RELAY_GENERATION_HEADER, value);
+        }
+        let response = sender
+            .send_request(
+                request
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK, "{values:?}");
+        let session = response
+            .headers()
+            .get(SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("admitted session ID");
+        assert_ne!(session, values[0].as_str());
+        driver.abort();
+
+        // A second Relay identity claiming that same generation conflicts (409) before session allocation.
+        let (mut second_sender, second_driver) =
+            open_raw_h2(&control, &control.second_key_path, IdentityRole::Relay).await;
+        let conflict = second_sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "https://localhost:{}/v1/relay/events",
+                        control.address.port()
+                    ))
+                    .header(http::header::ACCEPT, "text/event-stream")
+                    .header(CONTRACT_HEADER, CONTRACT)
+                    .header(RELAY_GENERATION_HEADER, &values[0])
+                    .body(http_body_util::Full::new(Bytes::new()))
+                    .expect("request"),
+            )
+            .await
+            .expect("conflict response");
+        assert_eq!(conflict.status(), StatusCode::CONFLICT, "{values:?}");
+        assert!(
+            conflict.headers().get(SESSION_HEADER).is_none(),
+            "conflicting generation must not allocate a session ID"
+        );
+        let body = conflict
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(
+            body.is_empty(),
+            "conflicting generation must stream no data"
+        );
+        second_driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn control_fixture_rejects_superseded_session_reports_without_disturbing_active_session() {
+    let generation = RelayRuntimeGeneration::generate();
+    let generation_text = generation.to_string();
+    let control = Fixture::speaking().await;
+
+    // Session 1 opens and reports successfully.
+    let (mut sender1, driver1) =
+        open_raw_h2(&control, &control.key_path, IdentityRole::Relay).await;
+    let resp1 = sender1
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://localhost:{}/v1/relay/events",
+                    control.address.port()
+                ))
+                .header(http::header::ACCEPT, "text/event-stream")
+                .header(CONTRACT_HEADER, CONTRACT)
+                .header(RELAY_GENERATION_HEADER, &generation_text)
+                .body(http_body_util::Full::new(Bytes::new()))
+                .expect("request"),
+        )
+        .await
+        .expect("resp1");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let session1 = resp1
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("session1")
+        .to_owned();
+
+    // Session 2 reconnects with the same Relay generation, superseding session 1.
+    let (mut sender2, driver2) =
+        open_raw_h2(&control, &control.key_path, IdentityRole::Relay).await;
+    let resp2 = sender2
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://localhost:{}/v1/relay/events",
+                    control.address.port()
+                ))
+                .header(http::header::ACCEPT, "text/event-stream")
+                .header(CONTRACT_HEADER, CONTRACT)
+                .header(RELAY_GENERATION_HEADER, &generation_text)
+                .body(http_body_util::Full::new(Bytes::new()))
+                .expect("request"),
+        )
+        .await
+        .expect("resp2");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let session2 = resp2
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .expect("session2")
+        .to_owned();
+    assert_ne!(session1, session2);
+
+    // A late state PUT from superseded session 1 receives 409 Conflict with empty body.
+    let stale_put = sender1
+        .send_request(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("https://localhost:{}/v1/relay/state", control.address.port()))
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(SESSION_HEADER, &session1)
+                .body(http_body_util::Full::new(Bytes::from(format!(
+                    r#"{{"revision":"rev-0","generation":"{generation_text}","draining":false,"tunnels":{{}},"visitors":0}}"#
+                ))))
+                .expect("stale put"),
+        )
+        .await
+        .expect("stale response");
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+    let stale_body = stale_put
+        .into_body()
+        .collect()
+        .await
+        .expect("stale body")
+        .to_bytes();
+    assert!(stale_body.is_empty());
+
+    // Session 2 remains active and its state PUT succeeds with 204.
+    let active_put = sender2
+        .send_request(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("https://localhost:{}/v1/relay/state", control.address.port()))
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(SESSION_HEADER, &session2)
+                .body(http_body_util::Full::new(Bytes::from(format!(
+                    r#"{{"revision":"rev-1","generation":"{generation_text}","draining":false,"tunnels":{{}},"visitors":0}}"#
+                ))))
+                .expect("active put"),
+        )
+        .await
+        .expect("active response");
+    assert_eq!(active_put.status(), StatusCode::NO_CONTENT);
+
+    driver1.abort();
+    driver2.abort();
 }

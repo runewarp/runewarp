@@ -69,6 +69,9 @@ struct FixtureMetrics {
     max_concurrent_streams: AtomicUsize,
     response_contract_markers: Mutex<Vec<String>>,
     request_contract_headers: Mutex<Vec<Vec<String>>>,
+    request_relay_generation_headers: Mutex<Vec<Vec<String>>>,
+    admitted_session_ids: Mutex<Vec<String>>,
+    state_session_ids: Mutex<Vec<String>>,
 }
 
 impl FixtureMetrics {
@@ -82,6 +85,9 @@ impl FixtureMetrics {
             max_concurrent_streams: AtomicUsize::new(0),
             response_contract_markers: Mutex::new(markers),
             request_contract_headers: Mutex::new(Vec::new()),
+            request_relay_generation_headers: Mutex::new(Vec::new()),
+            admitted_session_ids: Mutex::new(Vec::new()),
+            state_session_ids: Mutex::new(Vec::new()),
         }
     }
 
@@ -147,13 +153,19 @@ impl ControlFixture {
                         return;
                     };
                     metrics.tls_accepts.fetch_add(1, Ordering::SeqCst);
+                    let connection_session_id = Arc::new(Mutex::new(None::<String>));
                     let service = service_fn({
                         let metrics = metrics.clone();
                         let snapshots = snapshots.clone();
+                        let connection_session_id = connection_session_id.clone();
                         move |request: Request<Incoming>| {
                             let metrics = metrics.clone();
                             let snapshots = snapshots.clone();
-                            async move { handle_request(request, metrics, snapshots).await }
+                            let connection_session_id = connection_session_id.clone();
+                            async move {
+                                handle_request(request, metrics, snapshots, connection_session_id)
+                                    .await
+                            }
                         }
                     });
                     let io = TokioIo::new(tls);
@@ -305,15 +317,15 @@ tunnel-listeners = ["127.0.0.1:0"]
                 tempdir.path().join("relay-identity").join("identity.key"),
             ),
         };
-        let mut session = ManagedSession::new(
-            ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
-            ManagedSessionRole::Relay,
-            session_material,
-        )
-        .unwrap();
         let mut adapter = relay
             .authorization_adapter()
             .expect("managed Relay exposes authorization adapter");
+        let mut session = ManagedSession::new(
+            ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
+            ManagedSessionRole::Relay(adapter.relay_generation()),
+            session_material,
+        )
+        .unwrap();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         // Match production: keep the Managed session through graceful drain, but
@@ -1891,6 +1903,7 @@ async fn handle_request(
     request: Request<Incoming>,
     metrics: Arc<FixtureMetrics>,
     snapshots: Arc<AsyncMutex<mpsc::UnboundedReceiver<String>>>,
+    connection_session_id: Arc<Mutex<Option<String>>>,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let path = request.uri().path().to_owned();
     if path == RELAY_EVENTS_PATH {
@@ -1905,6 +1918,24 @@ async fn handle_request(
             .lock()
             .unwrap()
             .push(request_markers);
+        let request_generations: Vec<String> = request
+            .headers()
+            .get_all("runewarp-relay-generation")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        metrics
+            .request_relay_generation_headers
+            .lock()
+            .unwrap()
+            .push(request_generations);
+        let session_id = uuid::Uuid::now_v7().to_string();
+        *connection_session_id.lock().unwrap() = Some(session_id.clone());
+        metrics
+            .admitted_session_ids
+            .lock()
+            .unwrap()
+            .push(session_id.clone());
         metrics.begin_stream();
         let metrics_drop = metrics.clone();
         let body = boxed_stream(SnapshotFeedStream {
@@ -1915,10 +1946,7 @@ async fn handle_request(
         let mut response = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
-            .header(
-                "runewarp-session-id",
-                "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
-            );
+            .header("runewarp-session-id", session_id);
         for marker in metrics.response_contract_markers.lock().unwrap().iter() {
             response = response.header("runewarp-contract", marker);
         }
@@ -1930,9 +1958,15 @@ async fn handle_request(
             .headers()
             .get_all("runewarp-session-id")
             .iter()
-            .map(|id| id.to_str().unwrap())
+            .map(|id| id.to_str().unwrap().to_owned())
             .collect();
-        assert_eq!(ids, ["01928f3e-7b6a-7c3d-8e4f-0123456789ab"]);
+        let expected = connection_session_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("state PUT requires an admitted downlink session ID");
+        assert_eq!(ids, [expected.as_str()]);
+        metrics.state_session_ids.lock().unwrap().push(expected);
         metrics.begin_stream();
         let body = request.collect().await.unwrap().to_bytes();
         let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -2689,4 +2723,215 @@ async fn managed_relay_requires_contract_marker_2_before_readiness_or_apply() {
         .clone();
     assert_eq!(sent, vec![vec!["2".to_owned()]]);
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_relay_runtime_binds_generation_at_open_keeps_it_on_reconnect_and_mints_fresh_on_restart()
+ {
+    let tempdir = tempfile::tempdir().unwrap();
+    let material = generate_control_mtls_material("runewarp-relay-gen");
+    let control =
+        ControlFixture::start_with_contract_markers(&material, vec!["2".to_owned()]).await;
+
+    let relay_hostname = RelayHostname::try_from(RELAY_HOSTNAME).unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay-cert/relay.crt"),
+        &tempdir.path().join("relay-cert/relay.key"),
+        &relay_hostname,
+    )
+    .unwrap();
+    write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
+    write_control_endpoint_as_relay_identity(
+        &tempdir.path().join("relay-identity/identity.key"),
+        &material,
+    );
+    let data_dir = tempdir.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        format!(
+            r#"
+control = "localhost:{}"
+ca-file = "control/ca.crt"
+hostname = "{RELAY_HOSTNAME}"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+identity-key = "relay-identity/identity.key"
+readiness-listeners = ["127.0.0.1:0"]
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+"#,
+            control.port
+        ),
+    )
+    .unwrap();
+    let settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+    let endpoint = generate_endpoint_identity().unwrap();
+    let endpoint_id = endpoint.endpoint_identity.to_string();
+
+    // Runtime 1 starts: Control observes runewarp-relay-generation at stream open BEFORE any snapshot.
+    let gen1 = runewarp::RelayRuntimeGeneration::generate();
+    let gen1_text = gen1.to_string();
+    let runtime1 = runewarp::RelayRuntime::prepare(&settings, localhost(0), localhost(0), gen1)
+        .await
+        .expect("runtime 1 prepares");
+    let shutdown1 = runtime1.shutdown();
+    let task1 = tokio::spawn(runtime1.run());
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if !control
+                .metrics
+                .request_relay_generation_headers
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Control must observe Relay generation at stream open before first snapshot");
+
+    assert_eq!(
+        control
+            .metrics
+            .request_relay_generation_headers
+            .lock()
+            .unwrap()[0],
+        vec![gen1_text.clone()]
+    );
+    assert!(
+        control.metrics.state_bodies.lock().unwrap().is_empty(),
+        "no state PUT before first snapshot"
+    );
+
+    // First snapshot applies and reports state with gen1 and session1.
+    control.push_snapshot(format!(
+        "event: snapshot\ndata: {{\"revision\":\"rev-same\",\"input\":{{\"tunnels\":[{{\"id\":\"t1\",\"visitor_hostnames\":[\"{APP_HOSTNAME}\"],\"allow_hosts\":[\"{endpoint_id}\"]}}]}}}}\n\n"
+    ));
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if !control.metrics.state_bodies.lock().unwrap().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("runtime 1 must PUT state after first snapshot");
+    {
+        let bodies = control.metrics.state_bodies.lock().unwrap();
+        assert_eq!(bodies[0]["revision"], json!("rev-same"));
+        assert_eq!(bodies[0]["generation"], json!(gen1_text));
+        assert_eq!(bodies[0]["tunnels"], json!({"t1": 0}));
+    }
+
+    // Force reconnect within the same RelayRuntime process.
+    let reports_before = control.metrics.state_bodies.lock().unwrap().len();
+    control.push_snapshot("event: patch\ndata: {}\n\n".to_owned());
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control
+                .metrics
+                .request_relay_generation_headers
+                .lock()
+                .unwrap()
+                .len()
+                >= 2
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("runtime 1 must reconnect");
+
+    // Reconnect sends the EXACT same Relay generation and gets a fresh session incarnation.
+    assert_eq!(
+        control
+            .metrics
+            .request_relay_generation_headers
+            .lock()
+            .unwrap()[1],
+        vec![gen1_text.clone()]
+    );
+    {
+        let sessions = control.metrics.admitted_session_ids.lock().unwrap();
+        assert_ne!(sessions[0], sessions[1]);
+        assert_ne!(sessions[1], gen1_text);
+    }
+
+    // Push fresh input under the EXACT SAME Revision text; runtime 1 must apply it and PUT fresh full state.
+    control.push_snapshot(format!(
+        "event: snapshot\ndata: {{\"revision\":\"rev-same\",\"input\":{{\"tunnels\":[{{\"id\":\"t2\",\"visitor_hostnames\":[\"{API_HOSTNAME}\"],\"allow_hosts\":[\"{endpoint_id}\"]}}]}}}}\n\n"
+    ));
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control.metrics.state_bodies.lock().unwrap().len() > reports_before {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("runtime 1 must apply fresh input and PUT full state on reconnect even when Revision repeats");
+    {
+        let bodies = control.metrics.state_bodies.lock().unwrap();
+        let latest = bodies.last().unwrap();
+        assert_eq!(latest["revision"], json!("rev-same"));
+        assert_eq!(latest["generation"], json!(gen1_text));
+        assert_eq!(latest["tunnels"], json!({"t2": 0}));
+    }
+    {
+        let state_sessions = control.metrics.state_session_ids.lock().unwrap();
+        assert_ne!(state_sessions[0], *state_sessions.last().unwrap());
+    }
+
+    shutdown1.begin_fast();
+    task1.await.unwrap().expect("runtime 1 exits cleanly");
+
+    // Runtime 2 (process restart) mints a fresh RelayRuntimeGeneration and binds it at stream open.
+    let gen2 = runewarp::RelayRuntimeGeneration::generate();
+    assert_ne!(gen1, gen2);
+    let gen2_text = gen2.to_string();
+    let runtime2 = runewarp::RelayRuntime::prepare(&settings, localhost(0), localhost(0), gen2)
+        .await
+        .expect("runtime 2 prepares");
+    let shutdown2 = runtime2.shutdown();
+    let task2 = tokio::spawn(runtime2.run());
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control
+                .metrics
+                .request_relay_generation_headers
+                .lock()
+                .unwrap()
+                .len()
+                >= 3
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Control must observe fresh Relay generation on restart before first snapshot");
+
+    assert_eq!(
+        control
+            .metrics
+            .request_relay_generation_headers
+            .lock()
+            .unwrap()[2],
+        vec![gen2_text]
+    );
+
+    shutdown2.begin_fast();
+    task2.await.unwrap().expect("runtime 2 exits cleanly");
+    control.shutdown().await;
 }

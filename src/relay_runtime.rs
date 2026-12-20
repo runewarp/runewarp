@@ -111,7 +111,7 @@ impl RelayRuntime {
             };
             Some(Box::new(ManagedSession::new(
                 control.address.clone(),
-                ManagedSessionRole::Relay,
+                ManagedSessionRole::Relay(generation),
                 material,
             )?))
         } else {
@@ -257,12 +257,13 @@ async fn run_managed(
     let (session_stop_tx, session_stop_rx) = oneshot::channel::<()>();
     let shutdown_for_session = shutdown.clone();
     let metrics = relay.metrics();
+    let role = session.role();
     let session_runtime = session.run(
         adapter,
         |event| {
             metrics.managed_session_event(&event);
             async move {
-                crate::runtime_log::managed_session_event(ManagedSessionRole::Relay, &event);
+                crate::runtime_log::managed_session_event(role, &event);
             }
         },
         async move {

@@ -296,11 +296,18 @@ where
         .build()
         .expect("control SSE URI is valid by construction");
 
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method("GET")
         .uri(uri)
         .header(http::header::ACCEPT, "text/event-stream")
-        .header(super::contract::CONTRACT_HEADER, super::contract::CONTRACT)
+        .header(super::contract::CONTRACT_HEADER, super::contract::CONTRACT);
+    if let ManagedSessionRole::Relay(generation) = role {
+        request = request.header(
+            super::contract::RELAY_GENERATION_HEADER,
+            generation.to_string(),
+        );
+    }
+    let request = request
         .body(Full::new(Bytes::new()))
         .expect("SSE request is valid by construction");
 

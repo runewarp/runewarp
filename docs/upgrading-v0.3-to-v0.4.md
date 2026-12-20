@@ -134,6 +134,7 @@ Every Relay now creates `$XDG_DATA_HOME/runewarp/relay-transport.key` (`~/.local
 
 - Control's TLS terminator must support TLS 1.3 with X25519MLKEM768 before any Relay or Endpoint is upgraded.
 - Control must check and send `runewarp-contract: 2` (see [Tunnel and Managed contracts](#tunnel-and-managed-contracts)), so one events endpoint cannot serve incompatible versions.
+- Control must require and validate one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` header on `GET /v1/relay/events` before allocating a session or sending authorization, rejecting missing or invalid values with `400` and conflicting generation identities with `409`. Same-key reconnects apply fresh input and send a fresh full state PUT even when the snapshot `revision` text repeats, while superseded session reports receive `409`.
 - In `/v1/` Relay input, rename `tunnels[].authorized_identities` to `tunnels[].allow_hosts` for every Tunnel and `tunnels[].hostnames` to `tunnels[].visitor_hostnames` for Visitor ingress. Only a Tunnel with `allow_peers` can omit `visitor_hostnames`. Core skips the old names as unknown fields. The [limits](managed.md#input-and-reporting-limits) on hostnames and hosting identities are unchanged. Log labels use `visitor-hostnames-total`, `visitor-hostnames-per-tunnel`, `allow-hosts-total` and `allow-hosts-per-tunnel`.
 - The Endpoint's state document changes shape. Each Relay address in `relays` now holds an object with `joined`, `visitor` and `peer` arrays instead of one array (see [Managed state documents](managed.md#managed-state-documents)).
 - In Relay state, `tunnels` counts hosting members only. `visitors` counts TCP Visitors and both legs of each committed Endpoint link. Wait for `draining: true` and `visitors: 0` before treating a Relay as drained.
@@ -307,7 +308,7 @@ services:
 
 - [ ] Control's TLS terminator supports TLS 1.3 with X25519MLKEM768 (Managed mode)
 - [ ] Control, Relays and Endpoints are upgraded together, with no v0.3 process left running
-- [ ] Control requires and sends `runewarp-contract: 2` and reads the new Endpoint state document (Managed mode)
+- [ ] Control requires and sends `runewarp-contract: 2`, validates `runewarp-relay-generation` on `/v1/relay/events` before session allocation, and reads the new Endpoint state document (Managed mode)
 - [ ] `visitor-proxy-protocol`, `visitor-proxy-trusted-networks` and Service `proxy-protocol` have their new names
 - [ ] `runewarp serve` replaced with `runewarp run` in units, scripts, and containers
 - [ ] `--relay` replaced with one `--relays a,b`, and `--backend X` with `--service '*=tcp://X'`

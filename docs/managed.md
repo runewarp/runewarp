@@ -15,6 +15,7 @@ This document describes what Core implements today. Product policy (lifecycle la
 - **Session:** one mutually authenticated HTTP/2 connection per Relay or Endpoint runtime
 - **Downlink:** one role-specific SSE stream carrying versioned full snapshots, with one required `runewarp-session-id` response header echoed on every state PUT
 - **Contract marker:** exactly one `runewarp-contract: 2` header on the events request and on its success response, required both ways before admission or apply
+- **Relay runtime generation:** exactly one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` header on `GET /v1/relay/events`, binding the running Relay instance before Control allocates a session or sends authorization; kept identical across reconnects within one process, fresh on restart, and omitted on Endpoint events and state PUTs
 - **Managed state document:** a full role state document carrying the applied revision, sent after each successfully handled snapshot and when a reported fact changes, at most once per second; no periodic heartbeat
 - **Role inputs:** Relay authorization (hosting and caller grants) and Endpoint Relay-address assignment with an optional peer directory use separate schemas
 - **Sessions per key:** Control must accept several simultaneous sessions under one identity, such as a daemon and each `runewarp connect`, and keep their reports apart by session ID
@@ -90,19 +91,19 @@ Each Managed session:
 
 1. Dials the Control hostname over TLS 1.3 with ALPN `h2` only (no HTTP/1.1 fallback) and the hybrid post-quantum key exchange group X25519MLKEM768 only. A Control TLS terminator without TLS 1.3 or X25519MLKEM768 fails the handshake, and the session logs that Control's TLS terminator must support it. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 2. Presents a certificate built in memory from the role identity key and validates Control through the configured trust mode.
-3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 2` header.
+3. Opens exactly one role-specific SSE downlink on that connection, sending exactly one `runewarp-contract: 2` header. A Relay also sends exactly one canonical UUIDv7 `runewarp-relay-generation` header; an Endpoint sends none.
 4. Validates exactly one `runewarp-contract: 2` and exactly one canonical UUIDv7 `runewarp-session-id` response header before reading snapshots or applying input.
 5. Sends every state document with that exact ID on additional HTTP/2 streams of the same connection.
 6. On any downlink or state-document failure, closes the entire HTTP/2 connection before reconnecting.
 
-Core does not follow redirects, honor `Retry-After`, or attach runtime-instance IDs or hostname selectors to requests. The credential and role path select the input. The session incarnation only correlates reports to the accepted downlink.
+Core does not follow redirects, honor `Retry-After`, or attach hostname selectors to requests, and never attaches a runtime-instance ID to Endpoint requests. The credential and role path select the input. On Relay events open, `runewarp-relay-generation` binds the running Relay process before Control sends grants; the session incarnation (`runewarp-session-id`) only correlates reports to the accepted downlink.
 
 ## Paths
 
 | Role | Method | Path | Success | Notes |
 | --- | --- | --- | --- | --- |
-| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 2` | Core sends `Accept: text/event-stream`, which Control ignores, and one `runewarp-contract: 2`; empty body |
-| Endpoint | `GET` | `/v1/endpoint/events` | same | same |
+| Relay | `GET` | `/v1/relay/events` | `200` + `Content-Type: text/event-stream` (optional charset) + one `runewarp-session-id` + one `runewarp-contract: 2` | Core sends `Accept: text/event-stream`, which Control ignores, one `runewarp-contract: 2`, and one canonical UUIDv7 `runewarp-relay-generation`; empty body |
+| Endpoint | `GET` | `/v1/endpoint/events` | same | Core sends `Accept: text/event-stream`, which Control ignores, and one `runewarp-contract: 2` (no `runewarp-relay-generation`); empty body |
 | Relay | `PUT` | `/v1/relay/state` | `204` with empty body | `Content-Type: application/json` + one `runewarp-session-id`; Relay state document |
 | Endpoint | `PUT` | `/v1/endpoint/state` | same | `Content-Type: application/json` + one `runewarp-session-id`; Endpoint state document |
 
@@ -113,6 +114,18 @@ SSE status `204`, redirects, other non-success statuses, missing `Content-Type`,
 ## Contract marker
 
 `runewarp-contract: 2` names the Managed contract both sides implement. Core sends exactly one on every events request. Control must check it before admitting the session or allocating a session ID, and must send exactly one on the success response. Core checks the response before it reads a snapshot. An absent value, a repeated header, a comma-joined list or any other value fails the session on either side. Core distinguishes confirmed contract incompatibility on a `200` event-stream response (missing, duplicate, or mismatched header) from ambiguous transport or non-`200` server errors in its failure diagnostic without logging the received header value, and never negotiates or falls back to marker `1`. The marker carries no authority and negotiates nothing: each side accepts exactly one value. State PUTs carry no marker, because the session ID already ties them to the admitted downlink. The executable fixture cases are in [`contract-markers.json`](../tests/fixtures/v1-managed/contract-markers.json); fixture tests verify Core's wire behavior against stand-in servers, separate from live Control verification.
+
+## Relay runtime generation binding
+
+A Managed Relay binds its **Relay runtime generation** when it opens `GET /v1/relay/events`, before Control can allocate a session or send authorization grants. Waiting for the first `PUT /v1/relay/state` arrives too late to identify which Relay process could have consumed a grant.
+
+- Core sends exactly one `runewarp-relay-generation` header on every `GET /v1/relay/events` request, carrying the process's canonical lowercase hyphenated 36-character UUIDv7 (RFC 4122 variant), the same value it sends on Tunnel control-stream snapshots and in `PUT /v1/relay/state` bodies.
+- Within one running Relay process, every reconnect sends the exact same `runewarp-relay-generation` value while receiving a fresh `runewarp-session-id`. Process restart mints a fresh `RelayRuntimeGeneration`.
+- Core never sends `runewarp-relay-generation` on `GET /v1/endpoint/events` or on `PUT .../state`. State PUTs stay bound to the admitted downlink via `runewarp-session-id`, and the Relay state body carries `generation`.
+- Control must validate `runewarp-relay-generation` on `GET /v1/relay/events` before admitting the session, allocating a `runewarp-session-id`, or sending the first snapshot. Missing, duplicate, comma-joined, uppercase, unhyphenated, non-UUIDv7, wrong-variant, or otherwise invalid values must be rejected with an empty `400`. Conflicting generation identities (such as a different Relay identity claiming a generation already bound to another Relay identity) must be rejected with an empty `409`, without allocating a session or streaming snapshots.
+- `runewarp-relay-generation`, `runewarp-contract: 2`, mTLS identity, the original HTTP/2 connection, and `runewarp-session-id` are distinct. The generation grants no authentication or authorization authority and is never substituted for session incarnation binding.
+
+The executable header fixture cases are in [`relay-generation-headers.json`](../tests/fixtures/v1-managed/relay-generation-headers.json). Fixture tests verify Core and stand-in Control behavior against those cases, separate from live Control verification.
 
 ## Session incarnation
 
@@ -240,7 +253,7 @@ Deliberate differences:
 | Immutability expectation | A revision always names one complete role input; changed input needs a changed revision (Control responsibility) |
 | Tunnel ID | Required on every managed Relay tunnel; keys live Tunnel pools across applies; static mode has no Tunnel ID |
 | Desired versus applied | Control owns desired publication and any drift comparison; Core reports the applied revision in every state document |
-| Equal while idle | Skip apply; report the snapshot again |
+| Equal while idle | On the same connection while idle, skip apply and report the snapshot again; on reconnect, apply fresh input and report a fresh full state document even when `revision` text repeats |
 | Rollback | Previously applied non-current revisions remain valid candidates |
 | Latest-state | One apply at a time; newer snapshots collapse to a single pending candidate; superseded revisions emit `Superseded` |
 | Invalid input / apply error | Emit `Rejected`; do not report the revision; keep SSE open; retain prior applied revision and live state |
@@ -344,7 +357,7 @@ Limit logs name the limit with one of these labels: `sse-line-bytes`, `sse-event
 | Control keepalive cadence | Less than **60 s** between SSE bytes | Per the [SSE profile](sse.md#timing); **20 s** is recommended, not required |
 | Reconnect backoff | `1, 2, 3, 5, 8, 12, 18, 27, 41, 60` s | Full jitter over `0..window`; same policy as Tunnel reconnect |
 
-Any downlink or state-document failure closes the whole connection. That connection carries only the downlink and its state documents, so replacing it costs no traffic. A Tunnel control-stream failure instead closes its Tunnel connection: the control stream is the connection's protocol boundary. Reconnect backoff resets after a valid snapshot envelope establishes the new session, even when its role input is later rejected. On reconnection, the first fresh full snapshot must confirm currency: an equal already-applied revision is acknowledged without reconciliation churn.
+Any downlink or state-document failure closes the whole connection. That connection carries only the downlink and its state documents, so replacing it costs no traffic. A Tunnel control-stream failure instead closes its Tunnel connection: the control stream is the connection's protocol boundary. Reconnect backoff resets after a valid snapshot envelope establishes the new session, even when its role input is later rejected. On reconnection, the first fresh full snapshot always validates and applies its input and sends a fresh full state document under the new `runewarp-session-id`, even when its `revision` text matches the previous connection's applied revision. Within one live connection while idle, a repeated equal revision skips re-apply and reports again.
 
 ## Managed Relay behavior
 
@@ -476,7 +489,7 @@ Successful response: `204` with an empty body.
 | Relay `replacement_generation` in the retired 32-hex form | `Rejected`; prior authorization and hint retained | `tests/managed_relay_authorization.rs` |
 | Control TLS terminator offering only classical groups or only TLS 1.2 | Session failure → reconnect, before any HTTP/2 | `tests/managed_session_downlink.rs` |
 | SSE response `307` redirect | Session failure → reconnect (redirects not followed) | `tests/managed_session_downlink.rs` |
-| State response `500` | Session failure → reconnect; equal first snapshot is reported again without re-apply | `tests/managed_session_apply.rs` |
+| State response `500` | Session failure → reconnect; first snapshot on the new connection applies fresh input and sends a fresh full state PUT even when `revision` repeats | `tests/managed_session_apply.rs` |
 | 60 s silence after first snapshot | Session failure → reconnect | `tests/managed_session_downlink.rs` |
 | Snapshot with empty `"revision":""` | Session failure → reconnect | Unit coverage in `src/managed_session/snapshot.rs` |
 | Snapshot over 4 MiB | Session failure → reconnect, before any parsing | Unit coverage in `src/managed_session/snapshot.rs` |
@@ -491,6 +504,7 @@ Canonical JSON for each role and direction lives in [`tests/fixtures/v1-managed/
 | Fixture | Direction | Covers |
 | --- | --- | --- |
 | `contract-markers.json` | Both events headers | The one accepted `runewarp-contract` value and the rejected absent, repeated, joined and other values |
+| `relay-generation-headers.json` | `GET /v1/relay/events` header | The canonical UUIDv7 `runewarp-relay-generation` form and the rejected absent, malformed, non-UUIDv7, repeated and joined values |
 | `relay-snapshot.json` | `GET /v1/relay/events` snapshot | Visitor-only, mixed and peer-only Tunnels, `allow_peers` omitted, populated and `[]`, `http_redirect`, `visitor_networks` and `replacement_generation` |
 | `relay-snapshot-drain.json` | `GET /v1/relay/events` snapshot | A peer-only Tunnel with `drain: true` |
 | `relay-snapshot-empty.json` | `GET /v1/relay/events` snapshot | Empty `tunnels` |
@@ -515,6 +529,7 @@ Label each requirement as **Control must** (wire contract Control implements) or
 - [ ] Require TLS client certificates and authorize by role identity
 - [ ] Negotiate HTTP/2 (`h2`); reject HTTP/1.1-only peers
 - [ ] Require exactly one `runewarp-contract: 2` on every events request before admitting the session, and send exactly one on the success response
+- [ ] Require exactly one canonical lowercase hyphenated UUIDv7 `runewarp-relay-generation` on `GET /v1/relay/events` before admitting the session, allocating a session ID, or sending a snapshot; reject missing or invalid values with empty `400` and conflicting generation identities with empty `409`, and keep session incarnation distinct from Relay runtime generation
 - [ ] Accept several simultaneous sessions under one identity and keep each session's reports separate
 - [ ] Expose exact paths `/v1/relay/events`, `/v1/endpoint/events`, `/v1/relay/state`, `/v1/endpoint/state`
 - [ ] Accept exactly one SSE downlink per connection for the matching role path
@@ -546,10 +561,11 @@ Label each requirement as **Control must** (wire contract Control implements) or
 
 - [ ] Open one Managed session per runtime, including each `runewarp connect`, with one SSE downlink and full state documents
 - [ ] Require exactly one `runewarp-contract: 2` on the events response before reading any snapshot
+- [ ] Send exactly one canonical UUIDv7 `runewarp-relay-generation` on `GET /v1/relay/events`, identical across reconnects within one running Relay process and fresh on restart, and omit it on Endpoint events and state PUTs
 - [ ] Validate one canonical response incarnation before snapshot acceptance and echo that downlink's ID on every state report, including after reconnect
 - [ ] Fail the session on malformed/unknown SSE events, size/cardinality limit violations, and reconnect with the shared backoff policy
 - [ ] Ignore unknown JSON fields in known v1 snapshots
-- [ ] Skip apply on equal already-applied revisions and report the snapshot again
+- [ ] Skip apply on equal already-applied revisions while idle on the same connection, and always apply fresh input and send a fresh full state PUT on reconnect even when `revision` text repeats
 - [ ] Collapse mid-apply snapshots to the newest candidate
 - [ ] Report only successfully applied revisions
 - [ ] Send a state document when a reported fact changes, keeping one request in flight, one pending, and at most one start per second, off the reconciliation critical path

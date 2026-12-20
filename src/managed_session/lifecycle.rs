@@ -84,6 +84,7 @@ pub(super) struct ConnectionLifecycle<I> {
     parser: SseParser,
     deadlines: SessionDeadlines,
     received_valid_snapshot: bool,
+    connection_applied: AppliedRevision,
     queue: SnapshotQueue<I>,
     report: ReportState,
     role_state: Option<Arc<dyn RoleState>>,
@@ -113,6 +114,7 @@ impl<I> ConnectionLifecycle<I> {
             parser: SseParser::new(limits.sse_limits()),
             deadlines: SessionDeadlines::new(connection_started_at),
             received_valid_snapshot: false,
+            connection_applied: AppliedRevision::new(),
             queue: SnapshotQueue::new(),
             report: ReportState::default(),
             role_state: None,
@@ -157,7 +159,6 @@ impl<I> ConnectionLifecycle<I> {
                 .drive_until_transition::<A, _, _, _>(
                     ConnectionPhase::Idle,
                     Pin::new(&mut no_apply),
-                    applied,
                     on_event,
                 )
                 .await?
@@ -177,7 +178,7 @@ impl<I> ConnectionLifecycle<I> {
                 "managed.apply",
                 runewarp.outcome = tracing::field::Empty,
                 runewarp.role = match self.role {
-                    ManagedSessionRole::Relay => "relay",
+                    ManagedSessionRole::Relay(_) => "relay",
                     ManagedSessionRole::Endpoint => "endpoint",
                 },
                 runewarp.revision = tracing::field::display(&revision),
@@ -188,7 +189,6 @@ impl<I> ConnectionLifecycle<I> {
                 .drive_until_transition::<A, _, _, _>(
                     ConnectionPhase::Applying,
                     apply.as_mut(),
-                    applied,
                     on_event,
                 )
                 .await?
@@ -203,6 +203,7 @@ impl<I> ConnectionLifecycle<I> {
                 Ok(()) => {
                     span.finish("applied");
                     applied.set(revision.clone());
+                    self.connection_applied.set(revision.clone());
                     on_event(ManagedSessionEvent::Applied {
                         revision: revision.clone(),
                     })
@@ -232,7 +233,6 @@ impl<I> ConnectionLifecycle<I> {
         &mut self,
         phase: ConnectionPhase,
         mut apply: Pin<&mut Apply>,
-        applied: &AppliedRevision,
         on_event: &mut F,
     ) -> Result<ConnectionTransition<I>, ManagedSessionError>
     where
@@ -248,7 +248,7 @@ impl<I> ConnectionLifecycle<I> {
             if phase == ConnectionPhase::Idle
                 && let Some(pending) = self.queue.take_next()
             {
-                if applied.matches(&pending.revision) {
+                if self.connection_applied.matches(&pending.revision) {
                     self.queue.finish_apply();
                     self.schedule_report(pending.revision);
                     continue;
@@ -272,7 +272,6 @@ impl<I> ConnectionLifecycle<I> {
                         chunk,
                         on_event,
                         phase == ConnectionPhase::Applying,
-                        applied,
                     )
                     .await?;
                 }
@@ -301,7 +300,6 @@ impl<I> ConnectionLifecycle<I> {
         chunk: Result<Option<bytes::Bytes>, ConnectionError>,
         on_event: &mut F,
         applying: bool,
-        applied: &AppliedRevision,
     ) -> Result<(), ManagedSessionError>
     where
         A: RoleAdapter<Input = I>,
@@ -353,7 +351,7 @@ impl<I> ConnectionLifecycle<I> {
                         revision: envelope.revision.clone(),
                     })
                     .await;
-                    self.accept_envelope::<A, _, _>(envelope, on_event, applying, applied)
+                    self.accept_envelope::<A, _, _>(envelope, on_event, applying)
                         .await?;
                 }
             }
@@ -366,14 +364,13 @@ impl<I> ConnectionLifecycle<I> {
         envelope: SnapshotEnvelope<'_>,
         on_event: &mut F,
         applying: bool,
-        applied: &AppliedRevision,
     ) -> Result<(), ManagedSessionError>
     where
         A: RoleAdapter<Input = I>,
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
-        if !applying && applied.matches(&envelope.revision) {
+        if !applying && self.connection_applied.matches(&envelope.revision) {
             self.schedule_report(envelope.revision);
             return Ok(());
         }

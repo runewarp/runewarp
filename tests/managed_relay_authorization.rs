@@ -2,6 +2,8 @@
 //! and revocation/drain semantics (#156).
 
 mod common;
+#[path = "common/log_capture.rs"]
+mod log_capture;
 
 use std::convert::Infallible;
 use std::fs;
@@ -2944,6 +2946,16 @@ tunnel-listeners = ["127.0.0.1:0"]
 #[tokio::test]
 async fn managed_relay_refuses_identity_change_on_reconnect_and_fresh_process_requires_fresh_input()
 {
+    let logs = log_capture::Logs::default();
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
+
     let tempdir = tempfile::tempdir().unwrap();
     let material = generate_control_mtls_material("runewarp-relay-id-a");
     let replacement_relay_key = runewarp::IdentityKey::generate().unwrap().to_pem();
@@ -3002,11 +3014,30 @@ tunnel-listeners = ["127.0.0.1:0"]
     assert_eq!(control.metrics.tls_accepts.load(Ordering::SeqCst), 1);
 
     // 2. Replace Relay identity key on disk under the running process and force reconnect.
+    let logged_before = logs.read().len();
     fs::write(&relay_identity_path, &replacement_relay_key).unwrap();
     control.push_snapshot("event: patch\ndata: {}\n\n".to_owned());
 
-    // Give the reconnect loop time to attempt reconnect and refuse the changed key.
-    sleep(Duration::from_millis(400)).await;
+    // Wait until the reconnect attempt actually runs and logs the actionable refusal diagnostic.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let captured = logs.read();
+            let after = &captured[logged_before..];
+            if after.contains("identity fingerprint changed")
+                && after.contains("restart the process")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "running Managed Relay must log an actionable restart-required refusal; got logs:\n{}",
+            logs.read()
+        )
+    });
     assert_eq!(
         control.metrics.tls_accepts.load(Ordering::SeqCst),
         1,

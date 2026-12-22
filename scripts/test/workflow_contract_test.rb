@@ -201,6 +201,8 @@ class WorkflowContractTest < Minitest::Test
     assert_includes smoke.to_s, "needs.pack-npm.outputs.sha256"
     assert_equal(%w[macos-26 ubuntu-26.04 ubuntu-26.04-arm], smoke.dig("strategy", "matrix", "runner"))
     assert_includes smoke.to_s, "--network none --user node"
+    alpine = steps_named(smoke).fetch("Test on Alpine").fetch("run")
+    assert_includes alpine, '$PWD/packaging/nfpm.yaml:/packaging/nfpm.yaml:ro'
     assert_includes smoke.to_s, "26.13.0-alpine@sha256:"
     assert_equal(2, smoke.to_s.scan("smoke-npm --dir").length)
   end

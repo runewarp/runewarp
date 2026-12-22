@@ -557,4 +557,5 @@ jobs:
           RUN apk add --no-cache ruby ruby-base64
           DOCKERFILE
           docker run --rm --network none --user node -v "$PWD/scripts:/scripts:ro" -v "$PWD/candidate:/candidate:ro" \
+            -v "$PWD/packaging/nfpm.yaml:/packaging/nfpm.yaml:ro" \
             npm-smoke /scripts/release-archives smoke-npm --dir /candidate --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --sha256 "$NPM_SHA256"

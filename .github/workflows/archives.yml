@@ -41,6 +41,12 @@ on:
         type: string
         default: ""
     outputs:
+      npm_artifact_id:
+        description: Tested npm tarball artifact
+        value: ${{ jobs.pack-npm.outputs.artifact_id }}
+      npm_sha256:
+        description: SHA-256 of the tested npm tarball
+        value: ${{ jobs.pack-npm.outputs.sha256 }}
       bundle_run_id:
         description: Run that holds the verified archives
         value: ${{ jobs.verify.outputs.bundle_run_id }}
@@ -457,3 +463,98 @@ jobs:
 
       - name: Lint Linux packages
         run: ./scripts/release-archives lint-packages --dir "$PWD/dist" --version "$RELEASE_VERSION"
+
+  pack-npm:
+    name: Pack npm candidate
+    needs: [verify]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_commit }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.bundle_artifact_id }}
+          run-id: ${{ needs.verify.outputs.bundle_run_id }}
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          path: dist
+
+      - name: Pack and record candidate sizes and digests
+        id: pack
+        shell: bash
+        run: |
+          ./scripts/release-archives pack-npm --dir dist --out candidate | tee npm-pack.json
+          jq -er '"sha256=" + .sha256' npm-pack.json >> "$GITHUB_OUTPUT"
+
+      - name: Upload npm candidate
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-candidate-${{ github.run_attempt }}
+          path: candidate/*.tgz
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+
+  smoke-npm:
+    name: Test npm candidate (${{ matrix.runner }})
+    needs: [pack-npm]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      NPM_SHA256: ${{ needs.pack-npm.outputs.sha256 }}
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_commit }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Download npm candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack-npm.outputs.artifact_id }}
+          digest-mismatch: error
+          path: candidate
+
+      - name: Test on macOS or glibc
+        run: ./scripts/release-archives smoke-npm --dir candidate --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --sha256 "$NPM_SHA256"
+
+      - name: Test on Alpine
+        if: runner.os == 'Linux'
+        run: |
+          docker build -t npm-smoke - <<'DOCKERFILE'
+          FROM node:26.13.0-alpine@sha256:8996bb5821d62a8fd9bb27c1cb07462f3fdce6e47d640c6a881ead0b064ce216
+          RUN apk add --no-cache ruby ruby-base64
+          DOCKERFILE
+          docker run --rm --network none --user node -v "$PWD/scripts:/scripts:ro" -v "$PWD/candidate:/candidate:ro" \
+            npm-smoke /scripts/release-archives smoke-npm --dir /candidate --version "$RELEASE_VERSION" --commit "$RELEASE_COMMIT" --sha256 "$NPM_SHA256"

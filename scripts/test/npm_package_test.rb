@@ -48,6 +48,18 @@ fi
                 env: { "PATH" => "#{@root}:#{ENV.fetch('PATH')}" })
   end
 
+  def test_smoke_rejects_changed_bytes_before_install
+    result = run_command("./scripts/release-archives", "smoke-npm", "--dir", @root,
+                         "--version", @version, "--commit", "a" * 40, "--sha256", "0" * 64)
+    assert_includes result.stderr, "missing npm candidate"
+    File.write("#{@root}/runewarp-#{@version}.tgz", "changed")
+    result = run_command("./scripts/release-archives", "smoke-npm", "--dir", @root,
+                         "--version", @version, "--commit", "a" * 40, "--sha256", "0" * 64)
+    refute result.success?
+    assert_includes result.stderr, "npm digest mismatch"
+    refute_includes result.stderr, "Installing"
+  end
+
   def test_rejects_swapped_linux_payloads_even_with_matching_checksums
     archive(TARGETS.last, "AArch64")
     result = pack

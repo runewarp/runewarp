@@ -4,6 +4,7 @@ module Runewarp
   module ReleaseDocs
     FIRST_NIX_FLAKE_VERSION = Gem::Version.new("0.3.0")
     FIRST_PACKAGE_MANAGER_VERSION = Gem::Version.new("0.3.0")
+    FIRST_NPM_VERSION = Gem::Version.new("0.4.0")
 
     module_function
 
@@ -99,6 +100,7 @@ module Runewarp
         commands << "brew install runewarp/tap/runewarp"
         commands << "yay -S runewarp-bin"
       end
+      commands << "npm install -g runewarp" if npm_available?(version)
       commands << "nix run github:runewarp/runewarp/v#{version}" if nix_flake_available?(version)
       commands << "cargo install --version #{version} runewarp" unless crates_io_paused
       commands << "cargo install --git https://github.com/runewarp/runewarp --tag v#{version} --locked"
@@ -114,9 +116,14 @@ module Runewarp
     def install_channel_names(version)
       names = []
       names.push("Homebrew", "the AUR") if package_managers_available?(version)
+      names << "npm" if npm_available?(version)
       names << "Nix" if nix_flake_available?(version)
       names.push("Cargo", "Docker")
       names.length == 2 ? names.join(" or ") : "#{names[0..-2].join(', ')}, or #{names[-1]}"
+    end
+
+    def npm_available?(version)
+      Gem::Version.correct?(version) && Gem::Version.new(version) >= FIRST_NPM_VERSION
     end
 
     def nix_flake_available?(version)

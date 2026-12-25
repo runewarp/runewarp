@@ -171,6 +171,7 @@ class ReleaseDocsTest < Minitest::Test
       assert_includes(result.stdout, "gh attestation verify runewarp-0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo runewarp/runewarp")
       assert_includes(result.stdout, "glibc 2.31")
       assert_includes(result.stdout, "Or install with Homebrew, the AUR, Nix, Cargo, or Docker:")
+      refute_includes(result.stdout, "npm install")
       assert_includes(result.stdout, "nix run github:runewarp/runewarp/v0.3.0")
       assert_includes(result.stdout, "cargo install --git https://github.com/runewarp/runewarp --tag v0.3.0 --locked")
       assert_includes(result.stdout, "docker pull runewarp/runewarp:0.3.0")
@@ -209,6 +210,24 @@ class ReleaseDocsTest < Minitest::Test
         assert(result.success?, result.stderr)
         assert_includes(result.stdout, "## Install\n\n#{expected}\n", version)
       end
+    end
+  end
+
+  def test_render_release_notes_includes_npm_from_0_4_0_and_omits_it_for_0_3_0
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.4.0", changelog: release_notes_changelog_for("0.4.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.4.0", "--with-archives")
+      assert(result.success?, result.stderr)
+      assert_includes(result.stdout, "Or install with Homebrew, the AUR, npm, Nix, Cargo, or Docker:")
+      assert_includes(result.stdout, "npm install -g runewarp")
+    end
+
+    Dir.mktmpdir do |repo_root|
+      write_repo_files(repo_root, version: "0.3.0", changelog: release_notes_changelog_for("0.3.0"))
+      result = run_command(ruby_script("scripts", "render-release-notes"), "--repo-root", repo_root, "--version", "0.3.0", "--with-archives")
+      assert(result.success?, result.stderr)
+      assert_includes(result.stdout, "Or install with Homebrew, the AUR, Nix, Cargo, or Docker:")
+      refute_includes(result.stdout, "npm install")
     end
   end
 

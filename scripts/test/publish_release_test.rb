@@ -85,12 +85,13 @@ class PublishReleaseTest < Minitest::Test
   RUBY
 
   class FakeCosign
-    def initialize(verified: true)
+    def initialize(verified: true, tag: TAG)
       @verified = verified
+      @tag = tag
     end
 
     def verified?(_image_ref, identity_pattern:)
-      @verified && identity_pattern == Runewarp::ImageLineage.signing_identity_pattern(REPOSITORY, TAG)
+      @verified && identity_pattern == Runewarp::ImageLineage.signing_identity_pattern(REPOSITORY, @tag)
     end
   end
 
@@ -336,19 +337,91 @@ class PublishReleaseTest < Minitest::Test
     refute(File.exist?(@output_path))
   end
 
-  def test_dispatch_rejects_npm_with_dry_run_false_before_calling_gh
+  def test_release_published_event_selects_npm_for_v040_and_skips_draft_and_prerelease
+    assets = build_release_assets!(version: "0.4.0", archive_assets: V040_ARCHIVE_ASSETS)
+    write_state!(
+      releases: [published_release(id: 504, tag: V040_TAG, assets: assets)],
+      remote_tags: { V040_TAG => { "tag" => V040_TAG, "ref_sha" => "a" * 40, "commit_sha" => COMMIT } }
+    )
+
+    Runewarp::PublishRelease.verify_release!(
+      event_name: "release",
+      repository: REPOSITORY,
+      image_repository: IMAGE_REPOSITORY,
+      release_id: "504",
+      signer: FakeCosign.new(tag: V040_TAG),
+      github_output: @output_path
+    )
+
+    assert_equal("true", outputs["should_publish"])
+    assert_equal("false", outputs["dry_run"])
+    assert_equal(V040_TAG, outputs["release_tag"])
+    assert_equal("0.4.0", outputs["release_version"])
+    assert_equal("true", outputs["run_docker"])
+    assert_equal("true", outputs["run_crates"])
+    assert_equal("true", outputs["run_homebrew"])
+    assert_equal("true", outputs["run_aur"])
+    assert_equal("true", outputs["run_npm"])
+    assert_equal("true", outputs["run_verify"])
+
+    [
+      published_release(id: 505, tag: V040_TAG, draft: true, assets: assets),
+      published_release(id: 506, tag: "v0.4.0-rc.1", prerelease: true, assets: assets),
+      published_release(id: 507, tag: "0.4.0", assets: assets)
+    ].each do |ineligible|
+      FileUtils.rm_f(@output_path)
+      write_state!(releases: [ineligible])
+      Runewarp::PublishRelease.verify_release!(
+        event_name: "release",
+        repository: REPOSITORY,
+        image_repository: IMAGE_REPOSITORY,
+        release_id: ineligible["id"].to_s,
+        signer: FakeCosign.new(tag: ineligible["tag_name"]),
+        github_output: @output_path
+      )
+      assert_equal("false", outputs["should_publish"], ineligible["tag_name"])
+      assert_equal("false", outputs["run_npm"], ineligible["tag_name"])
+    end
+  end
+
+  def test_dispatch_allows_npm_with_dry_run_false_for_v040_and_isolates_sibling_targets
     assets = build_release_assets!(version: "0.4.0", archive_assets: V040_ARCHIVE_ASSETS)
     write_state!(
       releases: [published_release(tag: V040_TAG, assets: assets)],
       remote_tags: { V040_TAG => { "tag" => V040_TAG, "ref_sha" => "a" * 40, "commit_sha" => COMMIT } }
     )
 
+    Runewarp::PublishRelease.verify_release!(
+      event_name: "workflow_dispatch",
+      repository: REPOSITORY,
+      image_repository: IMAGE_REPOSITORY,
+      release_tag: V040_TAG,
+      targets: "npm",
+      dry_run: false,
+      signer: FakeCosign.new(verified: false, tag: V040_TAG),
+      github_output: @output_path
+    )
+
+    assert_equal("true", outputs["should_publish"])
+    assert_equal("false", outputs["dry_run"])
+    assert_equal("0.4.0", outputs["release_version"])
+    assert_equal("false", outputs["run_docker"])
+    assert_equal("false", outputs["run_crates"])
+    assert_equal("false", outputs["run_homebrew"])
+    assert_equal("false", outputs["run_aur"])
+    assert_equal("true", outputs["run_npm"])
+    assert_equal("false", outputs["run_verify"])
+  end
+
+  def test_dispatch_rejects_live_npm_for_pre_0_4_release_before_calling_gh
+    write_state!(releases: [published_release])
+
     error = assert_raises(Runewarp::Error) do
       Runewarp::PublishRelease.verify_release!(
         event_name: "workflow_dispatch",
         repository: REPOSITORY,
         image_repository: IMAGE_REPOSITORY,
-        release_tag: V040_TAG,
+        release_tag: TAG,
         targets: "npm",
         dry_run: false,
         signer: FakeCosign.new,
@@ -356,8 +429,9 @@ class PublishReleaseTest < Minitest::Test
       )
     end
 
-    assert_includes(error.message, "dry_run=true")
-    assert_empty(gh_calls, "live npm publish must fail before contacting GitHub")
+    assert_includes(error.message, "0.4.0")
+    assert_includes(error.message, TAG)
+    assert_empty(gh_calls, "pre-0.4 live npm request must fail before contacting GitHub")
     refute(File.exist?(@output_path))
   end
 

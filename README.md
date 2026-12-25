@@ -60,7 +60,7 @@ Check that commit IDs match. To pin a build, replace `--branch main` with `--rev
 **Upgrading?** v0.3 and v0.4 can't communicate. [Upgrade](docs/upgrading-v0.3-to-v0.4.md) Control, Relays and Endpoints together. From v0.2, [migrate your identity first](docs/upgrading-v0.2-to-v0.3.md).
 
 <details>
-<summary>Install v0.3.0 for public ingress (Homebrew, Arch, Debian, RPM, Nix, Docker or source)</summary>
+<summary>Install v0.3.0 for public ingress (Homebrew, Arch, Debian, RPM, Nix, npm, Docker or source)</summary>
 
 Use the [v0.3.0 instructions](https://github.com/runewarp/runewarp/blob/v0.3.0/README.md) with these packages. Check the installed version with `runewarp --version`.
 
@@ -93,6 +93,12 @@ sudo dnf install https://github.com/runewarp/runewarp/releases/download/v0.3.0/r
 
 ```bash
 nix profile install github:runewarp/runewarp/v0.3.0
+```
+
+**npm** on macOS with Apple silicon or Linux x86-64/ARM64. The current `0.3.0` package on npm was published manually without CI provenance; automated CI releases with npm provenance start at `0.4.0` and run on both glibc and musl Linux distributions (ARMv7 stays archive-only). Install globally rather than running through `npx` for long-running services because the outer `npx` process may not forward termination or reload signals.
+
+```bash
+npm install -g runewarp
 ```
 
 **Docker**

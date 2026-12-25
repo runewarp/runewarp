@@ -17,7 +17,7 @@ module Runewarp
     PUBLISH_WORKFLOW_PATH = ".github/workflows/publish.yml"
     SLSA_PROVENANCE_V1 = "https://slsa.dev/provenance/v1"
     IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json"
-    GITHUB_HOSTED_BUILDER_PREFIX = "https://github.com/actions/runner"
+    GITHUB_HOSTED_BUILDER_ID = "https://github.com/actions/runner/github-hosted"
     SEMVER_PATTERN = /\A(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\z/
 
     module_function
@@ -138,18 +138,21 @@ module Runewarp
       end
 
       payload = parse_json_hash!(response.fetch(:body), "npm registry metadata for #{package_name}")
-      if payload["name"] && payload["name"] != package_name
+      unless payload["name"] == package_name
         Core.die("npm registry returned package #{payload['name'].inspect}, expected #{package_name.inspect}")
       end
 
-      dist_tags = payload["dist-tags"].is_a?(Hash) ? payload["dist-tags"] : {}
-      latest = dist_tags["latest"]
-      versions = payload["versions"].is_a?(Hash) ? payload["versions"] : {}
-      existing = versions[version]
+      dist_tags = payload["dist-tags"]
+      Core.die("npm registry metadata for #{package_name} is missing a dist-tags object") unless dist_tags.is_a?(Hash)
 
-      if existing
+      versions = payload["versions"]
+      Core.die("npm registry metadata for #{package_name} is missing a versions object") unless versions.is_a?(Hash)
+
+      latest = dist_tags["latest"]
+
+      if versions.key?(version)
         inspect_existing_version!(
-          existing,
+          versions[version],
           version: version,
           integrity: integrity,
           expected_sha512_hex: expected_sha512_hex,
@@ -224,11 +227,17 @@ module Runewarp
         Core.die("npm registry dist-tags.latest has unsupported version #{latest.inspect}")
       end
 
+      if !latest.nil? && compare_semver(latest, version).zero?
+        Core.die("npm registry dist-tags.latest points to #{latest}, but versions does not contain #{version}")
+      end
+
       newer_versions = []
       newer_versions << "dist-tags.latest=#{latest}" if !latest.nil? && compare_semver(latest, version) > 0
 
       versions.each_key do |candidate|
-        next if parse_semver(candidate).nil?
+        if parse_semver(candidate).nil?
+          Core.die("npm registry versions contains unsupported version #{candidate.inspect}")
+        end
         next unless compare_semver(candidate, version) > 0
 
         newer_versions << candidate
@@ -300,6 +309,13 @@ module Runewarp
         fail_provenance!(package_name, version, integrity, "dsseEnvelope is missing or has unexpected payloadType")
       end
 
+      signatures = envelope["signatures"]
+      valid_signatures = signatures.is_a?(Array) && !signatures.empty? &&
+        signatures.all? { |entry| entry.is_a?(Hash) && entry["sig"].is_a?(String) && !entry["sig"].strip.empty? }
+      unless valid_signatures
+        fail_provenance!(package_name, version, integrity, "dsseEnvelope signatures are missing or empty")
+      end
+
       statement = decode_in_toto_statement!(envelope["payload"], package_name, version, integrity)
       unless statement["_type"].to_s.start_with?("https://in-toto.io/Statement/") && statement["predicateType"] == SLSA_PROVENANCE_V1
         fail_provenance!(package_name, version, integrity, "unexpected in-toto statement type or predicateType")
@@ -332,8 +348,8 @@ module Runewarp
       end
 
       builder_id = statement.dig("predicate", "runDetails", "builder", "id").to_s
-      unless builder_id.start_with?(GITHUB_HOSTED_BUILDER_PREFIX)
-        fail_provenance!(package_name, version, integrity, "provenance builder #{builder_id.inspect} is not a GitHub-hosted runner")
+      unless builder_id == GITHUB_HOSTED_BUILDER_ID
+        fail_provenance!(package_name, version, integrity, "provenance builder #{builder_id.inspect} is not #{GITHUB_HOSTED_BUILDER_ID}")
       end
 
       { workflow_ref: workflow["ref"], builder_id: builder_id }
@@ -375,13 +391,13 @@ module Runewarp
     end
 
     def dry_run!(version:, repo_root:, repository: "runewarp/runewarp", workflow_commit: nil, expected_commit: nil,
-                 registry_url: DEFAULT_REGISTRY, step_summary_path: nil, http_fetcher: nil, out_dir: nil,
+                 registry_url: DEFAULT_REGISTRY, step_summary_path: nil, http_fetcher: nil,
                  rebuilder: nil, stdout: $stdout, stderr: $stderr)
       tag = require_supported_version!(version)
       resolved_workflow_commit = resolve_workflow_commit!(workflow_commit)
       rebuilt = nil
 
-      with_output_dir(out_dir) do |target_dir|
+      Core.with_temp_dir("npm-recovery-dry-run") do |target_dir|
         build_fn = rebuilder || NpmPackage.method(:rebuild!)
         rebuilt = build_fn.call(
           version: version,
@@ -440,14 +456,6 @@ module Runewarp
         error: error
       )
       raise error
-    end
-
-    def with_output_dir(out_dir)
-      if out_dir && !out_dir.to_s.strip.empty?
-        yield out_dir
-      else
-        Core.with_temp_dir("npm-recovery-dry-run") { |dir| yield dir }
-      end
     end
 
     def report_dry_run(result, stderr: $stderr)

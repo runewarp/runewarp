@@ -4,7 +4,7 @@
 require_relative "lib/runewarp"
 require_relative "lib/runewarp/npm_recovery"
 
-USAGE = "publish-npm-package --version VERSION --repo-root PATH [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--registry URL] [--out DIR] --dry-run"
+USAGE = "publish-npm-package --version VERSION --repo-root PATH [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--registry URL] --dry-run"
 
 Runewarp::Core.run_cli do
   version = nil
@@ -13,7 +13,6 @@ Runewarp::Core.run_cli do
   workflow_commit = nil
   commit = nil
   registry = Runewarp::NpmRecovery::DEFAULT_REGISTRY
-  out_dir = nil
   dry_run = false
 
   args = ARGV.dup
@@ -31,8 +30,6 @@ Runewarp::Core.run_cli do
       commit = args.shift
     when "--registry"
       registry = args.shift
-    when "--out"
-      out_dir = args.shift
     when "--dry-run"
       dry_run = true
     else
@@ -55,7 +52,6 @@ Runewarp::Core.run_cli do
     workflow_commit: workflow_commit,
     expected_commit: commit,
     registry_url: registry,
-    step_summary_path: ENV["GITHUB_STEP_SUMMARY"],
-    out_dir: out_dir
+    step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
   )
 end

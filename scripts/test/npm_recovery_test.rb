@@ -24,7 +24,8 @@ class NpmRecoveryTest < Minitest::Test
                         workflow_path: ".github/workflows/publish.yml",
                         workflow_ref: "refs/tags/v#{version}",
                         builder_id: "https://github.com/actions/runner/github-hosted",
-                        include_verification_material: true)
+                        include_verification_material: true,
+                        signatures: [{ "sig" => "ZmFrZS1zaWc=" }])
     statement = {
       "_type" => "https://in-toto.io/Statement/v1",
       "subject" => [
@@ -50,12 +51,14 @@ class NpmRecoveryTest < Minitest::Test
         }
       }
     }
+    envelope = {
+      "payloadType" => "application/vnd.in-toto+json",
+      "payload" => Base64.strict_encode64(JSON.generate(statement))
+    }
+    envelope["signatures"] = signatures unless signatures.nil?
     bundle = {
       "mediaType" => "application/vnd.dev.sigstore.bundle+json;version=0.1",
-      "dsseEnvelope" => {
-        "payloadType" => "application/vnd.in-toto+json",
-        "payload" => Base64.strict_encode64(JSON.generate(statement))
-      }
+      "dsseEnvelope" => envelope
     }
     bundle["verificationMaterial"] = { "certificate" => { "rawBytes" => "ZmFrZQ==" } } if include_verification_material
     {
@@ -240,6 +243,10 @@ class NpmRecoveryTest < Minitest::Test
       ["wrong repository", base_packument.call, provenance_bundle(repo: "other/runewarp")],
       ["wrong ref", base_packument.call, provenance_bundle(workflow_ref: "refs/heads/feature")],
       ["wrong subject sha512", base_packument.call, provenance_bundle(sha512_hex: "0" * 128)],
+      ["self-hosted builder", base_packument.call, provenance_bundle(builder_id: "https://github.com/actions/runner/self-hosted")],
+      ["missing dsse signatures", base_packument.call, provenance_bundle(signatures: nil)],
+      ["empty dsse signatures", base_packument.call, provenance_bundle(signatures: [])],
+      ["blank dsse signature", base_packument.call, provenance_bundle(signatures: [{ "sig" => "" }])],
       ["missing verificationMaterial", base_packument.call, provenance_bundle(include_verification_material: false)]
     ]
 
@@ -355,6 +362,33 @@ class NpmRecoveryTest < Minitest::Test
 
     assert_includes(error.message, "0.5.0")
     assert_includes(error.message, "backwards")
+  end
+
+  def test_inspect_registry_fails_closed_on_malformed_http_200_metadata
+    malformed_payloads = {
+      "empty object" => {},
+      "error object without name" => { "error" => "upstream hiccup" },
+      "missing versions (unpublished tombstone)" => { "name" => "runewarp", "dist-tags" => {}, "time" => { "unpublished" => {} } },
+      "non-hash versions" => { "name" => "runewarp", "dist-tags" => {}, "versions" => [] },
+      "missing dist-tags" => { "name" => "runewarp", "versions" => {} },
+      "non-hash dist-tags" => { "name" => "runewarp", "dist-tags" => [], "versions" => {} },
+      "null version entry" => { "name" => "runewarp", "dist-tags" => { "latest" => "0.3.0" }, "versions" => { VERSION => nil } },
+      "latest points at absent target" => { "name" => "runewarp", "dist-tags" => { "latest" => VERSION }, "versions" => { "0.3.0" => version_entry(version: "0.3.0", integrity: OTHER_INTEGRITY) } },
+      "non-semver key in versions" => { "name" => "runewarp", "dist-tags" => { "latest" => "0.3.0" }, "versions" => { "not-a-semver" => {} } }
+    }
+
+    malformed_payloads.each do |label, payload|
+      fetcher, _calls = fixture_fetcher("#{REGISTRY}/runewarp" => { status: 200, body: JSON.generate(payload) })
+      assert_raises(Runewarp::Error, "expected #{label} to fail closed") do
+        Runewarp::NpmRecovery.inspect_registry!(
+          version: VERSION,
+          integrity: INTEGRITY,
+          repository: REPOSITORY,
+          registry_url: REGISTRY,
+          http_fetcher: fetcher
+        )
+      end
+    end
   end
 
   def test_inspect_registry_rejects_pre_0_4_before_contacting_registry

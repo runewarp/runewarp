@@ -21,6 +21,7 @@ module Runewarp
       relays = ["relay.invalid"]
 
       [[service]]
+      name = "smoke"
       visitor-hostnames = ["*"]
       backend = "tcp://127.0.0.1:9"
     TOML

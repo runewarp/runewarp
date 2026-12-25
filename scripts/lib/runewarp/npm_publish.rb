@@ -495,12 +495,12 @@ module Runewarp
       )
     end
 
-    def run_clean_cache_smoke!(spec:, version:, registry_url: DEFAULT_REGISTRY, full_cli_checks: true, extra_env: {})
+    def run_clean_cache_smoke!(spec:, version:, registry_url: DEFAULT_REGISTRY, full_cli_checks: true)
       Core.die("npm smoke requires an unprivileged user") if Process.euid.zero?
 
       Core.section("Clean-cache smoke test for #{spec}")
       Core.with_temp_dir("npm-published-smoke") do |scratch|
-        env = verify_smoke_env(scratch, registry_url: registry_url).merge(extra_env)
+        env = verify_smoke_env(scratch, registry_url: registry_url)
         install = File.join(scratch, "install")
         Dir.mkdir(install)
         File.write(File.join(install, "package.json"), "{}\n")

@@ -393,9 +393,9 @@ The trusted `Images` publish and merge jobs (including attaching the `main` cosi
 | `DOCKER_TOKEN` | Docker Hub access token (Read, Write, Delete) for trusted main-image publication, stable-tag promotion, pushing Sigstore signatures, and deleting expired commit and signature tags in `Prune Docker tags` |
 | `TAP_APP_ID` (variable) | GitHub App ID for minting short-lived installation tokens for `runewarp/homebrew-tap` |
 | `TAP_APP_PRIVATE_KEY` | GitHub App private key for `actions/create-github-app-token` in `Publish`'s `homebrew` job |
-| `AUR_ACCOUNT` (variable, default `dtcristo`) | Expected AUR package maintainer account for RPC ownership preflight and PKGBUILD `# Contributor:` line |
+| `AUR_ACCOUNT` (repository variable, default `dtcristo`) | Expected AUR package maintainer account for RPC ownership preflight and PKGBUILD `# Contributor:` line (read by `aur` and unprivileged `aur-dry-run` / `AUR runewarp-git`) |
 | `AUR_SSH_PRIVATE_KEY` | SSH private key for pushing `runewarp-bin`, `runewarp`, and `runewarp-git` to `ssh://aur@aur.archlinux.org/<pkg>.git` in `Publish`'s `aur` job and `AUR runewarp-git`'s `publish` job |
-| `NPM_EXPECTED_OWNER` (variable, default `dtcristo`) | Expected npm package owner verified in registry `maintainers` by `Publish`'s `npm-verify` job before clean-cache smoke tests run |
+| `NPM_EXPECTED_OWNER` (repository variable, default `dtcristo`) | Expected npm package owner verified in registry `maintainers` by `Publish`'s unprivileged `npm-verify` job outside `environment: release` before clean-cache smoke tests run |
 
 For dress rehearsals, the workflow still rehearses the crate publish path unless crates.io publishing is paused, and builds and verifies archives, but it does not push to registries, promote Docker tags, sign images, attest archives, or mutate the GitHub Release.
 

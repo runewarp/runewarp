@@ -122,6 +122,37 @@ class NpmPublishTest < Minitest::Test
     [fetcher, calls]
   end
 
+  def with_pinned_toolchain_shims(dir, node_version: "v26.13.0", npm_version: "11.20.0")
+    shim_bin = File.join(dir, "toolchain-bin")
+    FileUtils.mkdir_p(shim_bin)
+    node_path = File.join(shim_bin, "node")
+    npm_path = File.join(shim_bin, "npm")
+    File.write(node_path, <<~SH)
+      #!/bin/sh
+      if [ "$1" = "--version" ]; then
+        printf '%s\\n' '#{node_version}'
+        exit 0
+      fi
+      printf 'unexpected node args: %s\\n' "$*" >&2
+      exit 1
+    SH
+    File.write(npm_path, <<~SH)
+      #!/bin/sh
+      if [ "$1" = "--version" ]; then
+        printf '%s\\n' '#{npm_version}'
+        exit 0
+      fi
+      printf 'unexpected npm args: %s\\n' "$*" >&2
+      exit 1
+    SH
+    File.chmod(0o755, node_path, npm_path)
+    old_path = ENV["PATH"]
+    ENV["PATH"] = "#{shim_bin}:#{old_path}"
+    yield shim_bin
+  ensure
+    ENV["PATH"] = old_path if old_path
+  end
+
   def test_prepare_rebuilds_writes_github_outputs_and_step_summary
     Dir.mktmpdir("npm-prepare-test") do |dir|
       output_path = File.join(dir, "github-output")
@@ -264,6 +295,11 @@ class NpmPublishTest < Minitest::Test
         "NPM_TOKEN" => "leaked-npm-token",
         "NODE_AUTH_TOKEN" => "leaked-node-auth-token",
         "npm_config__authToken" => "leaked-config-token",
+        "GITHUB_TOKEN" => "leaked-github-token",
+        "GITHUB_ENV" => "/tmp/leaked-github-env",
+        "GITHUB_PATH" => "/tmp/leaked-github-path",
+        "GITHUB_OUTPUT" => "/tmp/leaked-github-output",
+        "GITHUB_STEP_SUMMARY" => "/tmp/leaked-github-summary",
         "ACTIONS_ID_TOKEN_REQUEST_URL" => "https://oidc.example/token",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN" => "oidc-bearer-fixture",
         "GITHUB_ACTIONS" => "true",
@@ -277,23 +313,25 @@ class NpmPublishTest < Minitest::Test
 
       out_io = StringIO.new
       err_io = StringIO.new
-      result = Runewarp::NpmPublish.publish!(
-        version: VERSION,
-        tarball_path: tarball,
-        expected_sha256: SHA256,
-        expected_integrity: INTEGRITY,
-        release_commit: RELEASE_COMMIT,
-        workflow_commit: WORKFLOW_COMMIT,
-        repository: REPOSITORY,
-        registry_url: REGISTRY,
-        step_summary_path: summary_path,
-        attestation_verifier: verifier,
-        http_fetcher: fetcher,
-        publisher: publisher,
-        lost_reply_delay_seconds: 0,
-        stdout: out_io,
-        stderr: err_io
-      )
+      result = with_pinned_toolchain_shims(dir) do
+        Runewarp::NpmPublish.publish!(
+          version: VERSION,
+          tarball_path: tarball,
+          expected_sha256: SHA256,
+          expected_integrity: INTEGRITY,
+          release_commit: RELEASE_COMMIT,
+          workflow_commit: WORKFLOW_COMMIT,
+          repository: REPOSITORY,
+          registry_url: REGISTRY,
+          step_summary_path: summary_path,
+          attestation_verifier: verifier,
+          http_fetcher: fetcher,
+          publisher: publisher,
+          lost_reply_delay_seconds: 0,
+          stdout: out_io,
+          stderr: err_io
+        )
+      end
 
       assert_equal(:published, result[:outcome])
       assert_equal(1, verifier_calls.length)
@@ -307,6 +345,9 @@ class NpmPublishTest < Minitest::Test
       assert_nil(call[:env]["NPM_TOKEN"], "NPM_TOKEN must be stripped from npm publish env")
       assert_nil(call[:env]["NODE_AUTH_TOKEN"], "NODE_AUTH_TOKEN must be stripped from npm publish env")
       assert_nil(call[:env]["npm_config__authToken"], "npm_config__authToken must be stripped")
+      %w[GITHUB_TOKEN GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STEP_SUMMARY].each do |excluded|
+        assert_nil(call[:env][excluded], "#{excluded} must be stripped from npm publish env")
+      end
       assert_equal("https://oidc.example/token", call[:env]["ACTIONS_ID_TOKEN_REQUEST_URL"])
       assert_equal("oidc-bearer-fixture", call[:env]["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])
       assert_equal("true", call[:env]["GITHUB_ACTIONS"])
@@ -440,24 +481,26 @@ class NpmPublishTest < Minitest::Test
         Runewarp::Core.die("socket hang up during npm publish")
       end
 
-      result = Runewarp::NpmPublish.publish!(
-        version: VERSION,
-        tarball_path: tarball,
-        expected_sha256: SHA256,
-        expected_integrity: INTEGRITY,
-        release_commit: RELEASE_COMMIT,
-        workflow_commit: WORKFLOW_COMMIT,
-        repository: REPOSITORY,
-        registry_url: REGISTRY,
-        step_summary_path: summary_path,
-        attestation_verifier: verifier,
-        http_fetcher: fetcher,
-        publisher: publisher,
-        lost_reply_attempts: 3,
-        lost_reply_delay_seconds: 0,
-        stdout: StringIO.new,
-        stderr: StringIO.new
-      )
+      result = with_pinned_toolchain_shims(dir) do
+        Runewarp::NpmPublish.publish!(
+          version: VERSION,
+          tarball_path: tarball,
+          expected_sha256: SHA256,
+          expected_integrity: INTEGRITY,
+          release_commit: RELEASE_COMMIT,
+          workflow_commit: WORKFLOW_COMMIT,
+          repository: REPOSITORY,
+          registry_url: REGISTRY,
+          step_summary_path: summary_path,
+          attestation_verifier: verifier,
+          http_fetcher: fetcher,
+          publisher: publisher,
+          lost_reply_attempts: 3,
+          lost_reply_delay_seconds: 0,
+          stdout: StringIO.new,
+          stderr: StringIO.new
+        )
+      end
 
       assert_equal(1, publish_calls.length, "lost reply must never blindly call npm publish twice")
       assert_equal(:recovered_after_ambiguous_publish, result[:outcome])
@@ -496,7 +539,40 @@ class NpmPublishTest < Minitest::Test
           Runewarp::Core.die("ETIMEDOUT")
         end
 
-        error = assert_raises(Runewarp::Error, label) do
+        error = with_pinned_toolchain_shims(dir) do
+          assert_raises(Runewarp::Error, label) do
+            Runewarp::NpmPublish.publish!(
+              version: VERSION,
+              tarball_path: tarball,
+              expected_sha256: SHA256,
+              expected_integrity: INTEGRITY,
+              release_commit: RELEASE_COMMIT,
+              workflow_commit: WORKFLOW_COMMIT,
+              repository: REPOSITORY,
+              registry_url: REGISTRY,
+              attestation_verifier: verifier,
+              http_fetcher: fetcher,
+              publisher: publisher,
+              lost_reply_attempts: 2,
+              lost_reply_delay_seconds: 0
+            )
+          end
+        end
+        assert_equal(1, publish_calls.length, "#{label}: must not retry npm publish")
+        assert_match(pattern, error.message, label)
+      end
+    end
+  end
+
+  def test_publish_rejects_unpinned_node_version_before_invoking_npm_publish
+    Dir.mktmpdir("npm-publish-wrong-node") do |dir|
+      tarball = write_tarball(dir)
+      verifier, _v_calls = passing_attestation_verifier
+      fetcher, _r_calls = sequence_fetcher([{ status: 404, body: "{}" }])
+      publish_calls = []
+
+      error = with_pinned_toolchain_shims(dir, node_version: "v24.24.0") do
+        assert_raises(Runewarp::Error) do
           Runewarp::NpmPublish.publish!(
             version: VERSION,
             tarball_path: tarball,
@@ -508,14 +584,14 @@ class NpmPublishTest < Minitest::Test
             registry_url: REGISTRY,
             attestation_verifier: verifier,
             http_fetcher: fetcher,
-            publisher: publisher,
-            lost_reply_attempts: 2,
+            publisher: ->(**kwargs) { publish_calls << kwargs },
             lost_reply_delay_seconds: 0
           )
         end
-        assert_equal(1, publish_calls.length, "#{label}: must not retry npm publish")
-        assert_match(pattern, error.message, label)
       end
+
+      assert_includes(error.message, "expected node v26.13.0, found v24.24.0")
+      assert_empty(publish_calls)
     end
   end
 
@@ -648,11 +724,20 @@ class NpmPublishTest < Minitest::Test
       fake_bin = File.join(dir, "bin")
       Dir.mkdir(fake_bin)
       log_path = File.join(dir, "invocations.jsonl")
-      real_node = Runewarp::Shell.capture!("node", "-p", "process.execPath").strip
+      fail_signatures_flag = File.join(dir, "fail-signatures")
 
-      # Symlink real node so version check sees real v26.13.0, and wrap npm/npx to simulate clean-cache install without network.
-      File.symlink(real_node, File.join(fake_bin, "node"))
-      File.write(File.join(fake_bin, "npm"), <<~'RUBY')
+      File.write(File.join(fake_bin, "node"), <<~'SH')
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+          printf 'v26.13.0\n'
+          exit 0
+        fi
+        printf 'unexpected node args: %s\n' "$*" >&2
+        exit 1
+      SH
+      File.chmod(0o755, File.join(fake_bin, "node"))
+
+      File.write(File.join(fake_bin, "npm"), <<~RUBY)
         #!/usr/bin/env ruby
         require "fileutils"
         require "json"
@@ -660,7 +745,7 @@ class NpmPublishTest < Minitest::Test
           puts "11.20.0"
           exit 0
         end
-        File.open(ENV.fetch("SMOKE_TEST_LOG"), "a") do |f|
+        File.open(#{log_path.inspect}, "a") do |f|
           f.puts(JSON.generate(
             cmd: "npm",
             argv: ARGV,
@@ -681,40 +766,40 @@ class NpmPublishTest < Minitest::Test
           File.write(launcher, <<~'SH')
             #!/bin/sh
             if [ "$1" = "--version" ]; then
-              printf 'runewarp 0.4.0\n'
+              printf 'runewarp 0.4.0\\n'
             elif [ "$1" = "--help" ]; then
-              printf 'Usage: runewarp [OPTIONS]\n'
+              printf 'Usage: runewarp [OPTIONS]\\n'
             elif [ "$1" = "run" ] && [ "$2" = "--help" ]; then
-              printf 'Usage: runewarp run [OPTIONS]\n'
+              printf 'Usage: runewarp run [OPTIONS]\\n'
             else
-              printf 'unknown command: %s\n' "$1" >&2
+              printf 'unknown command: %s\\n' "$1" >&2
               exit 2
             fi
           SH
           File.chmod(0o755, launcher)
           File.symlink("../runewarp/runewarp", "node_modules/.bin/runewarp")
         elsif ARGV == ["audit", "signatures"]
-          if ENV["SMOKE_TEST_FAIL_SIGNATURES"] == "1"
+          if File.exist?(#{fail_signatures_flag.inspect})
             warn "signature verification failed"
             exit 1
           end
           puts "audited 1 package, 1 verified registry signature, 1 verified attestation"
         else
-          warn "unexpected npm args: #{ARGV.inspect}"
+          warn "unexpected npm args: \#{ARGV.inspect}"
           exit 1
         end
       RUBY
       File.chmod(0o755, File.join(fake_bin, "npm"))
 
-      File.write(File.join(fake_bin, "npx"), <<~'RUBY')
+      File.write(File.join(fake_bin, "npx"), <<~RUBY)
         #!/usr/bin/env ruby
         require "json"
-        File.open(ENV.fetch("SMOKE_TEST_LOG"), "a") do |f|
+        File.open(#{log_path.inspect}, "a") do |f|
           f.puts(JSON.generate(cmd: "npx", argv: ARGV, cwd: Dir.pwd, home: ENV["HOME"]))
         end
         idx = ARGV.index("--")
         rest = idx ? ARGV[(idx + 1)..] : ARGV
-        abort "unexpected npx command: #{rest.inspect}" unless rest.first == "runewarp"
+        abort "unexpected npx command: \#{rest.inspect}" unless rest.first == "runewarp"
         exec(File.expand_path("node_modules/.bin/runewarp"), *rest[1..])
       RUBY
       File.chmod(0o755, File.join(fake_bin, "npx"))
@@ -725,14 +810,12 @@ class NpmPublishTest < Minitest::Test
       ENV["PATH"] = "#{fake_bin}:#{old_path}"
       ENV["NPM_TOKEN"] = "must-be-stripped"
       ENV["NODE_AUTH_TOKEN"] = "must-be-stripped"
-      ENV["SMOKE_TEST_LOG"] = log_path
 
       Runewarp::NpmPublish.run_clean_cache_smoke!(
         spec: "runewarp@0.4.0",
         version: "0.4.0",
         registry_url: REGISTRY,
-        full_cli_checks: true,
-        extra_env: { "SMOKE_TEST_LOG" => log_path }
+        full_cli_checks: true
       )
 
       entries = File.readlines(log_path, chomp: true).map { |line| JSON.parse(line) }
@@ -753,13 +836,13 @@ class NpmPublishTest < Minitest::Test
       assert_equal(["--yes=false", "--", "runewarp", "--version"], npx_call["argv"])
 
       # Failing `npm audit signatures` fails the smoke immediately.
+      File.write(fail_signatures_flag, "1")
       error = assert_raises(Runewarp::Error) do
         Runewarp::NpmPublish.run_clean_cache_smoke!(
           spec: "runewarp@0.4.0",
           version: "0.4.0",
           registry_url: REGISTRY,
-          full_cli_checks: true,
-          extra_env: { "SMOKE_TEST_LOG" => log_path, "SMOKE_TEST_FAIL_SIGNATURES" => "1" }
+          full_cli_checks: true
         )
       end
       assert_includes(error.message, "signature verification failed")
@@ -767,7 +850,6 @@ class NpmPublishTest < Minitest::Test
       ENV["PATH"] = old_path if old_path
       old_token.nil? ? ENV.delete("NPM_TOKEN") : ENV["NPM_TOKEN"] = old_token
       old_node_token.nil? ? ENV.delete("NODE_AUTH_TOKEN") : ENV["NODE_AUTH_TOKEN"] = old_node_token
-      ENV.delete("SMOKE_TEST_LOG")
     end
   end
 

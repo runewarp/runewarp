@@ -698,6 +698,19 @@ jobs:
           digest-mismatch: error
           path: dist
 
+      - name: Download tested npm candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.archives.outputs.npm_artifact_id }}
+          digest-mismatch: error
+          path: candidate
+
+      - name: Check tested npm bytes before attesting
+        env:
+          RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
+          NPM_SHA256: ${{ needs.archives.outputs.npm_sha256 }}
+        run: printf '%s  candidate/runewarp-%s.tgz\n' "$NPM_SHA256" "$RELEASE_VERSION" | sha256sum --check --strict
+
       - name: Write candidate image record
         env:
           RELEASE_VERSION: ${{ needs.gate.outputs.release_version }}
@@ -713,6 +726,7 @@ jobs:
             dist/runewarp-*.rpm
             dist/runewarp-*-sha256sums.txt
             dist/runewarp-*-image.txt
+            candidate/runewarp-${{ needs.gate.outputs.release_version }}.tgz
 
   github-release:
     name: Stage GitHub release draft

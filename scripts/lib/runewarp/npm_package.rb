@@ -10,7 +10,27 @@ module Runewarp
 
     module_function
 
-    def pack!(dir:, out:)
+    def rebuild!(version:, out:)
+      repository = "runewarp/runewarp"
+      tag = ReleaseMetadata.tag_from_version(version)
+      commit = ReleaseAssets.verified_remote_tag_commit!(repository, tag)
+      unless Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip == commit && Core.runewarp_version(ROOT) == version
+        Core.die("check out the signed release commit #{commit} for #{tag}")
+      end
+      Shell.capture!("gh", "release", "verify", tag, "--repo", repository)
+      Core.with_temp_dir("npm-release") do |dir|
+        Shell.run!("gh", "release", "download", tag, "--repo", repository, "--dir", dir, out: $stderr)
+        assets = ReleaseAssets.local_assets(dir, version)
+        ReleaseAssets.verify_attestations!(assets, repository: repository, tag: tag, release_commit: commit)
+        File.delete(File.join(dir, Archives.image_record_name(version)))
+        pack!(dir: dir, out: out) do |path|
+          candidate = { File.basename(path) => { path: path } }
+          ReleaseAssets.verify_attestations!(candidate, repository: repository, tag: tag, release_commit: commit)
+        end
+      end
+    end
+
+    def pack!(dir:, out:, &verify)
       version = Core.runewarp_version(ROOT)
       contract = ReleaseContract.for_source(ROOT)
       Core.die("npm requires 0.4.0 or later") unless contract.generation == :dual_license
@@ -41,7 +61,7 @@ module Runewarp
           end
         end
         write_package!(stage, version, contract)
-        build!(scratch, stage, version, out)
+        build!(scratch, stage, version, out, &verify)
       end
     rescue Zlib::Error => error
       Core.die("invalid release archive: #{error.message}")
@@ -84,7 +104,7 @@ module Runewarp
       env
     end
 
-    def build!(scratch, stage, version, out)
+    def build!(scratch, stage, version, out, &verify)
       Core.section("Packing runewarp@#{version} twice")
       env = npm_env(scratch)
       name = "runewarp-#{version}.tgz"
@@ -97,20 +117,31 @@ module Runewarp
       Core.die("npm packs differ") unless FileUtils.compare_file(*paths)
       path = paths.first
       size = verify_pack!(path, stage)
-      smoke!(scratch, path, version, env)
+      verify.call(path) if verify
+      commit = Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip
+      smoke!(scratch, path, version, commit, env)
       FileUtils.mkdir_p(out)
       File.open(File.join(out, name), "wx") { |file| IO.copy_stream(path, file) }
       puts JSON.generate(filename: name, packed: File.size(path), unpacked: size,
                          sha256: Digest::SHA256.file(path).hexdigest, integrity: "sha512-#{Digest::SHA512.file(path).base64digest}")
     end
 
-    def smoke!(scratch, path, version, env)
+    def smoke_candidate!(dir:, version:, commit:, sha256:)
+      path = File.expand_path("runewarp-#{version}.tgz", dir)
+      Core.die("missing npm candidate") unless File.file?(path)
+      Core.die("npm digest mismatch") unless File.lstat(path).file? && Digest::SHA256.file(path).hexdigest == sha256
+      Core.die("npm smoke requires an unprivileged user") if Process.euid.zero?
+      Core.with_temp_dir("npm-smoke") do |scratch|
+        smoke!(scratch, path, version, commit, npm_env(scratch))
+      end
+    end
+
+    def smoke!(scratch, path, version, commit, env)
       Core.section("Installing and testing offline")
       install = File.join(scratch, "local install")
       Dir.mkdir(install)
       File.write(File.join(install, "package.json"), "{}")
       Shell.capture!("npm", "install", "--offline", "--ignore-scripts", path, env: env, chdir: install)
-      commit = Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip
       expected = ImageLineage.expected_version_output(version, commit)
       launcher = File.join(install, "node_modules/.bin/runewarp")
       Core.die("missing installed launcher") unless File.symlink?(launcher) && File.executable?(launcher)

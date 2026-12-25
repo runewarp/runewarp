@@ -14,6 +14,11 @@ class NpmPackageTest
     path = "#{@out}/runewarp-#{@version}.tgz"
     assert File.file?(path)
     assert_includes result.stdout, Digest::SHA256.file(path).hexdigest
+    commit = Runewarp::Shell.capture!("git", "rev-parse", "HEAD").strip
+    smoke = run_command("./scripts/release-archives", "smoke-npm", "--dir", @out, "--version", @version,
+                        "--commit", commit, "--sha256", JSON.parse(result.stdout).fetch("sha256"))
+    assert smoke.success?, smoke.stderr
+    assert_includes smoke.stderr, "Offline npm smoke passed"
     entries = Archives.read_tar(Zlib::GzipReader.open(path, &:read).b, path)
     assert_equal 8, entries.size
     files = entries.to_h { |entry| [entry[:name], entry[:data]] }

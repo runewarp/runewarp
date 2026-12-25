@@ -52,9 +52,9 @@ module Runewarp
         targets: (PRE_MUSL_TARGETS + %w[aarch64-unknown-linux-musl x86_64-unknown-linux-musl armv7-unknown-linux-gnueabihf]).freeze
       }
     ].freeze
-    PACKAGE_TARGETS = TARGET_SPECS.filter_map do |target, spec|
+    PACKAGE_TARGETS = TARGET_SPECS.map do |target, spec|
       [target, spec[:packages].merge(docker_platform: spec.fetch(:docker_platform))] if spec[:packages]
-    end.to_h.freeze
+    end.compact.to_h.freeze
     DOC_FILES = %w[CHANGELOG.md README.md].freeze
     DEB_COPYRIGHT_INTRO = "Runewarp is licensed under either of the Apache License, Version 2.0 or the MIT license, at your option. Both texts follow.\n"
     BINARY_NAME = "runewarp"

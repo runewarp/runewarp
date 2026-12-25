@@ -10,6 +10,8 @@ on:
     paths:
       - .github/workflows/archives.yml
       - .github/workflows/archive-check.yml
+      - packaging/npm/**
+      - scripts/lib/runewarp/npm_package.rb
       - packaging/nfpm.yaml
       - packaging/systemd/**
       - packaging/homebrew/runewarp.rb.erb

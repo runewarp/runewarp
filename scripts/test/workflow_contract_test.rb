@@ -183,6 +183,30 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("./scripts/release-archives describe-source --repo-root \"$PWD/release-source\"", gate_steps.fetch("Describe release archive source")["run"])
   end
 
+  def test_shared_archives_require_offline_npm_smoke_on_the_uploaded_bytes
+    pack = archives_jobs.fetch("pack-npm")
+    smoke = archives_jobs.fetch("smoke-npm")
+    assert_equal(["verify"], pack["needs"])
+    assert_equal(["pack-npm"], smoke["needs"])
+    [pack, smoke].each do |job|
+      assert_equal({ "contents" => "read", "actions" => "read" }, job["permissions"])
+      %w[environment if continue-on-error].each { |key| refute job.key?(key) }
+      refute_match(/secrets\.|npm publish|NODE_AUTH_TOKEN|NPM_TOKEN/, job.to_s)
+      assert_equal("${{ inputs.release_commit }}", job["steps"].first.dig("with", "ref"))
+      assert_equal("error", job["steps"].find { |step| step["uses"].to_s.start_with?("actions/download-artifact") }.dig("with", "digest-mismatch"))
+    end
+    assert_includes pack.to_s, "needs.verify.outputs.bundle_artifact_id"
+    assert_includes pack.to_s, "pack-npm --dir dist"
+    assert_includes smoke.to_s, "needs.pack-npm.outputs.artifact_id"
+    assert_includes smoke.to_s, "needs.pack-npm.outputs.sha256"
+    assert_equal(%w[macos-26 ubuntu-26.04 ubuntu-26.04-arm], smoke.dig("strategy", "matrix", "runner"))
+    assert_includes smoke.to_s, "--network none --user node"
+    alpine = steps_named(smoke).fetch("Test on Alpine").fetch("run")
+    assert_includes alpine, '$PWD/packaging/nfpm.yaml:/packaging/nfpm.yaml:ro'
+    assert_includes smoke.to_s, "26.13.0-alpine@sha256:"
+    assert_equal(2, smoke.to_s.scan("smoke-npm --dir").length)
+  end
+
   def test_release_attests_archives_in_the_only_job_that_can_write_attestations
     attest = release_jobs.fetch("archive-attest")
 
@@ -190,6 +214,16 @@ class WorkflowContractTest < Minitest::Test
     assert_equal({ "contents" => "read", "actions" => "read", "id-token" => "write", "attestations" => "write" }, attest["permissions"])
     assert_includes(release_workflow, "uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2")
     assert_includes(release_workflow, "subject-path: |\n            dist/runewarp-*.tar.gz\n            dist/runewarp_*.deb\n            dist/runewarp-*.rpm\n            dist/runewarp-*-sha256sums.txt\n            dist/runewarp-*-image.txt")
+
+    steps = attest.fetch("steps")
+    download = steps.index { |step| step.dig("with", "artifact-ids") == "${{ needs.archives.outputs.npm_artifact_id }}" }
+    check = steps.index { |step| step.dig("env", "NPM_SHA256") == "${{ needs.archives.outputs.npm_sha256 }}" }
+    sign = steps.index { |step| step["uses"].to_s.start_with?("actions/attest@") }
+    assert_operator download, :<, check
+    assert_operator check, :<, sign
+    assert_includes steps[check]["run"], "sha256sum --check"
+    assert_includes steps[sign].dig("with", "subject-path"), "candidate/runewarp-"
+    refute_includes release_jobs.fetch("github-release").to_s, ".tgz"
 
     attesting = release_jobs.select { |_name, job| job.dig("permissions", "attestations") == "write" }.keys
     assert_equal(["archive-attest"], attesting)
@@ -250,7 +284,7 @@ class WorkflowContractTest < Minitest::Test
     workflow = YAML.safe_load(archive_check_workflow)
     paths = workflow.fetch(true).dig("pull_request", "paths") # YAML reads the bare `on` key as true
 
-    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs LICENSE-APACHE LICENSE-MIT].each do |path|
+    %w[.github/workflows/archives.yml .github/workflows/archive-check.yml packaging/npm/** scripts/lib/runewarp/npm_package.rb packaging/nfpm.yaml packaging/systemd/** scripts/lib/runewarp.rb scripts/lib/runewarp/release_contract.rb scripts/lib/runewarp/systemd_smoke.rb scripts/lib/runewarp/tunnel_smoke.rb scripts/lib/runewarp/raspios_rootfs.rb scripts/lib/runewarp/package_lint.rb scripts/release-archives scripts/lib/runewarp/release_archives.rb Cargo.toml Cargo.lock build.rs LICENSE-APACHE LICENSE-MIT].each do |path|
       assert_includes(paths, path)
     end
     # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line

@@ -289,7 +289,7 @@ class WorkflowContractTest < Minitest::Test
     end
     # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line
     # its own unit tests cover in CI: the main push after merge and the release rehearsal cover them.
-    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
+    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/publish-npm-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/npm_recovery.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
       refute_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -671,6 +671,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal(true, inputs.dig("release_tag", "required"))
     assert_equal("string", inputs.dig("targets", "type"))
     assert_equal("docker,crates,homebrew,aur,verify", inputs.dig("targets", "default"))
+    assert_includes(inputs.dig("targets", "description"), "npm")
     assert_equal("boolean", inputs.dig("dry_run", "type"))
     assert_equal(true, inputs.dig("dry_run", "default"))
 
@@ -1127,6 +1128,57 @@ class WorkflowContractTest < Minitest::Test
 
     assert_equal("SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4", Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT)
     assert_equal(Runewarp::Aur::AUR_SSH_HOST_KEY_FINGERPRINT, Runewarp::Aur.host_key_fingerprint(Runewarp::Aur::AUR_SSH_HOST_KEY))
+  end
+
+  def test_publish_workflow_npm_dry_run_is_read_only_and_isolated
+    verify_release = publish_jobs.fetch("verify-release")
+    npm_dry = publish_jobs.fetch("npm-dry-run")
+    verify_pub = publish_jobs.fetch("verify-published")
+
+    assert_equal("${{ steps.verify.outputs.run_npm }}", verify_release.dig("outputs", "run_npm"))
+    refute(publish_jobs.key?("npm"), "live npm publish job belongs to #623, not #622")
+    refute_includes(publish_workflow, "npm publish")
+
+    assert_equal(["verify-release"], npm_dry["needs"])
+    assert_equal(
+      "needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'true'",
+      npm_dry["if"]
+    )
+    assert_equal("ubuntu-26.04", npm_dry["runs-on"])
+    assert_nil(npm_dry["environment"], "npm dry-run must not attach to the release environment")
+    assert_equal({ "contents" => "read", "attestations" => "read" }, npm_dry["permissions"])
+
+    npm_yaml = YAML.dump(npm_dry)
+    refute_match(/secrets\.|secrets\[|id-token|npm publish|NODE_AUTH_TOKEN|NPM_TOKEN/, npm_yaml)
+
+    steps = steps_named(npm_dry)
+    repo_checkout = steps.fetch("Check out the repository")
+    assert_equal(false, repo_checkout.dig("with", "persist-credentials"))
+    assert_equal("${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}", repo_checkout.dig("with", "ref"))
+
+    source_checkout = steps.fetch("Check out release source")
+    assert_equal(false, source_checkout.dig("with", "persist-credentials"))
+    assert_equal("release-source", source_checkout.dig("with", "path"))
+    assert_equal("${{ needs.verify-release.outputs.release_commit }}", source_checkout.dig("with", "ref"))
+
+    setup_node = steps.fetch("Set up Node")
+    assert_equal("actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38", setup_node["uses"])
+    assert_equal("26.13.0", setup_node.dig("with", "node-version"))
+    assert_equal(false, setup_node.dig("with", "package-manager-cache"))
+
+    dry_step = steps.fetch("Dry-run npm recovery")
+    assert_equal("${{ github.token }}", dry_step.dig("env", "GITHUB_TOKEN"))
+    assert_equal("${{ github.repository }}", dry_step.dig("env", "REPOSITORY"))
+    assert_equal("${{ github.sha }}", dry_step.dig("env", "WORKFLOW_COMMIT"))
+    assert_equal("${{ needs.verify-release.outputs.release_version }}", dry_step.dig("env", "RELEASE_VERSION"))
+    assert_equal("${{ needs.verify-release.outputs.release_commit }}", dry_step.dig("env", "RELEASE_COMMIT"))
+    assert_includes(dry_step["run"], "./scripts/publish-npm-package")
+    assert_includes(dry_step["run"], '--repo-root "$PWD/release-source"')
+    assert_includes(dry_step["run"], '--workflow-commit "$WORKFLOW_COMMIT"')
+    assert_includes(dry_step["run"], '--commit "$RELEASE_COMMIT"')
+    assert_includes(dry_step["run"], "--dry-run")
+
+    refute_includes(verify_pub["needs"], "npm-dry-run")
   end
 
   def test_aur_git_workflow_triggers_validation_and_main_only_push_guard

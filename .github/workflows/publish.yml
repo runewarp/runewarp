@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       targets:
-        description: Comma-separated publish targets (docker,crates,homebrew,aur,verify)
+        description: Comma-separated publish targets (docker,crates,homebrew,aur,npm,verify; npm supports dry_run=true only)
         required: true
         type: string
         default: "docker,crates,homebrew,aur,verify"
@@ -59,6 +59,7 @@ jobs:
       run_crates: ${{ steps.verify.outputs.run_crates }}
       run_homebrew: ${{ steps.verify.outputs.run_homebrew }}
       run_aur: ${{ steps.verify.outputs.run_aur }}
+      run_npm: ${{ steps.verify.outputs.run_npm }}
       run_verify: ${{ steps.verify.outputs.run_verify }}
     steps:
       - name: Check out the repository
@@ -792,6 +793,52 @@ jobs:
                 "${create_args[@]}" \
                 --dry-run
           fi
+
+  npm-dry-run:
+    name: Dry-run npm recovery
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Dry-run npm recovery
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_COMMIT: ${{ github.sha }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          RELEASE_COMMIT: ${{ needs.verify-release.outputs.release_commit }}
+        run: |
+          ./scripts/publish-npm-package \
+            --version "$RELEASE_VERSION" \
+            --repo-root "$PWD/release-source" \
+            --repository "$REPOSITORY" \
+            --commit "$RELEASE_COMMIT" \
+            --workflow-commit "$WORKFLOW_COMMIT" \
+            --dry-run
 
   verify-published:
     name: Verify published (${{ matrix.target }})

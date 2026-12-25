@@ -5,43 +5,53 @@ require "rubygems/package"
 module Runewarp
   module NpmPackage
     ROOT = File.expand_path("../../..", __dir__)
+    MIN_VERSION = "0.4.0"
     TARGETS = %w[aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl].freeze
     Archives = ReleaseArchives
 
     module_function
 
-    def rebuild!(version:, out:)
-      repository = "runewarp/runewarp"
+    def rebuild!(version:, out:, repo_root: ROOT, repository: "runewarp/runewarp", expected_commit: nil, emit_json: true)
       tag = ReleaseMetadata.tag_from_version(version)
+      unless ReleaseContract.since?(version, MIN_VERSION)
+        Core.die("npm requires #{MIN_VERSION} or later; #{tag} is unsupported (0.3.0 is untouched)")
+      end
       commit = ReleaseAssets.verified_remote_tag_commit!(repository, tag)
-      unless Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip == commit && Core.runewarp_version(ROOT) == version
+      if expected_commit && !expected_commit.empty? && commit != expected_commit
+        Core.die("signed tag #{tag} resolves to #{commit}, expected #{expected_commit}")
+      end
+      unless Shell.capture!("git", "-C", repo_root, "rev-parse", "HEAD").strip == commit && Core.runewarp_version(repo_root) == version
         Core.die("check out the signed release commit #{commit} for #{tag}")
       end
       Shell.capture!("gh", "release", "verify", tag, "--repo", repository)
       Core.with_temp_dir("npm-release") do |dir|
         Shell.run!("gh", "release", "download", tag, "--repo", repository, "--dir", dir, out: $stderr)
+        unless Dir.children(dir).sort == ReleaseAssets.expected_asset_names(version, include_image_record: true)
+          Core.die("unexpected or missing release assets for #{tag}")
+        end
         assets = ReleaseAssets.local_assets(dir, version)
         ReleaseAssets.verify_attestations!(assets, repository: repository, tag: tag, release_commit: commit)
         File.delete(File.join(dir, Archives.image_record_name(version)))
-        pack!(dir: dir, out: out) do |path|
+        metadata = pack!(dir: dir, out: out, repo_root: repo_root, emit_json: emit_json) do |path|
           candidate = { File.basename(path) => { path: path } }
           ReleaseAssets.verify_attestations!(candidate, repository: repository, tag: tag, release_commit: commit)
         end
+        metadata.merge(version: version, tag: tag, commit: commit, path: File.join(out, metadata.fetch(:filename)))
       end
     end
 
-    def pack!(dir:, out:, &verify)
-      version = Core.runewarp_version(ROOT)
-      contract = ReleaseContract.for_source(ROOT)
-      Core.die("npm requires 0.4.0 or later") unless contract.generation == :dual_license
+    def pack!(dir:, out:, repo_root: ROOT, emit_json: true, &verify)
+      version = Core.runewarp_version(repo_root)
+      contract = ReleaseContract.for_source(repo_root)
+      Core.die("npm requires #{MIN_VERSION} or later") unless contract.generation == :dual_license
       Core.section("Checking npm inputs for #{version}")
       Core.die("unexpected or missing release files") unless Dir.children(dir).sort == Archives.release_file_names(version)
       Dir.children(dir).each do |name|
         Core.die("#{name} must be a regular file") unless File.lstat(File.join(dir, name)).file?
       end
       Archives.verify_checksum_manifest!(dir, version)
-      docs = Archives.release_docs(ROOT, contract)
-      mtime = Archives.commit_time(ROOT)
+      docs = Archives.release_docs(repo_root, contract)
+      mtime = Archives.commit_time(repo_root)
       Core.with_temp_dir("runewarp-npm") do |scratch|
         stage = File.join(scratch, "package")
         Dir.mkdir(stage)
@@ -60,24 +70,24 @@ module Runewarp
             Core.die("expected arm64 Mach-O executable") unless [magic, cpu, type] == [0xfeedfacf, 0x100000c, 2]
           end
         end
-        write_package!(stage, version, contract)
-        build!(scratch, stage, version, out, &verify)
+        write_package!(stage, version, contract, repo_root: repo_root)
+        build!(scratch, stage, version, out, repo_root: repo_root, emit_json: emit_json, &verify)
       end
     rescue Zlib::Error => error
       Core.die("invalid release archive: #{error.message}")
     end
 
-    def write_package!(stage, version, contract)
+    def write_package!(stage, version, contract, repo_root: ROOT)
       contract.license_files.each { |name, bytes| File.binwrite(File.join(stage, name), bytes) }
-      FileUtils.cp(File.join(ROOT, "packaging/npm/runewarp"), stage)
+      FileUtils.cp(File.join(repo_root, "packaging/npm/runewarp"), stage)
       File.chmod(0o755, File.join(stage, "runewarp"))
       metadata = {
-        name: "runewarp", version: version, description: Archives.cargo_description(ROOT),
+        name: "runewarp", version: version, description: Archives.cargo_description(repo_root),
         repository: { type: "git", url: "git+https://github.com/runewarp/runewarp.git" },
         license: contract.license, bin: { runewarp: "runewarp" }
       }
       File.write(File.join(stage, "package.json"), JSON.pretty_generate(metadata) + "\n")
-      ref = version.end_with?("-dev") ? Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip : "v#{version}"
+      ref = version.end_with?("-dev") ? Shell.capture!("git", "-C", repo_root, "rev-parse", "HEAD").strip : "v#{version}"
       File.write(File.join(stage, "README.md"), <<~README)
         # Runewarp
 
@@ -104,7 +114,7 @@ module Runewarp
       env
     end
 
-    def build!(scratch, stage, version, out, &verify)
+    def build!(scratch, stage, version, out, repo_root: ROOT, emit_json: true, &verify)
       Core.section("Packing runewarp@#{version} twice")
       env = npm_env(scratch)
       name = "runewarp-#{version}.tgz"
@@ -118,12 +128,17 @@ module Runewarp
       path = paths.first
       size = verify_pack!(path, stage)
       verify.call(path) if verify
-      commit = Shell.capture!("git", "-C", ROOT, "rev-parse", "HEAD").strip
+      commit = Shell.capture!("git", "-C", repo_root, "rev-parse", "HEAD").strip
       smoke!(scratch, path, version, commit, env)
       FileUtils.mkdir_p(out)
       File.open(File.join(out, name), "wx") { |file| IO.copy_stream(path, file) }
-      puts JSON.generate(filename: name, packed: File.size(path), unpacked: size,
-                         sha256: Digest::SHA256.file(path).hexdigest, integrity: "sha512-#{Digest::SHA512.file(path).base64digest}")
+      metadata = {
+        filename: name, packed: File.size(path), unpacked: size,
+        sha256: Digest::SHA256.file(path).hexdigest,
+        integrity: "sha512-#{Digest::SHA512.file(path).base64digest}"
+      }
+      puts JSON.generate(metadata) if emit_json
+      metadata
     end
 
     def smoke_candidate!(dir:, version:, commit:, sha256:)

@@ -4,7 +4,7 @@
 require "optparse"
 require_relative "lib/runewarp"
 
-USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|smoke-systemd|smoke-tunnel|lint-packages|package|verify|resolve-reuse|current-bundle> " \
+USAGE = "release-archives <describe-source|check-source|smoke|smoke-images|smoke-packages|smoke-systemd|smoke-tunnel|lint-packages|package|pack-npm|verify|resolve-reuse|current-bundle> " \
         "[--repo-root PATH] [--commit SHA] [--version X.Y.Z] [--cargo-lock-sha256 HEX] [--target TRIPLE] " \
         "[--binary PATH] [--binaries DIR] [--out DIR] [--dir DIR] [--run-target TRIPLE] [--image IMAGE] [--platform PLATFORM]"
 
@@ -63,6 +63,9 @@ Runewarp::Core.run_cli do
     Runewarp::TunnelSmoke.run!(target: fetch.(:target), binary: fetch.(:binary))
   when "lint-packages"
     Runewarp::PackageLint.lint!(dir: fetch.(:dir), version: fetch.(:version))
+  when "pack-npm"
+    require_relative "lib/runewarp/npm_package"
+    Runewarp::NpmPackage.pack!(dir: fetch.(:dir), out: fetch.(:out))
   when "package"
     archives.package!(repo_root: fetch.(:repo_root), binaries_dir: fetch.(:binaries), version: fetch.(:version), out_dir: fetch.(:out))
   when "verify"

@@ -202,6 +202,7 @@ module Runewarp
         identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
 
         [[service]]
+        name = "smoke"
         visitor-hostnames = ["app.test"]
         backend = "tcp://127.0.0.1:8443"
         TOML

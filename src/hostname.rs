@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::net::IpAddr;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicHostnameError {
@@ -57,11 +58,19 @@ impl fmt::Display for PublicHostname {
     }
 }
 
+impl FromStr for PublicHostname {
+    type Err = PublicHostnameError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        validate_fully_qualified_public_hostname(value).map(Self)
+    }
+}
+
 impl TryFrom<&str> for PublicHostname {
     type Error = PublicHostnameError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        validate_fully_qualified_public_hostname(value).map(Self)
+        value.parse()
     }
 }
 
@@ -130,10 +139,10 @@ impl fmt::Display for PublicHostnamePattern {
     }
 }
 
-impl TryFrom<&str> for PublicHostnamePattern {
-    type Error = PublicHostnameError;
+impl FromStr for PublicHostnamePattern {
+    type Err = PublicHostnameError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let normalized = normalize_public_hostname(value);
         if !normalized.contains('*') {
             return validate_fully_qualified_public_hostname(&normalized)
@@ -153,6 +162,14 @@ impl TryFrom<&str> for PublicHostnamePattern {
             return Err(PublicHostnameError::TooLong);
         }
         Ok(Self::Wildcard(PublicHostname(parent)))
+    }
+}
+
+impl TryFrom<&str> for PublicHostnamePattern {
+    type Error = PublicHostnameError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -270,11 +287,19 @@ impl fmt::Display for RelayHostname {
     }
 }
 
+impl FromStr for RelayHostname {
+    type Err = RelayHostnameError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        validate_public_hostname(value).map(Self)
+    }
+}
+
 impl TryFrom<&str> for RelayHostname {
     type Error = RelayHostnameError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        validate_public_hostname(value).map(Self)
+        value.parse()
     }
 }
 
@@ -482,6 +507,29 @@ mod tests {
             "localhost"
         );
     }
+
+    #[test]
+    fn hostnames_implement_from_str() {
+        assert_eq!(
+            "App.Example.Test."
+                .parse::<PublicHostname>()
+                .unwrap()
+                .as_str(),
+            "app.example.test"
+        );
+        assert_eq!(
+            "localhost".parse::<PublicHostname>().unwrap_err(),
+            PublicHostnameError::NotFullyQualified
+        );
+        assert_eq!(
+            "LocalHost.".parse::<RelayHostname>().unwrap().as_str(),
+            "localhost"
+        );
+        assert_eq!(
+            "127.0.0.1".parse::<RelayHostname>().unwrap_err(),
+            PublicHostnameError::IpLiteral
+        );
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +581,20 @@ mod pattern_tests {
     fn rejects_wildcards_over_a_single_label_parent() {
         assert_eq!(
             PublicHostnamePattern::try_from("*.com").unwrap_err(),
+            PublicHostnameError::WildcardParentTooShort
+        );
+    }
+
+    #[test]
+    fn patterns_implement_from_str() {
+        assert_eq!(
+            "*.Preview.Example.Test."
+                .parse::<PublicHostnamePattern>()
+                .unwrap(),
+            PublicHostnamePattern::Wildcard(hostname("preview.example.test"))
+        );
+        assert_eq!(
+            "*.com".parse::<PublicHostnamePattern>().unwrap_err(),
             PublicHostnameError::WildcardParentTooShort
         );
     }

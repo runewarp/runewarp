@@ -1,102 +1,38 @@
 //! Integration tests for `runewarp cloud login` driving the real CLI binary against local HTTPS
-//! test servers, plus Static and independent Control coexistence when `RUNEWARP_CLOUD` is set.
+//! test servers, library-level timeout enforcement, and Static/independent Control coexistence
+//! when `RUNEWARP_CLOUD` is exported.
 
-use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::io::{BufRead, BufReader};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use bytes::Bytes;
-use http::{Request, Response, StatusCode, header};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use runewarp::ControlTrust;
+use runewarp::cloud::{
+    ManagementClient, ManagementClientConfig, ManagementClientError, ManagementOrigin,
+};
 use rustls::crypto::CryptoProvider;
-use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SECRET_DEVICE_CODE: &str = "rw_secret_device_code_must_never_leak_9f8e7d6c";
-
-#[derive(Clone, Debug)]
-struct RecordedRequest {
-    method: String,
-    path: String,
-    content_type: Option<String>,
-    body: String,
-}
-
-#[derive(Clone)]
-struct ServerBehavior {
-    metadata_status: StatusCode,
-    metadata_location: Option<String>,
-    metadata_body: String,
-    device_status: StatusCode,
-    device_location: Option<String>,
-    device_body: String,
-}
-
-impl ServerBehavior {
-    fn valid_for(host: &str, control_host: &str, port: u16) -> Self {
-        let origin = format!("https://{host}:{port}");
-        let control = format!("{control_host}:{port}");
-        Self {
-            metadata_status: StatusCode::OK,
-            metadata_location: None,
-            metadata_body: json!({
-                "issuer": origin,
-                "device_authorization_endpoint": format!("{origin}/oauth/device"),
-                "token_endpoint": format!("{origin}/oauth/token"),
-                "runewarp_control": control,
-                "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"]
-            })
-            .to_string(),
-            device_status: StatusCode::OK,
-            device_location: None,
-            device_body: json!({
-                "device_code": SECRET_DEVICE_CODE,
-                "user_code": "WDJB-MJHT",
-                "verification_uri": format!("{origin}/device"),
-                "verification_uri_complete": format!("{origin}/device?user_code=WDJB-MJHT"),
-                "expires_in": 600,
-                "interval": 5
-            })
-            .to_string(),
-        }
-    }
-}
-
-struct TestManagementServer {
-    addr: SocketAddr,
+struct SelfSignedTlsMaterial {
     ca_path: PathBuf,
+    acceptor: TlsAcceptor,
     _tempdir: TempDir,
-    requests: Arc<Mutex<Vec<RecordedRequest>>>,
-    device_hits: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for TestManagementServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl TestManagementServer {
-    async fn start(
-        host: &str,
-        provider: CryptoProvider,
-        build_behavior: impl FnOnce(u16) -> ServerBehavior,
-    ) -> TestResult<Self> {
+impl SelfSignedTlsMaterial {
+    fn generate(host: &str, provider: CryptoProvider) -> TestResult<Self> {
         let tempdir = tempfile::tempdir()?;
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -122,309 +58,543 @@ impl TestManagementServer {
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let addr = listener.local_addr()?;
-        let behavior = Arc::new(build_behavior(addr.port()));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let device_hits = Arc::new(AtomicUsize::new(0));
-
-        let shared_requests = Arc::clone(&requests);
-        let shared_device_hits = Arc::clone(&device_hits);
-        let task = tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
-                let behavior = Arc::clone(&behavior);
-                let requests = Arc::clone(&shared_requests);
-                let device_hits = Arc::clone(&shared_device_hits);
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                    let service = service_fn(move |request: Request<Incoming>| {
-                        let behavior = Arc::clone(&behavior);
-                        let requests = Arc::clone(&requests);
-                        let device_hits = Arc::clone(&device_hits);
-                        async move {
-                            let method = request.method().to_string();
-                            let path = request.uri().path().to_owned();
-                            let content_type = request
-                                .headers()
-                                .get(header::CONTENT_TYPE)
-                                .and_then(|v| v.to_str().ok())
-                                .map(str::to_owned);
-                            let body_bytes = request
-                                .collect()
-                                .await
-                                .map(|collected| collected.to_bytes())
-                                .unwrap_or_default();
-                            let body = String::from_utf8_lossy(&body_bytes).into_owned();
-                            requests.lock().unwrap().push(RecordedRequest {
-                                method,
-                                path: path.clone(),
-                                content_type,
-                                body,
-                            });
-
-                            let response = if path == "/.well-known/oauth-authorization-server" {
-                                let mut builder =
-                                    Response::builder().status(behavior.metadata_status);
-                                if let Some(location) = &behavior.metadata_location {
-                                    builder = builder.header(header::LOCATION, location);
-                                }
-                                builder
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(behavior.metadata_body.clone())))
-                                    .unwrap()
-                            } else {
-                                device_hits.fetch_add(1, Ordering::SeqCst);
-                                let mut builder =
-                                    Response::builder().status(behavior.device_status);
-                                if let Some(location) = &behavior.device_location {
-                                    builder = builder.header(header::LOCATION, location);
-                                }
-                                builder
-                                    .header(header::CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(behavior.device_body.clone())))
-                                    .unwrap()
-                            };
-
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-
-                    if is_h2 {
-                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                            .serve_connection(TokioIo::new(tls), service)
-                            .await;
-                    } else {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(tls), service)
-                            .await;
-                    }
-                });
-            }
-        });
-
         Ok(Self {
-            addr,
             ca_path,
+            acceptor,
             _tempdir: tempdir,
-            requests,
-            device_hits,
-            task,
         })
     }
-
-    fn device_hits(&self) -> usize {
-        self.device_hits.load(Ordering::SeqCst)
-    }
-
-    fn requests(&self) -> Vec<RecordedRequest> {
-        self.requests.lock().unwrap().clone()
-    }
 }
 
-fn classical_provider() -> CryptoProvider {
-    CryptoProvider {
-        kx_groups: vec![kx_group::X25519],
-        ..default_provider()
+/// CLI binary tests that rely on debug-only `RUNEWARP_TEST_CLOUD_*` trust and connect overrides.
+#[cfg(debug_assertions)]
+mod cli_fixture_tests {
+    use std::convert::Infallible;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const SECRET_DEVICE_CODE: &str = "rw_secret_device_code_must_never_leak_9f8e7d6c";
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        content_type: Option<String>,
+        body: String,
     }
-}
 
-fn run_cloud_login(
-    server: &TestManagementServer,
-    args: &[&str],
-    env_cloud: Option<&str>,
-) -> std::process::Output {
-    let mut cmd = Command::cargo_bin("runewarp").unwrap();
-    cmd.args(["cloud", "login"])
-        .args(args)
-        .env_remove("RUNEWARP_CLOUD")
-        .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
-        .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string());
-    if let Some(cloud) = env_cloud {
-        cmd.env("RUNEWARP_CLOUD", cloud);
+    #[derive(Clone)]
+    struct ServerBehavior {
+        metadata_status: StatusCode,
+        metadata_location: Option<String>,
+        metadata_body: String,
+        device_status: StatusCode,
+        device_location: Option<String>,
+        device_body: String,
     }
-    cmd.output().unwrap()
-}
 
-#[tokio::test]
-async fn cloud_login_verifies_origin_and_starts_device_request_without_leaking_device_code()
--> TestResult {
-    let host = "cloud.example.test";
-    let server = TestManagementServer::start(host, default_provider(), |port| {
-        ServerBehavior::valid_for(host, "control.example.test", port)
-    })
-    .await?;
-    let flag_origin = format!("{host}:{}", server.addr.port());
+    impl ServerBehavior {
+        fn valid_for(host: &str, control_host: &str, port: u16) -> Self {
+            let origin = format!("https://{host}:{port}");
+            let control = format!("{control_host}:{port}");
+            Self {
+                metadata_status: StatusCode::OK,
+                metadata_location: None,
+                metadata_body: json!({
+                    "issuer": origin,
+                    "device_authorization_endpoint": format!("{origin}/oauth/device"),
+                    "token_endpoint": format!("{origin}/oauth/token"),
+                    "runewarp_control": control,
+                    "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"]
+                })
+                .to_string(),
+                device_status: StatusCode::OK,
+                device_location: None,
+                device_body: json!({
+                    "device_code": SECRET_DEVICE_CODE,
+                    "user_code": "WDJB-MJHT",
+                    "verification_uri": format!("{origin}/device"),
+                    "verification_uri_complete": format!("{origin}/device?user_code=WDJB-MJHT"),
+                    "expires_in": 600,
+                    "interval": 5
+                })
+                .to_string(),
+            }
+        }
+    }
 
-    // Flag beats RUNEWARP_CLOUD (even when env points at an invalid/other origin).
-    let output = tokio::task::spawn_blocking(move || {
-        let output = run_cloud_login(
-            &server,
-            &["--cloud", &flag_origin],
-            Some("https://bad.env.invalid"),
+    struct TestManagementServer {
+        addr: SocketAddr,
+        ca_path: PathBuf,
+        _tempdir: TempDir,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        device_hits: Arc<AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestManagementServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl TestManagementServer {
+        async fn start(
+            host: &str,
+            provider: CryptoProvider,
+            build_behavior: impl FnOnce(u16) -> ServerBehavior,
+        ) -> TestResult<Self> {
+            let material = SelfSignedTlsMaterial::generate(host, provider)?;
+            let acceptor = material.acceptor;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let addr = listener.local_addr()?;
+            let behavior = Arc::new(build_behavior(addr.port()));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let device_hits = Arc::new(AtomicUsize::new(0));
+
+            let shared_requests = Arc::clone(&requests);
+            let shared_device_hits = Arc::clone(&device_hits);
+            let task = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let behavior = Arc::clone(&behavior);
+                    let requests = Arc::clone(&shared_requests);
+                    let device_hits = Arc::clone(&shared_device_hits);
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                        let service = service_fn(move |request: Request<Incoming>| {
+                            let behavior = Arc::clone(&behavior);
+                            let requests = Arc::clone(&requests);
+                            let device_hits = Arc::clone(&device_hits);
+                            async move {
+                                let method = request.method().to_string();
+                                let path = request.uri().path().to_owned();
+                                let content_type = request
+                                    .headers()
+                                    .get(header::CONTENT_TYPE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let body_bytes = request
+                                    .collect()
+                                    .await
+                                    .map(|collected| collected.to_bytes())
+                                    .unwrap_or_default();
+                                let body = String::from_utf8_lossy(&body_bytes).into_owned();
+                                requests.lock().unwrap().push(RecordedRequest {
+                                    method,
+                                    path: path.clone(),
+                                    content_type,
+                                    body,
+                                });
+
+                                let response = if path == "/.well-known/oauth-authorization-server"
+                                {
+                                    let mut builder =
+                                        Response::builder().status(behavior.metadata_status);
+                                    if let Some(location) = &behavior.metadata_location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            behavior.metadata_body.clone(),
+                                        )))
+                                        .unwrap()
+                                } else {
+                                    device_hits.fetch_add(1, Ordering::SeqCst);
+                                    let mut builder =
+                                        Response::builder().status(behavior.device_status);
+                                    if let Some(location) = &behavior.device_location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(behavior.device_body.clone())))
+                                        .unwrap()
+                                };
+
+                                Ok::<_, Infallible>(response)
+                            }
+                        });
+
+                        if is_h2 {
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(tls), service)
+                                .await;
+                        } else {
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(tls), service)
+                                .await;
+                        }
+                    });
+                }
+            });
+
+            Ok(Self {
+                addr,
+                ca_path: material.ca_path,
+                _tempdir: material._tempdir,
+                requests,
+                device_hits,
+                task,
+            })
+        }
+
+        fn device_hits(&self) -> usize {
+            self.device_hits.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn classical_provider() -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: vec![kx_group::X25519],
+            ..default_provider()
+        }
+    }
+
+    fn run_cloud_login(
+        server: &TestManagementServer,
+        args: &[&str],
+        env_cloud: Option<&str>,
+    ) -> std::process::Output {
+        let mut cmd = Command::cargo_bin("runewarp").unwrap();
+        cmd.args(["cloud", "login"])
+            .args(args)
+            .env_remove("RUNEWARP_CLOUD")
+            .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
+            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string());
+        if let Some(cloud) = env_cloud {
+            cmd.env("RUNEWARP_CLOUD", cloud);
+        }
+        cmd.output().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cloud_login_verifies_origin_and_starts_device_request_without_leaking_device_code()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let flag_origin = format!("{host}:{}", server.addr.port());
+
+        // Flag beats RUNEWARP_CLOUD (even when env points at an invalid/other origin).
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let output = run_cloud_login(
+                &server,
+                &["--cloud", &flag_origin],
+                Some("https://bad.env.invalid"),
+            );
+            (output, server)
+        })
+        .await?;
+
+        assert!(
+            !output.status.success(),
+            "cloud login must exit non-zero until polling and session storage land"
         );
-        (output, server)
-    })
-    .await?;
-    let (output, server) = output;
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
 
-    assert!(
-        !output.status.success(),
-        "cloud login must exit non-zero until polling and session storage land"
-    );
-    let stdout = String::from_utf8(output.stdout)?;
-    let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            !stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE),
+            "device_code leaked: stdout={stdout:?}, stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("not implemented yet"),
+            "expected incomplete-login boundary message, got stderr={stderr:?}"
+        );
 
-    assert!(
-        !stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE),
-        "device_code leaked: stdout={stdout:?}, stderr={stderr:?}"
-    );
-    assert!(
-        stderr.contains("not implemented yet"),
-        "expected incomplete-login boundary message, got stderr={stderr:?}"
-    );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "expected discovery + device request");
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/.well-known/oauth-authorization-server");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/oauth/device");
+        assert_eq!(
+            requests[1].content_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert_eq!(requests[1].body, "client_id=runewarp-cli");
+        assert!(!requests[1].body.contains("client_secret"));
 
-    let requests = server.requests();
-    assert_eq!(requests.len(), 2, "expected discovery + device request");
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].path, "/.well-known/oauth-authorization-server");
-    assert_eq!(requests[1].method, "POST");
-    assert_eq!(requests[1].path, "/oauth/device");
-    assert_eq!(
-        requests[1].content_type.as_deref(),
-        Some("application/x-www-form-urlencoded")
-    );
-    assert_eq!(requests[1].body, "client_id=runewarp-cli");
-    assert!(!requests[1].body.contains("client_secret"));
+        // Also works through RUNEWARP_CLOUD when --cloud is omitted.
+        let env_origin = format!("{host}:{}", server.addr.port());
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let output = run_cloud_login(&server, &[], Some(&env_origin));
+            (output, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("not implemented yet"), "{stderr}");
+        assert!(!stderr.contains(SECRET_DEVICE_CODE), "{stderr}");
+        assert_eq!(server.device_hits(), 2);
 
-    // Also works through RUNEWARP_CLOUD when --cloud is omitted.
-    let env_origin = format!("{host}:{}", server.addr.port());
-    let output = tokio::task::spawn_blocking(move || {
-        let output = run_cloud_login(&server, &[], Some(&env_origin));
-        (output, server)
-    })
-    .await?;
-    let (output, server) = output;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("not implemented yet"), "{stderr}");
-    assert!(!stderr.contains(SECRET_DEVICE_CODE), "{stderr}");
-    assert_eq!(server.device_hits(), 2);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn cloud_login_rejects_substitutions_and_redirects_before_sending_device_request()
--> TestResult {
-    struct Case {
-        name: &'static str,
-        host: &'static str,
-        mutate: fn(&mut ServerBehavior, u16),
+        Ok(())
     }
 
-    let cases = [
-        Case {
-            name: "mismatched issuer trailing slash",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                meta["issuer"] = json!(format!("https://cloud.example.test:{port}/"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "mismatched device_authorization_endpoint host",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                meta["device_authorization_endpoint"] =
-                    json!(format!("https://evil.example.test:{port}/oauth/device"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "mismatched token_endpoint port",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                let other_port = if port == 65535 { 65534 } else { port + 1 };
-                meta["token_endpoint"] = json!(format!(
-                    "https://cloud.example.test:{other_port}/oauth/token"
-                ));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "runewarp_control swap prod to staging",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                meta["runewarp_control"] = json!(format!("control.staging.example.test:{port}"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "runewarp_control swap staging to prod",
-            host: "cloud.staging.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                meta["runewarp_control"] = json!(format!("control.example.test:{port}"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "runewarp_control port swap",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                let other_port = if port == 65535 { 65534 } else { port + 1 };
-                meta["runewarp_control"] = json!(format!("control.example.test:{other_port}"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "runewarp_control arbitrary sibling host",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
-                meta["runewarp_control"] = json!(format!("api.example.test:{port}"));
-                behavior.metadata_body = meta.to_string();
-            },
-        },
-        Case {
-            name: "metadata 302 redirect refused",
-            host: "cloud.example.test",
-            mutate: |behavior, port| {
-                behavior.metadata_status = StatusCode::FOUND;
-                behavior.metadata_location =
-                    Some(format!("https://evil.example.test:{port}/metadata"));
-            },
-        },
-        Case {
-            name: "metadata body exceeds 64 KiB cap",
-            host: "cloud.example.test",
-            mutate: |behavior, _| {
-                behavior.metadata_body = "x".repeat(65 * 1024);
-            },
-        },
-    ];
+    #[tokio::test]
+    async fn cloud_login_rejects_substitutions_and_redirects_before_sending_device_request()
+    -> TestResult {
+        struct Case {
+            name: &'static str,
+            host: &'static str,
+            expected_stderr: &'static str,
+            mutate: fn(&mut ServerBehavior, u16),
+        }
 
-    for case in cases {
-        let control_host = format!(
-            "control.{}",
-            case.host.strip_prefix("cloud.").expect("cloud prefix")
-        );
-        let server = TestManagementServer::start(case.host, default_provider(), |port| {
-            let mut behavior = ServerBehavior::valid_for(case.host, &control_host, port);
-            (case.mutate)(&mut behavior, port);
+        let cases = [
+            Case {
+                name: "mismatched issuer trailing slash",
+                host: "cloud.example.test",
+                expected_stderr: "issuer does not match",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    meta["issuer"] = json!(format!("https://cloud.example.test:{port}/"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "mismatched device_authorization_endpoint host",
+                host: "cloud.example.test",
+                expected_stderr: "device_authorization_endpoint",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    meta["device_authorization_endpoint"] =
+                        json!(format!("https://evil.example.test:{port}/oauth/device"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "mismatched token_endpoint port",
+                host: "cloud.example.test",
+                expected_stderr: "token_endpoint",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    let other_port = if port == 65535 { 65534 } else { port + 1 };
+                    meta["token_endpoint"] = json!(format!(
+                        "https://cloud.example.test:{other_port}/oauth/token"
+                    ));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "runewarp_control swap prod to staging",
+                host: "cloud.example.test",
+                expected_stderr: "runewarp_control",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    meta["runewarp_control"] =
+                        json!(format!("control.staging.example.test:{port}"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "runewarp_control swap staging to prod",
+                host: "cloud.staging.example.test",
+                expected_stderr: "runewarp_control",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    meta["runewarp_control"] = json!(format!("control.example.test:{port}"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "runewarp_control port swap",
+                host: "cloud.example.test",
+                expected_stderr: "runewarp_control",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    let other_port = if port == 65535 { 65534 } else { port + 1 };
+                    meta["runewarp_control"] = json!(format!("control.example.test:{other_port}"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "runewarp_control arbitrary sibling host",
+                host: "cloud.example.test",
+                expected_stderr: "runewarp_control",
+                mutate: |behavior, port| {
+                    let mut meta: Value = serde_json::from_str(&behavior.metadata_body).unwrap();
+                    meta["runewarp_control"] = json!(format!("api.example.test:{port}"));
+                    behavior.metadata_body = meta.to_string();
+                },
+            },
+            Case {
+                name: "metadata 302 redirect refused",
+                host: "cloud.example.test",
+                expected_stderr: "redirects are refused",
+                mutate: |behavior, port| {
+                    behavior.metadata_status = StatusCode::FOUND;
+                    behavior.metadata_location =
+                        Some(format!("https://evil.example.test:{port}/metadata"));
+                },
+            },
+            Case {
+                name: "metadata body exceeds 64 KiB cap",
+                host: "cloud.example.test",
+                expected_stderr: "exceeded the 65536-byte limit",
+                mutate: |behavior, _| {
+                    behavior.metadata_body = "x".repeat(65 * 1024);
+                },
+            },
+        ];
+
+        for case in cases {
+            let control_host = format!(
+                "control.{}",
+                case.host.strip_prefix("cloud.").expect("cloud prefix")
+            );
+            let server = TestManagementServer::start(case.host, default_provider(), |port| {
+                let mut behavior = ServerBehavior::valid_for(case.host, &control_host, port);
+                (case.mutate)(&mut behavior, port);
+                behavior
+            })
+            .await?;
+            let origin = format!("{}:{}", case.host, server.addr.port());
+
+            let (output, server) = tokio::task::spawn_blocking(move || {
+                let output = run_cloud_login(&server, &["--cloud", &origin], None);
+                (output, server)
+            })
+            .await?;
+
+            assert!(!output.status.success(), "case `{}` must fail", case.name);
+            assert_eq!(
+                server.device_hits(),
+                0,
+                "case `{}` must reject metadata before calling device endpoint",
+                case.name
+            );
+            let stdout = String::from_utf8(output.stdout)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains(case.expected_stderr),
+                "case `{}` expected {:?} in stderr, got: {stderr}",
+                case.name,
+                case.expected_stderr
+            );
+            assert!(
+                !stderr.contains("not implemented yet"),
+                "case `{}` should fail validation, not reach incomplete-login boundary: {stderr}",
+                case.name
+            );
+            assert!(
+                !stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE),
+                "case `{}` leaked device_code",
+                case.name
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_rejects_device_redirect_substituted_uri_and_malformed_json_without_leaks()
+    -> TestResult {
+        let host = "cloud.example.test";
+
+        // 1. 307 redirect on device authorization endpoint
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.device_status = StatusCode::TEMPORARY_REDIRECT;
+            behavior.device_location =
+                Some(format!("https://evil.example.test:{port}/oauth/device"));
             behavior
         })
         .await?;
-        let origin = format!("{}:{}", case.host, server.addr.port());
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let output = run_cloud_login(&server, &["--cloud", &origin], None);
+            (output, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("redirects are refused"), "{stderr}");
+
+        // 2. Substituted verification_uri in device response
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            let mut device: Value = serde_json::from_str(&behavior.device_body).unwrap();
+            device["verification_uri"] = json!(format!("https://evil.example.test:{port}/device"));
+            behavior.device_body = device.to_string();
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let output = run_cloud_login(&server, &["--cloud", &origin], None);
+            (output, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("verification_uri"), "{stderr}");
+        assert!(!stdout.contains("evil.example.test") && !stderr.contains("evil.example.test"));
+        assert!(!stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE));
+
+        // 3. Malformed device JSON carrying a sentinel value must not leak it via Serde errors
+        let sentinel = "9876543210987654321";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.device_body =
+                format!(r#"{{"device_code":{sentinel},"user_code":"WDJB-MJHT"}}"#);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let output = run_cloud_login(&server, &["--cloud", &origin], None);
+            (output, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("invalid device authorization response JSON"),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains(sentinel) && !stderr.contains(sentinel),
+            "malformed device response sentinel leaked: stdout={stdout:?}, stderr={stderr:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_requires_tls13_with_x25519mlkem768_and_rejects_classical_only_peer()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, classical_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
 
         let (output, server) = tokio::task::spawn_blocking(move || {
             let output = run_cloud_login(&server, &["--cloud", &origin], None);
@@ -432,104 +602,52 @@ async fn cloud_login_rejects_substitutions_and_redirects_before_sending_device_r
         })
         .await?;
 
-        assert!(!output.status.success(), "case `{}` must fail", case.name);
-        assert_eq!(
-            server.device_hits(),
-            0,
-            "case `{}` must reject metadata before calling device endpoint",
-            case.name
+        assert!(
+            !output.status.success(),
+            "classical-only management server must be rejected"
         );
-        let stdout = String::from_utf8(output.stdout)?;
         let stderr = String::from_utf8(output.stderr)?;
         assert!(
-            !stderr.contains("not implemented yet"),
-            "case `{}` should fail validation, not reach incomplete-login boundary: {stderr}",
-            case.name
+            stderr.contains("TLS 1.3") && stderr.contains("X25519MLKEM768"),
+            "expected error naming TLS 1.3 and X25519MLKEM768, got: {stderr}"
         );
-        assert!(
-            !stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE),
-            "case `{}` leaked device_code",
-            case.name
-        );
+        assert_eq!(server.requests().len(), 0, "no HTTP request may be sent");
+
+        Ok(())
     }
-
-    Ok(())
 }
 
 #[tokio::test]
-async fn cloud_login_rejects_device_redirect_and_substituted_verification_uri() -> TestResult {
+async fn management_client_enforces_request_timeout_against_stalled_server() -> TestResult {
     let host = "cloud.example.test";
+    let material = SelfSignedTlsMaterial::generate(host, default_provider())?;
+    let acceptor = material.acceptor;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
 
-    // 1. 307 redirect on device authorization endpoint
-    let server = TestManagementServer::start(host, default_provider(), |port| {
-        let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
-        behavior.device_status = StatusCode::TEMPORARY_REDIRECT;
-        behavior.device_location = Some(format!("https://evil.example.test:{port}/oauth/device"));
-        behavior
-    })
-    .await?;
-    let origin = format!("{host}:{}", server.addr.port());
-    let (output, _server) = tokio::task::spawn_blocking(move || {
-        let output = run_cloud_login(&server, &["--cloud", &origin], None);
-        (output, server)
-    })
-    .await?;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("redirect"), "{stderr}");
+    let stalled = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await
+            && let Ok(_tls) = acceptor.accept(tcp).await
+        {
+            // Keep the TLS stream open without answering the HTTP request.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
 
-    // 2. Substituted verification_uri in device response
-    let server = TestManagementServer::start(host, default_provider(), |port| {
-        let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
-        let mut device: Value = serde_json::from_str(&behavior.device_body).unwrap();
-        device["verification_uri"] = json!(format!("https://evil.example.test:{port}/device"));
-        behavior.device_body = device.to_string();
-        behavior
-    })
-    .await?;
-    let origin = format!("{host}:{}", server.addr.port());
-    let (output, _server) = tokio::task::spawn_blocking(move || {
-        let output = run_cloud_login(&server, &["--cloud", &origin], None);
-        (output, server)
-    })
-    .await?;
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout)?;
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("verification_uri"), "{stderr}");
-    assert!(!stdout.contains("evil.example.test") && !stderr.contains("evil.example.test"));
-    assert!(!stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE));
+    let origin = ManagementOrigin::parse(&format!("{host}:{}", addr.port()))?;
+    let client = ManagementClient::new(ManagementClientConfig {
+        trust: ControlTrust::CaFile(material.ca_path),
+        connect_addr: Some(addr),
+        request_timeout: Duration::from_millis(150),
+        ..ManagementClientConfig::default()
+    });
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn cloud_login_requires_tls13_with_x25519mlkem768_and_rejects_classical_only_peer()
--> TestResult {
-    let host = "cloud.example.test";
-    let server = TestManagementServer::start(host, classical_provider(), |port| {
-        ServerBehavior::valid_for(host, "control.example.test", port)
-    })
-    .await?;
-    let origin = format!("{host}:{}", server.addr.port());
-
-    let (output, server) = tokio::task::spawn_blocking(move || {
-        let output = run_cloud_login(&server, &["--cloud", &origin], None);
-        (output, server)
-    })
-    .await?;
-
+    let err = client.discover_metadata(&origin).await.unwrap_err();
+    stalled.abort();
     assert!(
-        !output.status.success(),
-        "classical-only management server must be rejected"
+        matches!(err, ManagementClientError::Timeout),
+        "expected Timeout, got: {err}"
     );
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(
-        stderr.contains("TLS 1.3") && stderr.contains("X25519MLKEM768"),
-        "expected error naming TLS 1.3 and X25519MLKEM768, got: {stderr}"
-    );
-    assert_eq!(server.requests().len(), 0, "no HTTP request may be sent");
-
     Ok(())
 }
 
@@ -568,6 +686,50 @@ fn cloud_login_rejects_malformed_overrides_via_flag_and_env() {
     }
 }
 
+/// Spawns `runewarp run` with a valid config, waits until it emits a runtime startup log line
+/// (proving config preparation succeeded), terminates it, and returns collected stderr lines.
+fn spawn_run_until_started(
+    config_path: &std::path::Path,
+    expected_marker: &str,
+    configure_env: impl FnOnce(&mut std::process::Command),
+) -> TestResult<String> {
+    let bin = assert_cmd::cargo::cargo_bin("runewarp");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["run", "--config"])
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    configure_env(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut line = String::new();
+
+    while Instant::now() < deadline {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if collected.contains(expected_marker) {
+            break;
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        collected.contains(expected_marker),
+        "expected `{expected_marker}` in startup stderr, got:\n{collected}"
+    );
+    Ok(collected)
+}
+
 #[test]
 fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestResult {
     let tempdir = tempfile::tempdir()?;
@@ -576,13 +738,12 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
     let fingerprint = identity_key.endpoint_identity().to_string();
     std::fs::write(&identity_path, identity_key.to_pem())?;
 
-    // Bind and immediately drop a TCP/UDP port so `connect` gets a fast connection refusal
-    // after full config preparation and warning emission.
+    // Bind and drop a local port so Static/Control dials fail fast after full config preparation.
     let closed_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port();
 
-    // Valid Static config: resolves cleanly with RUNEWARP_CLOUD set and produces zero unknown warnings.
+    // Valid Static config
     let static_config = tempdir.path().join("static.toml");
     std::fs::write(
         &static_config,
@@ -600,12 +761,12 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
     )?;
     assert!(static_resolved.overrides.unknown_environment.is_empty());
 
-    // Valid independent Control config: resolves cleanly with RUNEWARP_CLOUD set.
+    // Valid independent Control config
     let control_config = tempdir.path().join("control.toml");
     std::fs::write(
         &control_config,
         format!(
-            "control = \"control.other.test:9443\"\nidentity-key = \"{}\"\n",
+            "control = \"localhost:{closed_port}\"\nidentity-key = \"{}\"\n",
             identity_path.display()
         ),
     )?;
@@ -618,7 +779,27 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
     )?;
     assert!(control_resolved.overrides.unknown_environment.is_empty());
 
-    // Real CLI binary: `runewarp connect` in Static mode with RUNEWARP_CLOUD set.
+    // Real CLI: `runewarp run` in Static mode starts cleanly with RUNEWARP_CLOUD exported.
+    let static_run_stderr = spawn_run_until_started(&static_config, "Endpoint is idle", |cmd| {
+        cmd.env("RUNEWARP_CLOUD", "cloud.example.test:8443");
+    })?;
+    assert!(
+        !static_run_stderr.contains("RUNEWARP_CLOUD")
+            && !static_run_stderr.contains("unknown environment"),
+        "Static runewarp run must ignore RUNEWARP_CLOUD:\n{static_run_stderr}"
+    );
+
+    // Real CLI: `runewarp run` with independent Control starts cleanly with RUNEWARP_CLOUD exported.
+    let control_run_stderr = spawn_run_until_started(&control_config, "Endpoint is idle", |cmd| {
+        cmd.env("RUNEWARP_CLOUD", "cloud.example.test:8443");
+    })?;
+    assert!(
+        !control_run_stderr.contains("RUNEWARP_CLOUD")
+            && !control_run_stderr.contains("unknown environment"),
+        "Control runewarp run must ignore RUNEWARP_CLOUD:\n{control_run_stderr}"
+    );
+
+    // Real CLI: `runewarp connect` in Static mode with valid target & RUNEWARP_CLOUD exported.
     let connect_out = Command::cargo_bin("runewarp")?
         .args(["connect", "--config"])
         .arg(&static_config)
@@ -629,28 +810,7 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
     assert!(
         !connect_stderr.contains("RUNEWARP_CLOUD")
             && !connect_stderr.contains("unknown environment"),
-        "runewarp connect must ignore RUNEWARP_CLOUD: {connect_stderr}"
-    );
-
-    // Real CLI binary: `runewarp run` with an invalid relay after env load, verifying no UTF-8
-    // error or unknown-variable warning for RUNEWARP_CLOUD (including non-UTF-8 on Unix).
-    let bad_static = tempdir.path().join("bad-static.toml");
-    std::fs::write(
-        &bad_static,
-        format!(
-            "relays = [\"127.0.0.1\"]\nidentity-key = \"{}\"\n",
-            identity_path.display()
-        ),
-    )?;
-    let run_out = Command::cargo_bin("runewarp")?
-        .args(["run", "--config"])
-        .arg(&bad_static)
-        .env("RUNEWARP_CLOUD", "cloud.example.test:8443")
-        .output()?;
-    let run_stderr = String::from_utf8(run_out.stderr)?;
-    assert!(
-        !run_stderr.contains("RUNEWARP_CLOUD"),
-        "runewarp run must ignore RUNEWARP_CLOUD: {run_stderr}"
+        "runewarp connect must ignore RUNEWARP_CLOUD:\n{connect_stderr}"
     );
 
     #[cfg(unix)]
@@ -659,27 +819,35 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
         use std::os::unix::ffi::OsStringExt;
 
         let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
-        let out = Command::cargo_bin("runewarp")?
-            .args(["run", "--config"])
-            .arg(&bad_static)
-            .env("RUNEWARP_CLOUD", &non_utf8)
-            .output()?;
-        let stderr = String::from_utf8(out.stderr)?;
+
+        let static_non_utf8 = spawn_run_until_started(&static_config, "Endpoint is idle", |cmd| {
+            cmd.env("RUNEWARP_CLOUD", &non_utf8);
+        })?;
         assert!(
-            !stderr.contains("RUNEWARP_CLOUD") && !stderr.contains("UTF-8"),
-            "runewarp run must skip RUNEWARP_CLOUD before UTF-8 decoding: {stderr}"
+            !static_non_utf8.contains("RUNEWARP_CLOUD") && !static_non_utf8.contains("UTF-8"),
+            "Static runewarp run must skip non-UTF-8 RUNEWARP_CLOUD:\n{static_non_utf8}"
         );
 
-        let out = Command::cargo_bin("runewarp")?
+        let control_non_utf8 =
+            spawn_run_until_started(&control_config, "Endpoint is idle", |cmd| {
+                cmd.env("RUNEWARP_CLOUD", &non_utf8);
+            })?;
+        assert!(
+            !control_non_utf8.contains("RUNEWARP_CLOUD") && !control_non_utf8.contains("UTF-8"),
+            "Control runewarp run must skip non-UTF-8 RUNEWARP_CLOUD:\n{control_non_utf8}"
+        );
+
+        let connect_non_utf8 = Command::cargo_bin("runewarp")?
             .args(["connect", "--config"])
-            .arg(&control_config)
-            .arg("not-a-valid-target")
+            .arg(&static_config)
+            .arg(format!("{fingerprint}/ssh"))
             .env("RUNEWARP_CLOUD", &non_utf8)
             .output()?;
-        let stderr = String::from_utf8(out.stderr)?;
+        let connect_non_utf8_stderr = String::from_utf8(connect_non_utf8.stderr)?;
         assert!(
-            !stderr.contains("RUNEWARP_CLOUD") && !stderr.contains("UTF-8"),
-            "runewarp connect must skip RUNEWARP_CLOUD before UTF-8 decoding: {stderr}"
+            !connect_non_utf8_stderr.contains("RUNEWARP_CLOUD")
+                && !connect_non_utf8_stderr.contains("UTF-8"),
+            "runewarp connect must skip non-UTF-8 RUNEWARP_CLOUD:\n{connect_non_utf8_stderr}"
         );
     }
 

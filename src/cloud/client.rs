@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::device::{
-    DeviceAuthorizationValidationError, VerifiedDeviceAuthorization,
+    DeviceAuthorizationValidationError, SensitiveBytes, VerifiedDeviceAuthorization,
     encode_device_authorization_request_body, parse_and_verify_device_authorization,
 };
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
@@ -94,10 +94,11 @@ impl ManagementClient {
             path_and_query.push_str(query);
         }
         let form_body = encode_device_authorization_request_body();
-        let body = self
-            .send_https_request(origin, Method::POST, &path_and_query, Some(form_body))
-            .await?;
-        parse_and_verify_device_authorization(&body, origin)
+        let body = SensitiveBytes::new(
+            self.send_https_request(origin, Method::POST, &path_and_query, Some(form_body))
+                .await?,
+        );
+        parse_and_verify_device_authorization(body.as_slice(), origin)
             .map_err(ManagementClientError::DeviceAuthorization)
     }
 

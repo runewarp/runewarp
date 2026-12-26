@@ -88,7 +88,7 @@ Examples:
 Each flag beats its RUNEWARP_RELAY_* variable, which beats the key in relay.toml.";
 
 const RUN_HEADER: &str = "Runewarp Endpoint";
-const CLOUD_HEADER: &str = "Runewarp Cloud";
+const CLOUD_HEADER: &str = "Managed Runewarp";
 const IDENTITY_HEADER: &str = "Runewarp Endpoint Identity";
 const RELAY_HEADER: &str = "Runewarp Relay";
 const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";

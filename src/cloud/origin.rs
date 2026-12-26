@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -129,6 +130,27 @@ impl ManagementOrigin {
         Ok(Self::default())
     }
 
+    /// Resolves the management origin from an optional `--cloud` flag and an optional raw
+    /// `RUNEWARP_CLOUD` OS value. When `--cloud` is set, the environment value is ignored and
+    /// never UTF-8 decoded.
+    pub fn resolve_os(
+        flag: Option<&str>,
+        env: Option<OsString>,
+    ) -> Result<Self, ManagementOriginResolveError> {
+        if let Some(flag_value) = flag {
+            return Self::parse(flag_value).map_err(ManagementOriginResolveError::InvalidFlag);
+        }
+        if let Some(raw_env) = env {
+            let value = raw_env
+                .into_string()
+                .map_err(|_| ManagementOriginResolveError::NonUtf8Env)?;
+            if !value.is_empty() {
+                return Self::parse(&value).map_err(ManagementOriginResolveError::InvalidEnv);
+            }
+        }
+        Ok(Self::default())
+    }
+
     /// Normalized lowercase DNS hostname without any trailing dot.
     pub fn host(&self) -> &str {
         &self.host
@@ -245,6 +267,38 @@ impl fmt::Display for ManagementOriginError {
 
 impl std::error::Error for ManagementOriginError {}
 
+/// Error resolving a [`ManagementOrigin`] from `--cloud` and `RUNEWARP_CLOUD`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManagementOriginResolveError {
+    InvalidFlag(ManagementOriginError),
+    InvalidEnv(ManagementOriginError),
+    NonUtf8Env,
+}
+
+impl fmt::Display for ManagementOriginResolveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFlag(error) => write!(formatter, "invalid --cloud value: {error}"),
+            Self::InvalidEnv(error) => {
+                write!(formatter, "invalid {RUNEWARP_CLOUD_ENV} value: {error}")
+            }
+            Self::NonUtf8Env => write!(
+                formatter,
+                "environment variable {RUNEWARP_CLOUD_ENV} is not valid UTF-8"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ManagementOriginResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidFlag(error) | Self::InvalidEnv(error) => Some(error),
+            Self::NonUtf8Env => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -309,6 +363,23 @@ mod tests {
 
         let empty_flag = ManagementOrigin::resolve(Some(""), Some("cloud.env.test")).unwrap_err();
         assert_eq!(empty_flag, ManagementOriginError::Empty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_os_prefers_flag_over_non_utf8_env_and_rejects_non_utf8_env_alone() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_env = OsString::from_vec(vec![0xff, 0xfe]);
+        let resolved =
+            ManagementOrigin::resolve_os(Some("cloud.flag.test:8443"), Some(bad_env.clone()))
+                .unwrap();
+        assert_eq!(resolved.authority(), "cloud.flag.test:8443");
+
+        let err = ManagementOrigin::resolve_os(None, Some(bad_env)).unwrap_err();
+        assert_eq!(err, super::ManagementOriginResolveError::NonUtf8Env);
+        assert!(err.to_string().contains("RUNEWARP_CLOUD"));
     }
 
     #[test]

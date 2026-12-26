@@ -121,25 +121,41 @@ pub(crate) fn validate_origin_https_url(
         });
     }
 
-    // Check raw authority for `@` so empty userinfo like `https://@host/path` is rejected.
-    if let Some(after_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
-        let authority = after_scheme
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        if authority.contains('@') {
-            return Err(MetadataValidationError::InvalidUrl {
-                field,
-                reason: "URL must not contain userinfo",
-            });
-        }
-        let raw_host = authority.split(':').next().unwrap_or_default();
-        if raw_host.ends_with("..") {
-            return Err(MetadataValidationError::InvalidUrl {
-                field,
-                reason: "URL host must not end with multiple dots",
-            });
-        }
+    // Validate raw scheme and authority before `Url::parse` so WHATWG normalization cannot
+    // rewrite forms like `https:///@host/path` or `https://\@host/path`.
+    let Some(after_scheme) = raw.strip_prefix("https://") else {
+        return Err(MetadataValidationError::InvalidUrl {
+            field,
+            reason: "URL must start with https://",
+        });
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') || after_scheme.starts_with('\\') {
+        return Err(MetadataValidationError::InvalidUrl {
+            field,
+            reason: "URL must have a non-empty host authority immediately after https://",
+        });
+    }
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return Err(MetadataValidationError::InvalidUrl {
+            field,
+            reason: "URL authority must not contain userinfo, backslashes, or IPv6 literals",
+        });
+    }
+    let raw_host = authority.split(':').next().unwrap_or_default();
+    if raw_host.ends_with("..") {
+        return Err(MetadataValidationError::InvalidUrl {
+            field,
+            reason: "URL host must not end with multiple dots",
+        });
     }
 
     let url = Url::parse(raw).map_err(|_| MetadataValidationError::InvalidUrl {
@@ -283,6 +299,8 @@ mod tests {
             "https://cloud.example.test?a=1",
             "https://cloud.example.test#frag",
             "https://user@cloud.example.test",
+            "https:///@cloud.example.test",
+            "https://\\@cloud.example.test",
             "http://cloud.example.test",
             "https://evil.example.test",
         ] {
@@ -314,6 +332,9 @@ mod tests {
             "https://127.0.0.1:8443/oauth/device",
             "https://user@cloud.example.test:8443/oauth/device",
             "https://@cloud.example.test:8443/oauth/device",
+            "https:///@cloud.example.test:8443/oauth/device",
+            "https://\\@cloud.example.test:8443/oauth/device",
+            "https://cloud.example.test:8443\\@evil.example.test/oauth/device",
             "https://cloud.example.test:8443/oauth/device#frag",
             "https://cloud.example.test:8443/oauth/device#",
             " https://cloud.example.test:8443/oauth/device",

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use super::metadata::{MetadataValidationError, validate_origin_https_url};
@@ -13,14 +13,51 @@ pub const DEFAULT_DEVICE_POLL_INTERVAL_SECS: u64 = 5;
 /// Public OAuth client identifier for the native Runewarp CLI.
 pub const CLI_OAUTH_CLIENT_ID: &str = "runewarp-cli";
 
+/// Raw response bytes that may carry sensitive fields such as `device_code`.
+///
+/// Redacted in `Debug` and zeroed on drop (best-effort safe Rust zeroization).
+pub(crate) struct SensitiveBytes(Vec<u8>);
+
+impl SensitiveBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SensitiveBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SensitiveBytes([redacted])")
+    }
+}
+
+impl Drop for SensitiveBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
 /// Private RFC 8628 `device_code`.
 ///
 /// Redacted in `Debug`, never implements `Display`, and zeroes its buffer on drop.
 pub struct DeviceCode(Vec<u8>);
 
 impl DeviceCode {
-    fn new(value: String) -> Self {
-        Self(value.into_bytes())
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|value| Self(value.into_bytes()))
     }
 }
 
@@ -50,7 +87,7 @@ pub struct VerifiedDeviceAuthorization {
 
 #[derive(Deserialize)]
 struct RawDeviceAuthorizationResponse {
-    device_code: String,
+    device_code: DeviceCode,
     user_code: String,
     verification_uri: String,
     verification_uri_complete: Option<String>,
@@ -60,7 +97,7 @@ struct RawDeviceAuthorizationResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceAuthorizationValidationError {
-    InvalidJson(String),
+    InvalidJson,
     EmptyField(&'static str),
     InvalidUserCode,
     InvalidDuration(&'static str),
@@ -73,12 +110,7 @@ pub enum DeviceAuthorizationValidationError {
 impl fmt::Display for DeviceAuthorizationValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidJson(error) => {
-                write!(
-                    formatter,
-                    "invalid device authorization response JSON: {error}"
-                )
-            }
+            Self::InvalidJson => formatter.write_str("invalid device authorization response JSON"),
             Self::EmptyField(field) => {
                 write!(
                     formatter,
@@ -115,7 +147,7 @@ pub fn parse_and_verify_device_authorization(
     origin: &ManagementOrigin,
 ) -> Result<VerifiedDeviceAuthorization, DeviceAuthorizationValidationError> {
     let raw: RawDeviceAuthorizationResponse = serde_json::from_slice(body)
-        .map_err(|error| DeviceAuthorizationValidationError::InvalidJson(error.to_string()))?;
+        .map_err(|_| DeviceAuthorizationValidationError::InvalidJson)?;
 
     if raw.device_code.is_empty() {
         return Err(DeviceAuthorizationValidationError::EmptyField(
@@ -152,7 +184,7 @@ pub fn parse_and_verify_device_authorization(
     };
 
     Ok(VerifiedDeviceAuthorization {
-        device_code: DeviceCode::new(raw.device_code),
+        device_code: raw.device_code,
         user_code: raw.user_code,
         verification_uri,
         verification_uri_complete,
@@ -233,6 +265,9 @@ mod tests {
             "https://evil.example.test:8443/device",
             "https://127.0.0.1:8443/device",
             "https://user@cloud.example.test:8443/device",
+            "https:///@cloud.example.test:8443/device",
+            "https://\\@cloud.example.test:8443/device",
+            "https://cloud.example.test:8443\\@evil.example.test/device",
             "https://cloud.example.test:8443/device#frag",
         ] {
             let body = serde_json::to_vec(&json!({
@@ -313,5 +348,10 @@ mod tests {
             parse_and_verify_device_authorization(&zero_interval, &origin).unwrap_err(),
             DeviceAuthorizationValidationError::InvalidDuration("interval")
         );
+
+        let wrong_type = br#"{"device_code":987654321098765,"user_code":"ABCD-1234"}"#;
+        let err = parse_and_verify_device_authorization(wrong_type, &origin).unwrap_err();
+        assert_eq!(err, DeviceAuthorizationValidationError::InvalidJson);
+        assert!(!err.to_string().contains("987654321098765"));
     }
 }

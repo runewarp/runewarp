@@ -16,5 +16,5 @@ pub use device::{
 pub use metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 pub use origin::{
     DEFAULT_MANAGEMENT_HOST, DEFAULT_MANAGEMENT_PORT, ManagementOrigin, ManagementOriginError,
-    RUNEWARP_CLOUD_ENV,
+    ManagementOriginResolveError, RUNEWARP_CLOUD_ENV,
 };

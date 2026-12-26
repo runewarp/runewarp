@@ -307,7 +307,7 @@ where
     let start = now();
     let deadline = start + options.scale_seconds(expires_in_secs);
     let mut interval_secs = initial_interval_secs.max(1);
-    let mut transient_backoff_secs: Option<u64> = None;
+    let mut transient_extra_secs: Option<u64> = None;
 
     tokio::pin!(cancel);
 
@@ -317,7 +317,7 @@ where
             return Err(TokenPollError::ExpiredToken);
         }
 
-        let wait_secs = transient_backoff_secs.unwrap_or(interval_secs);
+        let wait_secs = interval_secs.saturating_add(transient_extra_secs.unwrap_or(0));
         let wait_duration = options.scale_seconds(wait_secs);
         let remaining = deadline.saturating_duration_since(current);
         if wait_duration >= remaining {
@@ -362,23 +362,22 @@ where
         match outcome {
             Ok(DeviceTokenPollOutcome::Authorized(token)) => return Ok(token),
             Ok(DeviceTokenPollOutcome::AuthorizationPending) => {
-                transient_backoff_secs = None;
+                transient_extra_secs = None;
             }
             Ok(DeviceTokenPollOutcome::SlowDown) => {
-                transient_backoff_secs = None;
+                transient_extra_secs = None;
                 interval_secs = interval_secs.saturating_add(SLOW_DOWN_INCREMENT_SECS);
             }
             Err(ManagementClientError::TokenPoll(terminal)) => return Err(terminal),
             Err(client_error) if TokenPollError::is_transient_client_error(&client_error) => {
                 // RFC 8628 §3.5: reduce polling frequency immediately on the first timeout or
-                // transient transport failure, bounded by MAX_TRANSIENT_BACKOFF_SECS while still
-                // respecting the server's minimum interval.
-                let cap = MAX_TRANSIENT_BACKOFF_SECS.max(interval_secs);
-                let next_backoff = match transient_backoff_secs {
-                    None => interval_secs.saturating_mul(2).min(cap),
-                    Some(prev) => prev.saturating_mul(2).min(cap),
+                // transient transport failure by adding bounded extra delay above `interval_secs`
+                // (even when `interval_secs` is already >= MAX_TRANSIENT_BACKOFF_SECS).
+                let next_extra = match transient_extra_secs {
+                    None => SLOW_DOWN_INCREMENT_SECS,
+                    Some(prev) => prev.saturating_mul(2).min(MAX_TRANSIENT_BACKOFF_SECS),
                 };
-                transient_backoff_secs = Some(next_backoff.max(interval_secs));
+                transient_extra_secs = Some(next_extra);
             }
             Err(terminal_client_error) => {
                 return Err(TokenPollError::Transport(Box::new(terminal_client_error)));
@@ -595,10 +594,67 @@ mod tests {
                 Duration::from_secs(5),  // initial interval
                 Duration::from_secs(5),  // after authorization_pending
                 Duration::from_secs(10), // after slow_down (+5s)
-                Duration::from_secs(20), // after 1st Timeout (immediately increased above 10s)
-                Duration::from_secs(30), // after 2nd Timeout (clamped to 30s)
-                Duration::from_secs(30), // after 3rd Timeout (stays clamped at 30s)
+                Duration::from_secs(15), // after 1st Timeout (+5s above 10s interval)
+                Duration::from_secs(20), // after 2nd Timeout (+10s)
+                Duration::from_secs(30), // after 3rd Timeout (+20s)
                 Duration::from_secs(10), // reset to interval (10s) after authorization_pending
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn increases_delay_on_first_timeout_even_when_interval_is_30s_or_more() {
+        let now_cell = Rc::new(RefCell::new(Instant::now()));
+        let sleeps = Rc::new(RefCell::new(Vec::<Duration>::new()));
+        let responses = Rc::new(RefCell::new(VecDeque::from([
+            Err(ManagementClientError::Timeout),
+            Err(ManagementClientError::Timeout),
+            Err(ManagementClientError::Timeout),
+            Err(ManagementClientError::Timeout),
+            Err(ManagementClientError::Timeout),
+            Ok(DeviceTokenPollOutcome::Authorized(
+                parse_token_response(br#"{"access_token":"tok_slow","token_type":"Bearer"}"#)
+                    .unwrap(),
+            )),
+        ])));
+
+        let now_ref = Rc::clone(&now_cell);
+        let sleep_now_ref = Rc::clone(&now_cell);
+        let sleeps_ref = Rc::clone(&sleeps);
+        let responses_ref = Rc::clone(&responses);
+
+        let token = poll_device_token_with(
+            30,
+            600,
+            DevicePollOptions::default(),
+            move || {
+                let next = responses_ref.borrow_mut().pop_front().unwrap();
+                async move { next }
+            },
+            move || *now_ref.borrow(),
+            move |duration| {
+                let sleeps_inner = Rc::clone(&sleeps_ref);
+                let sleep_now = Rc::clone(&sleep_now_ref);
+                async move {
+                    sleeps_inner.borrow_mut().push(duration);
+                    *sleep_now.borrow_mut() += duration;
+                }
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.access_token.expose_secret(), "tok_slow");
+        assert_eq!(
+            *sleeps.borrow(),
+            vec![
+                Duration::from_secs(30), // initial 30s interval
+                Duration::from_secs(35), // 1st Timeout (+5s)
+                Duration::from_secs(40), // 2nd Timeout (+10s)
+                Duration::from_secs(50), // 3rd Timeout (+20s)
+                Duration::from_secs(60), // 4th Timeout (+30s cap)
+                Duration::from_secs(60), // 5th Timeout (stays capped at +30s)
             ]
         );
     }

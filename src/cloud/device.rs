@@ -208,8 +208,40 @@ pub(crate) fn encode_device_authorization_request_body() -> SensitiveBytes {
     )
 }
 
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn contains_device_code_in_url(raw: &str, parsed: &Url, device_code: &str) -> bool {
-    if raw.contains(device_code) || parsed.as_str().contains(device_code) {
+    if raw.contains(device_code)
+        || parsed.as_str().contains(device_code)
+        || percent_decode_lossy(parsed.path()).contains(device_code)
+        || percent_decode_lossy(raw).contains(device_code)
+    {
         return true;
     }
     parsed
@@ -497,5 +529,34 @@ mod tests {
         let err = parse_and_verify_device_authorization(wrong_type, &origin).unwrap_err();
         assert_eq!(err, DeviceAuthorizationValidationError::InvalidJson);
         assert!(!err.to_string().contains("987654321098765"));
+    }
+
+    #[test]
+    fn rejects_percent_encoded_device_code_in_verification_url_paths() {
+        let origin = origin("cloud.example.test");
+        let encoded_uri = serde_json::to_vec(&json!({
+            "device_code": "secret123",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://cloud.example.test/device/%73ecret123",
+            "expires_in": 600
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_verify_device_authorization(&encoded_uri, &origin).unwrap_err(),
+            DeviceAuthorizationValidationError::SecretReflected("verification_uri")
+        );
+
+        let encoded_complete = serde_json::to_vec(&json!({
+            "device_code": "secret123",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://cloud.example.test/device",
+            "verification_uri_complete": "https://cloud.example.test/device/%73ecret123?user_code=ABCD-1234",
+            "expires_in": 600
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_verify_device_authorization(&encoded_complete, &origin).unwrap_err(),
+            DeviceAuthorizationValidationError::SecretReflected("verification_uri_complete")
+        );
     }
 }

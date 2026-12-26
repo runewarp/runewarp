@@ -722,7 +722,7 @@ fn open_protected_lock_file_unix(
                 match openat(
                     dir_file,
                     lock_name,
-                    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
                     Mode::empty(),
                 ) {
                     Ok(fd) => {
@@ -778,7 +778,7 @@ fn open_existing_protected_file_unix(
     match openat(
         dir_file,
         filename,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => {
@@ -1561,5 +1561,55 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("runewarp-tmp"))
             .count();
         assert_eq!(temps, 0, "leftover temp files found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_fifo_at_session_and_lock_paths_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("management"));
+        let origin = origin("cloud.example.test");
+        fs::create_dir_all(store.root()).unwrap();
+        fs::set_permissions(store.root(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let session_path = store.session_path(&origin);
+        let mkfifo_status = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&session_path)
+            .status()
+            .unwrap();
+        assert!(mkfifo_status.success(), "mkfifo for session path failed");
+
+        assert!(matches!(
+            store.load(&origin).unwrap_err(),
+            SessionStoreError::NotARegularFile { .. }
+        ));
+        assert!(matches!(
+            store
+                .save(&origin, &make_session(&origin, "rw_tok_fifo"))
+                .unwrap_err(),
+            SessionStoreError::NotARegularFile { .. }
+        ));
+        assert!(matches!(
+            store.delete(&origin).unwrap_err(),
+            SessionStoreError::NotARegularFile { .. }
+        ));
+        fs::remove_file(&session_path).unwrap();
+
+        let lock_path = store.lock_path(&origin);
+        let _ = fs::remove_file(&lock_path);
+        let mkfifo_lock = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&lock_path)
+            .status()
+            .unwrap();
+        assert!(mkfifo_lock.success(), "mkfifo for lock path failed");
+
+        assert!(matches!(
+            store.lock_origin(&origin).unwrap_err(),
+            SessionStoreError::NotARegularFile { .. }
+        ));
     }
 }

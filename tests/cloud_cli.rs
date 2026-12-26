@@ -1045,38 +1045,79 @@ mod cli_fixture_tests {
 
         let (status, stderr) = tokio::task::spawn_blocking(
             move || -> TestResult<(std::process::ExitStatus, String)> {
-                let mut child = std::process::Command::new(bin)
-                    .args(["cloud", "login", "--cloud", &origin_str])
-                    .env_remove("RUNEWARP_CLOUD")
-                    .env("XDG_STATE_HOME", &state_path)
-                    .env("RUNEWARP_TEST_CLOUD_CA_FILE", &ca_path)
-                    .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", &addr)
-                    .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
+                let mut child = ChildGuard(
+                    std::process::Command::new(bin)
+                        .args(["cloud", "login", "--cloud", &origin_str])
+                        .env_remove("RUNEWARP_CLOUD")
+                        .env("XDG_STATE_HOME", &state_path)
+                        .env("RUNEWARP_TEST_CLOUD_CA_FILE", &ca_path)
+                        .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", &addr)
+                        .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()?,
+                );
+                let child_stderr = child.0.stderr.take().expect("piped stderr");
+                let stderr_thread = std::thread::spawn(move || {
+                    let mut collected = String::new();
+                    let mut reader = BufReader::new(child_stderr);
+                    let mut line = String::new();
+                    while let Ok(read) = reader.read_line(&mut line) {
+                        if read == 0 {
+                            break;
+                        }
+                        collected.push_str(&line);
+                        line.clear();
+                    }
+                    collected
+                });
 
-                // Wait until the child has completed the token poll and reached lock acquisition.
+                // Wait until the child has received the token response and is waiting on the held
+                // origin lock (confirming it is still running after the token response was served).
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while server_ref.token_hits() == 0 {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
                         return Err("timed out waiting for token poll".into());
+                    }
+                    if let Some(early) = child.0.try_wait()? {
+                        return Err(format!("child exited before token poll: {early}").into());
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(
+                    child.0.try_wait()?.is_none(),
+                    "child must still be waiting on the held origin lock before SIGTERM"
+                );
 
-                let pid = child.id().to_string();
+                let pid = child.0.id().to_string();
                 let kill_status = std::process::Command::new("kill")
                     .args(["-TERM", &pid])
                     .status()?;
                 assert!(kill_status.success(), "kill -TERM failed");
 
-                let output = child.wait_with_output()?;
-                let stderr = String::from_utf8(output.stderr)?;
-                Ok((output.status, stderr))
+                // Bounded wait so a cancellation regression cannot hang indefinitely while the
+                // parent holds `held_lock`.
+                let exit_deadline = Instant::now() + Duration::from_secs(5);
+                let exit_status = loop {
+                    if let Some(status) = child.0.try_wait()? {
+                        break status;
+                    }
+                    if Instant::now() >= exit_deadline {
+                        drop(child);
+                        let stderr = stderr_thread.join().unwrap_or_default();
+                        return Err(format!(
+                            "timed out waiting for child to cancel while lock was held; stderr:\n{stderr}"
+                        )
+                        .into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+
+                drop(child);
+                let stderr = stderr_thread.join().unwrap_or_default();
+                Ok((exit_status, stderr))
             },
         )
         .await??;

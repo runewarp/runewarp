@@ -184,6 +184,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | Relay transport keys | `$XDG_DATA_HOME/runewarp/relay-transport.key` or `~/.local/share/runewarp/relay-transport.key` |
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
 | ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
+| Management sessions (`runewarp cloud`) | `$XDG_STATE_HOME/runewarp/management/` or `~/.local/state/runewarp/management/` |
 
 Every Relay creates `relay-transport.key` on first start and reads it on later ones, in Static and Managed mode. No setting moves it. The Relay refuses to start when the file can't be read, parsed or created, so its data directory must be writable on first start. Never copy the file to another Relay instance, and give each Relay on one host its own `XDG_DATA_HOME`. See [Relay transport keys](security.md#relay-transport-keys).
 

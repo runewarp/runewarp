@@ -23,6 +23,10 @@ impl SensitiveBytes {
         Self(Vec::new())
     }
 
+    pub(crate) fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -55,6 +59,15 @@ impl Drop for SensitiveBytes {
 pub struct DeviceCode(Vec<u8>);
 
 impl DeviceCode {
+    #[cfg(test)]
+    pub(crate) fn from_test_str(value: &str) -> Self {
+        Self(value.as_bytes().to_vec())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

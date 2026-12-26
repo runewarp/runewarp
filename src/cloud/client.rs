@@ -1,7 +1,8 @@
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
@@ -14,11 +15,16 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::device::{
-    DeviceAuthorizationValidationError, SensitiveBytes, VerifiedDeviceAuthorization,
+    DeviceAuthorizationValidationError, DeviceCode, SensitiveBytes, VerifiedDeviceAuthorization,
     encode_device_authorization_request_body, parse_and_verify_device_authorization,
 };
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
+use super::token::{
+    DevicePollOptions, DeviceTokenPollOutcome, TokenPollError, VerifiedTokenResponse,
+    encode_device_token_request_body, parse_token_error_response, parse_token_response,
+    poll_device_token_with,
+};
 use crate::ControlTrust;
 use crate::tls_material::load_certificate_chain;
 
@@ -111,6 +117,57 @@ impl ManagementClient {
         Ok((metadata, device))
     }
 
+    /// Sends one RFC 8628 token polling request (`POST` to the verified `token_endpoint`).
+    pub async fn poll_device_token_once(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        device_code: &DeviceCode,
+    ) -> Result<DeviceTokenPollOutcome, ManagementClientError> {
+        let mut path_and_query = metadata.token_endpoint.path().to_owned();
+        if let Some(query) = metadata.token_endpoint.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(query);
+        }
+        let form_body = encode_device_token_request_body(device_code);
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::POST, &path_and_query, Some(form_body))
+            .await?;
+        match status {
+            StatusCode::OK => parse_token_response(body.as_slice())
+                .map(DeviceTokenPollOutcome::Authorized)
+                .map_err(ManagementClientError::TokenPoll),
+            StatusCode::BAD_REQUEST => parse_token_error_response(body.as_slice())
+                .map_err(ManagementClientError::TokenPoll),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Polls the verified `token_endpoint` until authorization succeeds, fails terminally,
+    /// expires, or `cancel` resolves.
+    pub async fn poll_device_token<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        device: &VerifiedDeviceAuthorization,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<VerifiedTokenResponse, TokenPollError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        poll_device_token_with(
+            device.interval,
+            device.expires_in,
+            options,
+            || self.poll_device_token_once(origin, metadata, &device.device_code),
+            Instant::now,
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
     async fn send_https_request(
         &self,
         origin: &ManagementOrigin,
@@ -118,6 +175,22 @@ impl ManagementClient {
         path_and_query: &str,
         form_body: Option<String>,
     ) -> Result<SensitiveBytes, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, method, path_and_query, form_body)
+            .await?;
+        if status != StatusCode::OK {
+            return Err(ManagementClientError::UnexpectedStatus { status });
+        }
+        Ok(body)
+    }
+
+    async fn send_https_request_with_status(
+        &self,
+        origin: &ManagementOrigin,
+        method: Method,
+        path_and_query: &str,
+        form_body: Option<String>,
+    ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
         let max_bytes = self.config.max_response_bytes;
@@ -242,13 +315,10 @@ fn build_request(
 async fn read_checked_response(
     response: http::Response<Incoming>,
     max_bytes: usize,
-) -> Result<SensitiveBytes, ManagementClientError> {
+) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
     let status = response.status();
     if status.is_redirection() {
         return Err(ManagementClientError::RedirectNotAllowed { status });
-    }
-    if status != StatusCode::OK {
-        return Err(ManagementClientError::UnexpectedStatus { status });
     }
 
     let mut body = response.into_body();
@@ -262,7 +332,7 @@ async fn read_checked_response(
             bytes.extend_from_slice(chunk);
         }
     }
-    Ok(bytes)
+    Ok((status, bytes))
 }
 
 fn build_management_tls_config(
@@ -334,6 +404,7 @@ pub enum ManagementClientError {
     ResponseTooLarge { limit: usize },
     Metadata(MetadataValidationError),
     DeviceAuthorization(DeviceAuthorizationValidationError),
+    TokenPoll(TokenPollError),
 }
 
 impl fmt::Display for ManagementClientError {
@@ -370,6 +441,7 @@ impl fmt::Display for ManagementClientError {
             ),
             Self::Metadata(error) => write!(formatter, "{error}"),
             Self::DeviceAuthorization(error) => write!(formatter, "{error}"),
+            Self::TokenPoll(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -381,6 +453,7 @@ impl std::error::Error for ManagementClientError {
             Self::Http(error) => Some(error),
             Self::Metadata(error) => Some(error),
             Self::DeviceAuthorization(error) => Some(error),
+            Self::TokenPoll(error) => Some(error),
             Self::Trust(_)
             | Self::ServerName(_)
             | Self::InvalidRequestUri(_)

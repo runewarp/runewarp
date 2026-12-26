@@ -69,8 +69,10 @@ impl SelfSignedTlsMaterial {
 /// CLI binary tests that rely on debug-only `RUNEWARP_TEST_CLOUD_*` trust and connect overrides.
 #[cfg(debug_assertions)]
 mod cli_fixture_tests {
+    use std::collections::VecDeque;
     use std::convert::Infallible;
     use std::net::SocketAddr;
+    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -80,12 +82,14 @@ mod cli_fixture_tests {
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
+    use runewarp::cloud::SessionStore;
     use rustls::crypto::aws_lc_rs::kx_group;
     use serde_json::{Value, json};
 
     use super::*;
 
     const SECRET_DEVICE_CODE: &str = "rw_secret_device_code_must_never_leak_9f8e7d6c";
+    const SECRET_ACCESS_TOKEN: &str = "rw_secret_access_token_must_never_leak_1a2b3c4d";
 
     #[derive(Clone, Debug)]
     struct RecordedRequest {
@@ -96,6 +100,40 @@ mod cli_fixture_tests {
     }
 
     #[derive(Clone)]
+    struct TokenReply {
+        status: StatusCode,
+        location: Option<String>,
+        body: String,
+    }
+
+    impl TokenReply {
+        fn ok_token(token: &str) -> Self {
+            Self {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "access_token": token,
+                    "token_type": "Bearer",
+                    "scope": "management:read management:write",
+                    "session_id": "sess_test_01",
+                    "user_id": "usr_test_01",
+                    "account_id": "acct_test_01",
+                    "created_at": "2026-12-26T05:00:00Z"
+                })
+                .to_string(),
+            }
+        }
+
+        fn oauth_error(error: &str) -> Self {
+            Self {
+                status: StatusCode::BAD_REQUEST,
+                location: None,
+                body: json!({ "error": error }).to_string(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
     struct ServerBehavior {
         metadata_status: StatusCode,
         metadata_location: Option<String>,
@@ -103,6 +141,9 @@ mod cli_fixture_tests {
         device_status: StatusCode,
         device_location: Option<String>,
         device_body: String,
+        token_replies: VecDeque<TokenReply>,
+        default_token_reply: TokenReply,
+        classical_after_connections: Option<usize>,
     }
 
     impl ServerBehavior {
@@ -131,6 +172,9 @@ mod cli_fixture_tests {
                     "interval": 5
                 })
                 .to_string(),
+                token_replies: VecDeque::new(),
+                default_token_reply: TokenReply::ok_token(SECRET_ACCESS_TOKEN),
+                classical_after_connections: None,
             }
         }
     }
@@ -141,6 +185,7 @@ mod cli_fixture_tests {
         _tempdir: TempDir,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
         device_hits: Arc<AtomicUsize>,
+        token_hits: Arc<AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -156,22 +201,62 @@ mod cli_fixture_tests {
             provider: CryptoProvider,
             build_behavior: impl FnOnce(u16) -> ServerBehavior,
         ) -> TestResult<Self> {
-            let material = SelfSignedTlsMaterial::generate(host, provider)?;
-            let acceptor = material.acceptor;
+            let tempdir = tempfile::tempdir()?;
+            let mut ca_params = CertificateParams::default();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_key = KeyPair::generate()?;
+            let ca_cert = ca_params.self_signed(&ca_key)?;
+            let issuer = Issuer::new(ca_params, ca_key);
+
+            let leaf_params = CertificateParams::new(vec![host.to_owned()])?;
+            let leaf_key = KeyPair::generate()?;
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+
+            let ca_path = tempdir.path().join("ca.pem");
+            std::fs::write(&ca_path, ca_cert.pem())?;
+
+            let cert_der = CertificateDer::pem_slice_iter(leaf_cert.pem().as_bytes())
+                .collect::<Result<Vec<_>, _>>()?;
+            let key_der = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())?;
+
+            let make_acceptor = |prov: CryptoProvider| -> TestResult<TlsAcceptor> {
+                let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(prov))
+                    .with_protocol_versions(&[&rustls::version::TLS13])?
+                    .with_no_client_auth()
+                    .with_single_cert(cert_der.clone(), key_der.clone_key())?;
+                tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                Ok(TlsAcceptor::from(Arc::new(tls_config)))
+            };
+
+            let primary_acceptor = make_acceptor(provider)?;
+            let classical_acceptor = make_acceptor(classical_provider())?;
+
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let addr = listener.local_addr()?;
-            let behavior = Arc::new(build_behavior(addr.port()));
+            let behavior = build_behavior(addr.port());
+            let classical_after = behavior.classical_after_connections;
+            let token_queue = Arc::new(Mutex::new(behavior.token_replies.clone()));
+            let behavior = Arc::new(behavior);
             let requests = Arc::new(Mutex::new(Vec::new()));
             let device_hits = Arc::new(AtomicUsize::new(0));
+            let token_hits = Arc::new(AtomicUsize::new(0));
+            let accepted_connections = Arc::new(AtomicUsize::new(0));
 
             let shared_requests = Arc::clone(&requests);
             let shared_device_hits = Arc::clone(&device_hits);
+            let shared_token_hits = Arc::clone(&token_hits);
             let task = tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
-                    let acceptor = acceptor.clone();
+                    let conn_index = accepted_connections.fetch_add(1, Ordering::SeqCst);
+                    let acceptor = match classical_after {
+                        Some(threshold) if conn_index >= threshold => classical_acceptor.clone(),
+                        _ => primary_acceptor.clone(),
+                    };
                     let behavior = Arc::clone(&behavior);
+                    let token_queue = Arc::clone(&token_queue);
                     let requests = Arc::clone(&shared_requests);
                     let device_hits = Arc::clone(&shared_device_hits);
+                    let token_hits = Arc::clone(&shared_token_hits);
                     tokio::spawn(async move {
                         let Ok(tls) = acceptor.accept(tcp).await else {
                             return;
@@ -179,8 +264,10 @@ mod cli_fixture_tests {
                         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                         let service = service_fn(move |request: Request<Incoming>| {
                             let behavior = Arc::clone(&behavior);
+                            let token_queue = Arc::clone(&token_queue);
                             let requests = Arc::clone(&requests);
                             let device_hits = Arc::clone(&device_hits);
+                            let token_hits = Arc::clone(&token_hits);
                             async move {
                                 let method = request.method().to_string();
                                 let path = request.uri().path().to_owned();
@@ -215,6 +302,20 @@ mod cli_fixture_tests {
                                             behavior.metadata_body.clone(),
                                         )))
                                         .unwrap()
+                                } else if path == "/oauth/token" {
+                                    token_hits.fetch_add(1, Ordering::SeqCst);
+                                    let reply =
+                                        token_queue.lock().unwrap().pop_front().unwrap_or_else(
+                                            || behavior.default_token_reply.clone(),
+                                        );
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
                                 } else {
                                     device_hits.fetch_add(1, Ordering::SeqCst);
                                     let mut builder =
@@ -247,16 +348,21 @@ mod cli_fixture_tests {
 
             Ok(Self {
                 addr,
-                ca_path: material.ca_path,
-                _tempdir: material._tempdir,
+                ca_path,
+                _tempdir: tempdir,
                 requests,
                 device_hits,
+                token_hits,
                 task,
             })
         }
 
         fn device_hits(&self) -> usize {
             self.device_hits.load(Ordering::SeqCst)
+        }
+
+        fn token_hits(&self) -> usize {
+            self.token_hits.load(Ordering::SeqCst)
         }
 
         fn requests(&self) -> Vec<RecordedRequest> {
@@ -271,8 +377,9 @@ mod cli_fixture_tests {
         }
     }
 
-    fn run_cloud_login(
+    fn run_cloud_login_with_state(
         server: &TestManagementServer,
+        state_home: &Path,
         args: &[&str],
         env_cloud: Option<&str>,
     ) -> std::process::Output {
@@ -280,53 +387,90 @@ mod cli_fixture_tests {
         cmd.args(["cloud", "login"])
             .args(args)
             .env_remove("RUNEWARP_CLOUD")
+            .env("XDG_STATE_HOME", state_home)
             .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
-            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string());
+            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string())
+            .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5");
         if let Some(cloud) = env_cloud {
             cmd.env("RUNEWARP_CLOUD", cloud);
         }
         cmd.output().unwrap()
     }
 
+    fn run_cloud_login(
+        server: &TestManagementServer,
+        args: &[&str],
+        env_cloud: Option<&str>,
+    ) -> std::process::Output {
+        let state_home = tempfile::tempdir().unwrap();
+        run_cloud_login_with_state(server, state_home.path(), args, env_cloud)
+    }
+
     #[tokio::test]
-    async fn cloud_login_verifies_origin_and_starts_device_request_without_leaking_device_code()
+    async fn cloud_login_completes_device_auth_polling_and_stores_protected_session_without_leaks()
     -> TestResult {
         let host = "cloud.example.test";
         let server = TestManagementServer::start(host, default_provider(), |port| {
-            ServerBehavior::valid_for(host, "control.example.test", port)
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.token_replies = VecDeque::from([
+                TokenReply::oauth_error("authorization_pending"),
+                TokenReply::oauth_error("slow_down"),
+                TokenReply::ok_token(SECRET_ACCESS_TOKEN),
+                TokenReply::ok_token("rw_secret_access_token_second_run"),
+            ]);
+            behavior
         })
         .await?;
         let flag_origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().to_path_buf();
 
         // Flag beats RUNEWARP_CLOUD (even when env points at an invalid/other origin).
+        let flag_origin_clone = flag_origin.clone();
+        let state_path_clone = state_path.clone();
         let (output, server) = tokio::task::spawn_blocking(move || {
-            let output = run_cloud_login(
+            let output = run_cloud_login_with_state(
                 &server,
-                &["--cloud", &flag_origin],
+                &state_path_clone,
+                &["--cloud", &flag_origin_clone],
                 Some("https://bad.env.invalid"),
             );
             (output, server)
         })
         .await?;
 
-        assert!(
-            !output.status.success(),
-            "cloud login must exit non-zero until polling and session storage land"
-        );
         let stdout = String::from_utf8(output.stdout)?;
         let stderr = String::from_utf8(output.stderr)?;
-
         assert!(
-            !stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE),
-            "device_code leaked: stdout={stdout:?}, stderr={stderr:?}"
-        );
-        assert!(
-            stderr.contains("not implemented yet"),
-            "expected incomplete-login boundary message, got stderr={stderr:?}"
+            output.status.success(),
+            "cloud login should succeed: stdout={stdout:?} stderr={stderr:?}"
         );
 
+        // User-code presentation & manual entry
+        assert!(
+            stdout.contains(&format!("https://{flag_origin}/device")),
+            "expected verification_uri in stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("WDJB-MJHT"),
+            "expected user_code in stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("https://{flag_origin}/device?user_code=WDJB-MJHT")),
+            "expected verification_uri_complete in stdout: {stdout}"
+        );
+
+        // Never expose device_code or access_token
+        for secret in [SECRET_DEVICE_CODE, SECRET_ACCESS_TOKEN] {
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "secret leaked: stdout={stdout:?}, stderr={stderr:?}"
+            );
+        }
+
+        // Verify request sequence: discovery + device + 3 token polls (pending, slow_down, ok)
         let requests = server.requests();
-        assert_eq!(requests.len(), 2, "expected discovery + device request");
+        assert_eq!(requests.len(), 5, "expected discovery + device + 3 polls");
         assert_eq!(requests[0].method, "GET");
         assert_eq!(requests[0].path, "/.well-known/oauth-authorization-server");
         assert_eq!(requests[1].method, "POST");
@@ -338,18 +482,381 @@ mod cli_fixture_tests {
         assert_eq!(requests[1].body, "client_id=runewarp-cli");
         assert!(!requests[1].body.contains("client_secret"));
 
-        // Also works through RUNEWARP_CLOUD when --cloud is omitted.
-        let env_origin = format!("{host}:{}", server.addr.port());
+        for poll_req in &requests[2..5] {
+            assert_eq!(poll_req.method, "POST");
+            assert_eq!(poll_req.path, "/oauth/token");
+            assert_eq!(
+                poll_req.content_type.as_deref(),
+                Some("application/x-www-form-urlencoded")
+            );
+            let pairs: Vec<(String, String)> =
+                url::form_urlencoded::parse(poll_req.body.as_bytes())
+                    .into_owned()
+                    .collect();
+            assert_eq!(
+                pairs,
+                vec![
+                    (
+                        "grant_type".to_owned(),
+                        "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+                    ),
+                    ("device_code".to_owned(), SECRET_DEVICE_CODE.to_owned()),
+                    ("client_id".to_owned(), "runewarp-cli".to_owned()),
+                ]
+            );
+            assert!(!poll_req.body.contains("client_secret"));
+        }
+
+        // Verify stored session contents and Unix permissions (0700 dir, 0600 files).
+        let parsed_origin = ManagementOrigin::parse(&flag_origin)?;
+        let store = SessionStore::new(state_path.join("runewarp/management"));
+        let stored = store.load(&parsed_origin)?.expect("stored session");
+        assert_eq!(stored.origin, flag_origin);
+        assert_eq!(stored.issuer, format!("https://{flag_origin}"));
+        assert_eq!(
+            stored.control.to_string(),
+            format!("control.example.test:{}", server.addr.port())
+        );
+        assert_eq!(stored.access_token.expose_secret(), SECRET_ACCESS_TOKEN);
+        assert_eq!(
+            stored.scope.as_deref(),
+            Some("management:read management:write")
+        );
+        assert_eq!(stored.session_id.as_deref(), Some("sess_test_01"));
+        assert_eq!(stored.user_id.as_deref(), Some("usr_test_01"));
+        assert_eq!(stored.account_id.as_deref(), Some("acct_test_01"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::symlink_metadata(store.root())?
+                .permissions()
+                .mode()
+                & 0o7777;
+            let file_mode = std::fs::symlink_metadata(store.session_path(&parsed_origin))?
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Also works through RUNEWARP_CLOUD when --cloud is omitted, replacing the stored session.
+        let env_origin = flag_origin.clone();
+        let state_path_clone = state_path.clone();
         let (output, server) = tokio::task::spawn_blocking(move || {
-            let output = run_cloud_login(&server, &[], Some(&env_origin));
+            let output =
+                run_cloud_login_with_state(&server, &state_path_clone, &[], Some(&env_origin));
             (output, server)
+        })
+        .await?;
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(!stdout.contains("rw_secret_access_token_second_run"));
+        assert!(!stderr.contains("rw_secret_access_token_second_run"));
+        assert!(!stderr.contains(SECRET_DEVICE_CODE));
+        assert_eq!(server.device_hits(), 2);
+        assert_eq!(server.token_hits(), 4);
+        assert_eq!(
+            store
+                .load(&parsed_origin)?
+                .expect("replaced session")
+                .access_token
+                .expose_secret(),
+            "rw_secret_access_token_second_run"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_denied_replacement_preserves_prior_session() -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.token_replies = VecDeque::from([
+                TokenReply::ok_token("rw_tok_original_session"),
+                TokenReply::oauth_error("access_denied"),
+            ]);
+            behavior
+        })
+        .await?;
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().to_path_buf();
+
+        // 1. Initial login succeeds and stores original session.
+        let origin_clone = origin_str.clone();
+        let state_clone = state_path.clone();
+        let (first, server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login_with_state(
+                &server,
+                &state_clone,
+                &["--cloud", &origin_clone],
+                None,
+            );
+            (out, server)
+        })
+        .await?;
+        assert!(first.status.success());
+
+        // 2. Replacement login is denied; prior session must remain untouched.
+        let origin_clone = origin_str.clone();
+        let state_clone = state_path.clone();
+        let (second, _server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login_with_state(
+                &server,
+                &state_clone,
+                &["--cloud", &origin_clone],
+                None,
+            );
+            (out, server)
+        })
+        .await?;
+        assert!(!second.status.success());
+        let stderr = String::from_utf8(second.stderr)?;
+        assert!(stderr.contains("denied"), "{stderr}");
+
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+        let store = SessionStore::new(state_path.join("runewarp/management"));
+        let stored = store
+            .load(&parsed_origin)?
+            .expect("prior session preserved");
+        assert_eq!(
+            stored.access_token.expose_secret(),
+            "rw_tok_original_session"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_handles_expired_token_malformed_token_json_and_classical_token_tls()
+    -> TestResult {
+        let host = "cloud.example.test";
+
+        // 1. Server returns expired_token
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.token_replies = VecDeque::from([TokenReply::oauth_error("expired_token")]);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
         })
         .await?;
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr)?;
-        assert!(stderr.contains("not implemented yet"), "{stderr}");
-        assert!(!stderr.contains(SECRET_DEVICE_CODE), "{stderr}");
-        assert_eq!(server.device_hits(), 2);
+        assert!(stderr.contains("expired"), "{stderr}");
+        assert_eq!(server.token_hits(), 1, "must not retry after expired_token");
+
+        // 2. Malformed token JSON carrying a sentinel token must not leak it via Serde diagnostics
+        let sentinel = "9876543210987654321";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.token_replies = VecDeque::from([TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: format!(r#"{{"access_token":{sentinel},"token_type":"Bearer"}}"#),
+            }]);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("invalid token response JSON"), "{stderr}");
+        assert!(
+            !stdout.contains(sentinel) && !stderr.contains(sentinel),
+            "sentinel leaked: stdout={stdout:?} stderr={stderr:?}"
+        );
+
+        // 3. Classical-only TLS peer on token endpoint (connections 0 & 1 hybrid, connection 2 classical)
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.classical_after_connections = Some(2);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("TLS 1.3") && stderr.contains("X25519MLKEM768"),
+            "expected hybrid key exchange error on token endpoint, got: {stderr}"
+        );
+        assert_eq!(server.device_hits(), 1);
+        assert_eq!(
+            server.token_hits(),
+            0,
+            "no HTTP token request on classical TLS"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloud_login_cancels_cleanly_on_sigterm_and_preserves_prior_session() -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.default_token_reply = TokenReply::oauth_error("authorization_pending");
+            behavior
+        })
+        .await?;
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        store.save(
+            &parsed_origin,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_origin.authority(),
+                issuer: parsed_origin.https_origin(),
+                control: parsed_origin.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new("rw_tok_before_cancel".to_owned())?,
+                scope: None,
+                session_id: None,
+                user_id: None,
+                account_id: None,
+                created_at: None,
+            },
+        )?;
+
+        let bin = assert_cmd::cargo::cargo_bin("runewarp");
+        let ca_path = server.ca_path.clone();
+        let addr = server.addr.to_string();
+        let state_path = state_dir.path().to_path_buf();
+
+        let (status, stderr) = tokio::task::spawn_blocking(
+            move || -> TestResult<(std::process::ExitStatus, String)> {
+                let mut child = std::process::Command::new(bin)
+                    .args(["cloud", "login", "--cloud", &origin_str])
+                    .env_remove("RUNEWARP_CLOUD")
+                    .env("XDG_STATE_HOME", &state_path)
+                    .env("RUNEWARP_TEST_CLOUD_CA_FILE", &ca_path)
+                    .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", &addr)
+                    .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "200")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+
+                let stdout = child.stdout.take().expect("piped stdout");
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                let mut saw_waiting = false;
+                while reader.read_line(&mut line)? > 0 {
+                    if line.contains("Waiting for authorization") {
+                        saw_waiting = true;
+                        break;
+                    }
+                    line.clear();
+                }
+                assert!(saw_waiting, "expected Waiting for authorization prompt");
+
+                let pid = child.id().to_string();
+                let kill_status = std::process::Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .status()?;
+                assert!(kill_status.success(), "kill -TERM failed");
+
+                let output = child.wait_with_output()?;
+                let stderr = String::from_utf8(output.stderr)?;
+                Ok((output.status, stderr))
+            },
+        )
+        .await??;
+
+        assert!(!status.success(), "cancelled login must exit non-zero");
+        assert!(
+            stderr.contains("cancelled"),
+            "expected cancellation message in stderr, got: {stderr:?}"
+        );
+        assert_eq!(
+            store
+                .load(&parsed_origin)?
+                .expect("prior session preserved")
+                .access_token
+                .expose_secret(),
+            "rw_tok_before_cancel"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_concurrent_writers_serialize_cleanly() -> TestResult {
+        let host = "cloud.example.test";
+        let server = Arc::new(
+            TestManagementServer::start(host, default_provider(), |port| {
+                let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+                behavior.token_replies = VecDeque::from([
+                    TokenReply::ok_token("rw_tok_concurrent_1"),
+                    TokenReply::ok_token("rw_tok_concurrent_2"),
+                    TokenReply::ok_token("rw_tok_concurrent_3"),
+                    TokenReply::ok_token("rw_tok_concurrent_4"),
+                ]);
+                behavior
+            })
+            .await?,
+        );
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().to_path_buf();
+
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let server = Arc::clone(&server);
+            let origin_clone = origin_str.clone();
+            let state_clone = state_path.clone();
+            tasks.push(tokio::task::spawn_blocking(move || {
+                run_cloud_login_with_state(&server, &state_clone, &["--cloud", &origin_clone], None)
+            }));
+        }
+
+        for task in tasks {
+            let output = task.await?;
+            assert!(
+                output.status.success(),
+                "concurrent login failed: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+        let store = SessionStore::new(state_path.join("runewarp/management"));
+        let stored = store.load(&parsed_origin)?.expect("stored session");
+        assert!(
+            stored
+                .access_token
+                .expose_secret()
+                .starts_with("rw_tok_concurrent_"),
+            "unexpected stored token"
+        );
+
+        let leftover_temps = std::fs::read_dir(store.root())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains("runewarp-tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
 
         Ok(())
     }

@@ -105,8 +105,9 @@ pub use managed_session::{
 pub use opaque_control_token::OpaqueControlTokenError;
 pub use paths::{
     XdgPathError, default_config_path, default_endpoint_acme_state_dir,
-    default_endpoint_identity_key_path, default_relay_acme_state_dir, default_relay_cert_path,
-    default_relay_config_path, default_relay_identity_key_path, default_relay_key_path,
+    default_endpoint_identity_key_path, default_management_session_dir,
+    default_relay_acme_state_dir, default_relay_cert_path, default_relay_config_path,
+    default_relay_identity_key_path, default_relay_key_path,
 };
 pub use proxy_protocol::{ProxyProtocolVersion, TrustedNetwork, VisitorTcpAddresses};
 pub use quic::{

@@ -182,18 +182,31 @@ The successful Managed downlink must carry exactly one `runewarp-contract: 2` an
 
 Trust material and the in-memory identity certificate are reloaded when establishing each new Managed-session connection, so Control CA updates and same-SPKI certificate regeneration take effect without a restart. Each Managed Relay and Managed Endpoint pins its startup SPKI identity fingerprint and refuses any key with a different fingerprint on reload or live reconnect with an actionable restart requirement, opening no new Managed stream or Tunnel dial under the changed identity and carrying no prior authorization onto another identity. Other post-start reload failures remain recoverable in-process through the existing reconnect policy.
 
-## Management origin verification
+## Management origin verification and sessions
 
-`runewarp cloud login` verifies the management origin before starting OAuth device authorization (RFC 8414 and RFC 8628):
+`runewarp cloud login` verifies the management origin, completes OAuth device authorization (RFC 8414 and RFC 8628), and stores one protected per-origin bearer session:
 
 1. The management origin defaults to `cloud.runewarp.com` (port 443) and can be overridden with `--cloud` or `RUNEWARP_CLOUD` (flag beats environment) in `host[:port]` form. Input is rejected before hostname normalization if it contains a scheme, userinfo, path, query, fragment, whitespace, multiple trailing dots, an empty host, port 0 or a non-numeric port, an IPv4 or IPv6 literal, or any host shape other than `cloud.<suffix>` where `<suffix>` has at least two valid DNS labels.
 2. Core fetches `GET https://<cloud>/.well-known/oauth-authorization-server` over TLS 1.3 with X25519MLKEM768 only, refuses all HTTP redirects (3xx), and bounds response size (64 KiB) and request timeout.
 3. Core checks every metadata field against the configured HTTPS origin and exact effective port before making any further request: `issuer` must equal the exact canonical origin (`https://<host>` for port 443, `https://<host>:<port>` otherwise), `device_authorization_endpoint` and `token_endpoint` must be `https://` URLs with the exact normalized host and effective port and no userinfo or fragment, and `runewarp_control` must parse as a valid Control address equal to `control.<suffix>` on the exact same effective port.
-4. Core sends the RFC 8628 device authorization request (`POST` flat `application/x-www-form-urlencoded` with `client_id=runewarp-cli` and no client secret) to the verified `device_authorization_endpoint` over the same hybrid TLS client with redirects refused, and checks that `verification_uri` and any `verification_uri_complete` match the exact HTTPS origin and port with no userinfo or fragment.
-5. `device_code` is kept private: it is never printed to stdout or stderr, never logged, omitted from JSON decode errors, redacted in `Debug` output, and best-effort overwritten with zeroes on drop alongside the raw device response buffer.
-6. `RUNEWARP_CLOUD` is reserved outside the Endpoint and Relay runtime config namespaces and skipped before UTF-8 decoding, so exporting it never affects Static mode or an independently configured Control (`--control` / `RUNEWARP_CONTROL`).
+4. Core sends the RFC 8628 device authorization request (`POST` flat `application/x-www-form-urlencoded` with `client_id=runewarp-cli` and no client secret) to the verified `device_authorization_endpoint` over the same hybrid TLS client with redirects refused, checks that `verification_uri` and any `verification_uri_complete` match the exact HTTPS origin and port with no userinfo or fragment, and displays the verified URL and `user_code` for manual entry.
+5. Core polls the verified `token_endpoint` (`POST` flat `application/x-www-form-urlencoded` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `device_code`, and `client_id=runewarp-cli`) over the same hybrid TLS client with redirects refused, honoring the server's `interval` (default 5 s), adding 5 s on each `slow_down`, applying bounded backoff (capped at 30 s) on transient network timeouts and transport errors, enforcing the `expires_in` deadline, and stopping immediately without retry on `access_denied`, `expired_token`, `SIGINT`/`SIGTERM` cancellation, or other terminal OAuth, TLS, or HTTP errors. Core accepts an opaque `Bearer` `access_token` without requiring a `refresh_token`.
+6. Both `device_code` and `access_token` are kept private: neither is printed to stdout or stderr, logged, passed in CLI arguments or browser URLs, or exposed in JSON decode errors; both are redacted in `Debug` output and best-effort overwritten with zeroes on drop alongside raw response and serialized session buffers.
+7. `RUNEWARP_CLOUD` is reserved outside the Endpoint and Relay runtime config namespaces and skipped before UTF-8 decoding, so exporting it never affects Static mode or an independently configured Control (`--control` / `RUNEWARP_CONTROL`).
 
-Automated tests verify this boundary against local HTTPS test fixtures (including substitution, redirect, and classical-only TLS peer rejection); live service verification against a deployed management server is separate from those fixture runs.
+### Human and machine credential boundary
+
+Human management sessions are stored separately from machine Endpoint identity keys (`$XDG_DATA_HOME/runewarp/identity.key`) and service configuration files (`$XDG_CONFIG_HOME/runewarp/config.toml`). `runewarp cloud login` stores one scoped opaque bearer session per OS user and normalized management origin under `$XDG_STATE_HOME/runewarp/management/` (`~/.local/state/runewarp/management/`), binding the normalized origin, issuer, paired Control address, opaque bearer token, and optional metadata (`scope`, `session_id`, `user_id`, `account_id`, `created_at`).
+
+On Unix, the session store fails closed rather than warning:
+
+- the store directory is created `0700` and lock, temporary, and session files are created `0600` regardless of process umask
+- symlinks and non-regular files at the store directory, per-origin lock file, or per-origin session file are refused
+- existing store directories or session files with any group or other permission bit set (`mode & 0o077 != 0`) are refused with an actionable `chmod` error; Runewarp never auto-chmods them or falls back to a looser store
+- replacement is serialized under an exclusive per-origin advisory file lock and written atomically via a unique `0600` temporary file, `sync_all`, and `rename`
+- any denial, expiry, cancellation, or error during replacement login leaves the previously stored session untouched
+
+Automated tests verify this boundary (origin verification, device authorization, token polling, protected storage, symlink and loose-permission refusal, prior-session preservation, and concurrent replacement) against local HTTPS test fixtures; live service verification against a deployed management server is separate from those fixture runs.
 
 ## Crypto provider and key exchange
 
@@ -233,6 +246,7 @@ Both roles follow one rule for private keys and ACME state: Runewarp writes them
 | Identity keys (`identity.key`, `relay-identity.key`) | `0600`, parent `0700` | warn once; keep running |
 | Relay transport keys (`relay-transport.key`) | `0600`, parent `0700` | warn once; keep running |
 | TLS private keys (`relay.key` and `key-file` in `relay.toml` and `[[service]]`) | `0600` | warn once; keep running |
+| Management session directory and files (`$XDG_STATE_HOME/runewarp/management/`) | `0700` dir, `0600` files, replaced atomically under lock | refuse with `chmod` error; never auto-chmod (symlinks also refused) |
 
 Runewarp sets these modes whatever the umask. The Endpoint checks its ACME state at startup. The Relay checks its ACME state when it takes ACME ownership, which in the default CLI mode is at startup; a Relay that only serves an existing snapshot warns once it becomes the owner. The same condition logs the same warning in both roles, for example ``relay warning: ACME state directory /var/lib/runewarp/acme is accessible by group or others (mode 0755); restrict it with `chmod 700` ``.
 

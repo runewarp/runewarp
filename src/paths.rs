@@ -92,6 +92,14 @@ pub fn default_endpoint_acme_state_dir() -> Result<PathBuf, XdgPathError> {
     default_endpoint_acme_state_dir_with(|var| env::var_os(var))
 }
 
+/// Default owner-only directory for per-origin management sessions (`runewarp cloud`).
+///
+/// Kept strictly separate from Endpoint identity keys (`XDG_DATA_HOME/runewarp/`) and
+/// service configuration files (`XDG_CONFIG_HOME/runewarp/`).
+pub fn default_management_session_dir() -> Result<PathBuf, XdgPathError> {
+    default_management_session_dir_with(|var| env::var_os(var))
+}
+
 fn default_config_path_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
@@ -156,6 +164,12 @@ fn default_acme_state_dir_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
     Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("acme"))
+}
+
+fn default_management_session_dir_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("management"))
 }
 
 fn runewarp_dir_with(
@@ -239,6 +253,10 @@ mod tests {
             default_relay_acme_state_dir_with(&env).unwrap(),
             PathBuf::from("/xdg/state/runewarp/acme")
         );
+        assert_eq!(
+            default_management_session_dir_with(&env).unwrap(),
+            PathBuf::from("/xdg/state/runewarp/management")
+        );
     }
 
     #[test]
@@ -276,6 +294,10 @@ mod tests {
         assert_eq!(
             default_relay_acme_state_dir_with(&env).unwrap(),
             PathBuf::from("/home/alice/.local/state/runewarp/acme")
+        );
+        assert_eq!(
+            default_management_session_dir_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.local/state/runewarp/management")
         );
     }
 }

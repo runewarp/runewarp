@@ -686,6 +686,15 @@ fn cloud_login_rejects_malformed_overrides_via_flag_and_env() {
     }
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Spawns `runewarp run` with a valid config, waits until it emits a runtime startup log line
 /// (proving config preparation succeeded), terminates it, and returns collected stderr lines.
 fn spawn_run_until_started(
@@ -702,30 +711,130 @@ fn spawn_run_until_started(
         .stderr(Stdio::piped());
     configure_env(&mut cmd);
 
-    let mut child = cmd.spawn()?;
-    let stderr = child.stderr.take().expect("piped stderr");
-    let mut reader = BufReader::new(stderr);
+    let mut child = ChildGuard(cmd.spawn()?);
+    let stderr = child.0.stderr.take().expect("piped stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+
     let mut collected = String::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut line = String::new();
-
-    while Instant::now() < deadline {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        collected.push_str(&line);
-        if collected.contains(expected_marker) {
-            break;
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                collected.push_str(&line);
+                if collected.contains(expected_marker) {
+                    break;
+                }
+            }
+            Ok(Err(error)) => {
+                drop(child);
+                let _ = reader_handle.join();
+                return Err(error.into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
+    let _ = reader_handle.join();
     assert!(
         collected.contains(expected_marker),
         "expected `{expected_marker}` in startup stderr, got:\n{collected}"
+    );
+    Ok(collected)
+}
+
+/// Spawns `runewarp connect` with a valid config and target, waits for a post-resolution runtime
+/// diagnostic (or fast failure past config preparation), terminates it, and returns stderr.
+fn run_connect_until_post_resolution(
+    config_path: &std::path::Path,
+    target: &str,
+    expected_markers: &[&str],
+    configure_env: impl FnOnce(&mut std::process::Command),
+) -> TestResult<String> {
+    let bin = assert_cmd::cargo::cargo_bin("runewarp");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["connect", "--config"])
+        .arg(config_path)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    configure_env(&mut cmd);
+
+    let mut child = ChildGuard(cmd.spawn()?);
+    let stderr = child.0.stderr.take().expect("piped stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                collected.push_str(&line);
+                if expected_markers.iter().any(|m| collected.contains(m)) {
+                    break;
+                }
+            }
+            Ok(Err(error)) => {
+                drop(child);
+                let _ = reader_handle.join();
+                return Err(error.into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(child);
+    let _ = reader_handle.join();
+    assert!(
+        expected_markers.iter().any(|m| collected.contains(m)),
+        "expected one of {expected_markers:?} in connect stderr, got:\n{collected}"
     );
     Ok(collected)
 }
@@ -799,18 +908,48 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
         "Control runewarp run must ignore RUNEWARP_CLOUD:\n{control_run_stderr}"
     );
 
-    // Real CLI: `runewarp connect` in Static mode with valid target & RUNEWARP_CLOUD exported.
-    let connect_out = Command::cargo_bin("runewarp")?
-        .args(["connect", "--config"])
-        .arg(&static_config)
-        .arg(format!("{fingerprint}/ssh"))
-        .env("RUNEWARP_CLOUD", "cloud.example.test:8443")
-        .output()?;
-    let connect_stderr = String::from_utf8(connect_out.stderr)?;
+    // Pass a missing identity key to `connect` so it completes `ConfigEnvironment::from_process`,
+    // full `EndpointConfigSource::resolve`, and `runtime_log::config_overrides` before failing
+    // deterministically inside `run_connect` without waiting on a QUIC handshake timeout.
+    let missing_identity = tempdir.path().join("missing-identity.key");
+    let missing_identity_marker = missing_identity.display().to_string();
+    let connect_target = format!("{fingerprint}/ssh");
+    let connect_markers = [missing_identity_marker.as_str()];
+
+    // Real CLI: `runewarp connect` in Static mode passes config/env resolution and reaches
+    // `run_connect` with RUNEWARP_CLOUD exported.
+    let static_connect_stderr = run_connect_until_post_resolution(
+        &static_config,
+        &connect_target,
+        &connect_markers,
+        |cmd| {
+            cmd.arg("--identity-key")
+                .arg(&missing_identity)
+                .env("RUNEWARP_CLOUD", "cloud.example.test:8443");
+        },
+    )?;
     assert!(
-        !connect_stderr.contains("RUNEWARP_CLOUD")
-            && !connect_stderr.contains("unknown environment"),
-        "runewarp connect must ignore RUNEWARP_CLOUD:\n{connect_stderr}"
+        !static_connect_stderr.contains("RUNEWARP_CLOUD")
+            && !static_connect_stderr.contains("unknown environment"),
+        "Static runewarp connect must ignore RUNEWARP_CLOUD:\n{static_connect_stderr}"
+    );
+
+    // Real CLI: `runewarp connect` with independent Control passes config/env resolution and
+    // reaches `run_connect` with RUNEWARP_CLOUD exported.
+    let control_connect_stderr = run_connect_until_post_resolution(
+        &control_config,
+        &connect_target,
+        &connect_markers,
+        |cmd| {
+            cmd.arg("--identity-key")
+                .arg(&missing_identity)
+                .env("RUNEWARP_CLOUD", "cloud.example.test:8443");
+        },
+    )?;
+    assert!(
+        !control_connect_stderr.contains("RUNEWARP_CLOUD")
+            && !control_connect_stderr.contains("unknown environment"),
+        "Control runewarp connect must ignore RUNEWARP_CLOUD:\n{control_connect_stderr}"
     );
 
     #[cfg(unix)]
@@ -837,17 +976,36 @@ fn run_and_connect_ignore_exported_runewarp_cloud_including_non_utf8() -> TestRe
             "Control runewarp run must skip non-UTF-8 RUNEWARP_CLOUD:\n{control_non_utf8}"
         );
 
-        let connect_non_utf8 = Command::cargo_bin("runewarp")?
-            .args(["connect", "--config"])
-            .arg(&static_config)
-            .arg(format!("{fingerprint}/ssh"))
-            .env("RUNEWARP_CLOUD", &non_utf8)
-            .output()?;
-        let connect_non_utf8_stderr = String::from_utf8(connect_non_utf8.stderr)?;
+        let static_connect_non_utf8 = run_connect_until_post_resolution(
+            &static_config,
+            &connect_target,
+            &connect_markers,
+            |cmd| {
+                cmd.arg("--identity-key")
+                    .arg(&missing_identity)
+                    .env("RUNEWARP_CLOUD", &non_utf8);
+            },
+        )?;
         assert!(
-            !connect_non_utf8_stderr.contains("RUNEWARP_CLOUD")
-                && !connect_non_utf8_stderr.contains("UTF-8"),
-            "runewarp connect must skip non-UTF-8 RUNEWARP_CLOUD:\n{connect_non_utf8_stderr}"
+            !static_connect_non_utf8.contains("RUNEWARP_CLOUD")
+                && !static_connect_non_utf8.contains("UTF-8"),
+            "Static runewarp connect must skip non-UTF-8 RUNEWARP_CLOUD:\n{static_connect_non_utf8}"
+        );
+
+        let control_connect_non_utf8 = run_connect_until_post_resolution(
+            &control_config,
+            &connect_target,
+            &connect_markers,
+            |cmd| {
+                cmd.arg("--identity-key")
+                    .arg(&missing_identity)
+                    .env("RUNEWARP_CLOUD", &non_utf8);
+            },
+        )?;
+        assert!(
+            !control_connect_non_utf8.contains("RUNEWARP_CLOUD")
+                && !control_connect_non_utf8.contains("UTF-8"),
+            "Control runewarp connect must skip non-UTF-8 RUNEWARP_CLOUD:\n{control_connect_non_utf8}"
         );
     }
 

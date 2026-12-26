@@ -19,8 +19,16 @@ pub const CLI_OAUTH_CLIENT_ID: &str = "runewarp-cli";
 pub(crate) struct SensitiveBytes(Vec<u8>);
 
 impl SensitiveBytes {
-    pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {

@@ -78,7 +78,7 @@ impl ManagementClient {
                 None,
             )
             .await?;
-        parse_and_verify_metadata(&body, origin).map_err(ManagementClientError::Metadata)
+        parse_and_verify_metadata(body.as_slice(), origin).map_err(ManagementClientError::Metadata)
     }
 
     /// Sends the RFC 8628 device authorization request to the verified endpoint and validates
@@ -94,10 +94,9 @@ impl ManagementClient {
             path_and_query.push_str(query);
         }
         let form_body = encode_device_authorization_request_body();
-        let body = SensitiveBytes::new(
-            self.send_https_request(origin, Method::POST, &path_and_query, Some(form_body))
-                .await?,
-        );
+        let body = self
+            .send_https_request(origin, Method::POST, &path_and_query, Some(form_body))
+            .await?;
         parse_and_verify_device_authorization(body.as_slice(), origin)
             .map_err(ManagementClientError::DeviceAuthorization)
     }
@@ -118,7 +117,7 @@ impl ManagementClient {
         method: Method,
         path_and_query: &str,
         form_body: Option<String>,
-    ) -> Result<Vec<u8>, ManagementClientError> {
+    ) -> Result<SensitiveBytes, ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
         let max_bytes = self.config.max_response_bytes;
@@ -243,7 +242,7 @@ fn build_request(
 async fn read_checked_response(
     response: http::Response<Incoming>,
     max_bytes: usize,
-) -> Result<Vec<u8>, ManagementClientError> {
+) -> Result<SensitiveBytes, ManagementClientError> {
     let status = response.status();
     if status.is_redirection() {
         return Err(ManagementClientError::RedirectNotAllowed { status });
@@ -253,7 +252,7 @@ async fn read_checked_response(
     }
 
     let mut body = response.into_body();
-    let mut bytes = Vec::new();
+    let mut bytes = SensitiveBytes::empty();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(ManagementClientError::Http)?;
         if let Some(chunk) = frame.data_ref() {

@@ -550,7 +550,7 @@ class NpmRecoveryTest < Minitest::Test
     end
   end
 
-  def test_cli_rejects_live_publish_and_pre_0_4_before_calling_gh
+  def test_cli_requires_explicit_mode_and_rejects_pre_0_4_before_calling_gh
     result = run_command("./scripts/publish-npm-package", "--version", VERSION, "--repo-root", REPO_ROOT)
     refute(result.success?)
     assert_includes(result.stderr, "--dry-run")

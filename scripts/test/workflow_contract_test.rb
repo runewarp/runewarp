@@ -289,7 +289,7 @@ class WorkflowContractTest < Minitest::Test
     end
     # Release-only and publish-only automation, and image_lineage.rb, whose expected --version line
     # its own unit tests cover in CI: the main push after merge and the release rehearsal cover them.
-    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/publish-npm-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/npm_recovery.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
+    %w[.github/workflows/release.yml .github/workflows/publish.yml scripts/stage-github-release scripts/render-release-notes scripts/publish-homebrew-tap scripts/publish-aur-package scripts/publish-npm-package scripts/verify-published-packages scripts/lib/runewarp/publish_release.rb scripts/lib/runewarp/npm_recovery.rb scripts/lib/runewarp/npm_publish.rb scripts/lib/runewarp/release_assets.rb scripts/lib/runewarp/release_docs.rb scripts/lib/runewarp/image_lineage.rb].each do |path|
       refute_includes(paths, path)
     end
     assert_equal({ "contents" => "read", "actions" => "read" }, workflow["permissions"])
@@ -670,7 +670,7 @@ class WorkflowContractTest < Minitest::Test
     assert_equal("string", inputs.dig("release_tag", "type"))
     assert_equal(true, inputs.dig("release_tag", "required"))
     assert_equal("string", inputs.dig("targets", "type"))
-    assert_equal("docker,crates,homebrew,aur,verify", inputs.dig("targets", "default"))
+    assert_equal("docker,crates,homebrew,aur,npm,verify", inputs.dig("targets", "default"))
     assert_includes(inputs.dig("targets", "description"), "npm")
     assert_equal("boolean", inputs.dig("dry_run", "type"))
     assert_equal(true, inputs.dig("dry_run", "default"))
@@ -1136,8 +1136,6 @@ class WorkflowContractTest < Minitest::Test
     verify_pub = publish_jobs.fetch("verify-published")
 
     assert_equal("${{ steps.verify.outputs.run_npm }}", verify_release.dig("outputs", "run_npm"))
-    refute(publish_jobs.key?("npm"), "live npm publish job belongs to #623, not #622")
-    refute_includes(publish_workflow, "npm publish")
 
     assert_equal(["verify-release"], npm_dry["needs"])
     assert_equal(
@@ -1179,6 +1177,103 @@ class WorkflowContractTest < Minitest::Test
     assert_includes(dry_step["run"], "--dry-run")
 
     refute_includes(verify_pub["needs"], "npm-dry-run")
+  end
+
+  def test_publish_workflow_npm_prepare_publish_and_verify_isolation
+    workflow = YAML.safe_load(publish_workflow)
+    assert_equal(%w[release workflow_dispatch], workflow.fetch(true).keys.sort)
+
+    npm_prepare = publish_jobs.fetch("npm-prepare")
+    npm_publish = publish_jobs.fetch("npm")
+    npm_verify = publish_jobs.fetch("npm-verify")
+    verify_pub = publish_jobs.fetch("verify-published")
+
+    id_token_jobs = publish_jobs.select { |_name, job| job.dig("permissions", "id-token") == "write" }.keys
+    assert_equal(["npm"], id_token_jobs, "only the protected npm publish job may request id-token: write")
+
+    # npm-prepare: unprivileged rebuild, attestation check, and offline smoke.
+    assert_equal(["verify-release"], npm_prepare["needs"])
+    assert_equal(
+      "needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false'",
+      npm_prepare["if"]
+    )
+    assert_equal("ubuntu-26.04", npm_prepare["runs-on"])
+    assert_nil(npm_prepare["environment"], "npm-prepare must not attach to the release environment")
+    assert_equal({ "contents" => "read", "attestations" => "read" }, npm_prepare["permissions"])
+    refute_match(/secrets\.|secrets\[|id-token|npm publish|NODE_AUTH_TOKEN|NPM_TOKEN/, YAML.dump(npm_prepare))
+    assert_equal(
+      {
+        "artifact_id" => "${{ steps.upload.outputs.artifact-id }}",
+        "filename" => "${{ steps.prepare.outputs.filename }}",
+        "sha256" => "${{ steps.prepare.outputs.sha256 }}",
+        "integrity" => "${{ steps.prepare.outputs.integrity }}",
+        "workflow_commit" => "${{ steps.prepare.outputs.workflow_commit }}"
+      },
+      npm_prepare["outputs"]
+    )
+    prep_steps = steps_named(npm_prepare)
+    assert_equal("actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38", prep_steps.fetch("Set up Node")["uses"])
+    assert_equal("26.13.0", prep_steps.fetch("Set up Node").dig("with", "node-version"))
+    assert_equal(false, prep_steps.fetch("Set up Node").dig("with", "package-manager-cache"))
+    assert_includes(prep_steps.fetch("Rebuild and verify npm package")["run"], "./scripts/publish-npm-package")
+    assert_includes(prep_steps.fetch("Rebuild and verify npm package")["run"], "--prepare")
+    upload = prep_steps.fetch("Upload verified npm package")
+    assert_equal("npm-publish-candidate-${{ github.run_attempt }}", upload.dig("with", "name"))
+    assert_equal(1, upload.dig("with", "retention-days"))
+    assert_equal("error", upload.dig("with", "if-no-files-found"))
+
+    # npm: protected OIDC-only publish job, serialized, zero secrets, zero package execution.
+    assert_equal(%w[verify-release npm-prepare], npm_publish["needs"])
+    assert_equal(
+      "needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.npm-prepare.result == 'success'",
+      npm_publish["if"]
+    )
+    assert_equal("ubuntu-26.04", npm_publish["runs-on"])
+    assert_equal("release", npm_publish["environment"])
+    assert_equal({ "group" => "publish-npm", "cancel-in-progress" => false }, npm_publish["concurrency"])
+    assert_equal({ "contents" => "read", "id-token" => "write", "attestations" => "read" }, npm_publish["permissions"])
+    npm_pub_yaml = YAML.dump(npm_publish)
+    refute_match(/secrets\.|secrets\[|NPM_TOKEN|NODE_AUTH_TOKEN/, npm_pub_yaml)
+    refute_match(/smoke|npm install|npx|release-source/, npm_pub_yaml, "privileged npm job must never run tests or execute package code")
+
+    pub_steps = steps_named(npm_publish)
+    assert_equal(false, pub_steps.fetch("Check out the repository").dig("with", "persist-credentials"))
+    assert_equal("actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38", pub_steps.fetch("Set up Node")["uses"])
+    assert_equal("26.13.0", pub_steps.fetch("Set up Node").dig("with", "node-version"))
+    assert_equal(false, pub_steps.fetch("Set up Node").dig("with", "package-manager-cache"))
+    download = pub_steps.fetch("Download verified npm package")
+    assert_equal("${{ needs.npm-prepare.outputs.artifact_id }}", download.dig("with", "artifact-ids"))
+    assert_equal("error", download.dig("with", "digest-mismatch"))
+    pub_step = pub_steps.fetch("Publish verified npm package")
+    assert_includes(pub_step["run"], "./scripts/publish-npm-package")
+    assert_includes(pub_step["run"], "--publish")
+    assert_equal("${{ needs.npm-prepare.outputs.sha256 }}", pub_step.dig("env", "EXPECTED_SHA256"))
+    assert_equal("${{ needs.npm-prepare.outputs.integrity }}", pub_step.dig("env", "EXPECTED_INTEGRITY"))
+    assert_equal("${{ needs.npm-prepare.outputs.filename }}", pub_step.dig("env", "TARBALL_FILENAME"))
+
+    # npm-verify: unprivileged post-publish registry verification and clean-cache smoke.
+    assert_equal(%w[verify-release npm-prepare npm], npm_verify["needs"])
+    assert_equal(
+      "needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.npm.result == 'success'",
+      npm_verify["if"]
+    )
+    assert_equal("ubuntu-26.04", npm_verify["runs-on"])
+    assert_nil(npm_verify["environment"], "npm-verify must not attach to the release environment")
+    assert_equal({ "contents" => "read" }, npm_verify["permissions"])
+    refute_match(/secrets\.|secrets\[|id-token|npm publish|NODE_AUTH_TOKEN|NPM_TOKEN/, YAML.dump(npm_verify))
+    verify_steps = steps_named(npm_verify)
+    assert_equal("26.13.0", verify_steps.fetch("Set up Node").dig("with", "node-version"))
+    assert_equal(false, verify_steps.fetch("Set up Node").dig("with", "package-manager-cache"))
+    verify_step = verify_steps.fetch("Verify published npm package")
+    assert_equal("${{ vars.NPM_EXPECTED_OWNER || 'dtcristo' }}", verify_step.dig("env", "NPM_EXPECTED_OWNER"))
+    assert_equal("${{ needs.npm-prepare.outputs.integrity }}", verify_step.dig("env", "EXPECTED_INTEGRITY"))
+    assert_includes(verify_step["run"], "./scripts/publish-npm-package")
+    assert_includes(verify_step["run"], "--verify-published")
+
+    # Sibling channels and verify-published stay isolated from npm failures.
+    %w[npm-prepare npm npm-verify npm-dry-run].each do |npm_job|
+      refute_includes(verify_pub["needs"], npm_job)
+    end
   end
 
   def test_aur_git_workflow_triggers_validation_and_main_only_push_guard

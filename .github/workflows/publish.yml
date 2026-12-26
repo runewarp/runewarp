@@ -11,10 +11,10 @@ on:
         required: true
         type: string
       targets:
-        description: Comma-separated publish targets (docker,crates,homebrew,aur,npm,verify; npm supports dry_run=true only)
+        description: Comma-separated publish targets (docker,crates,homebrew,aur,npm,verify; npm requires v0.4.0 or later)
         required: true
         type: string
-        default: "docker,crates,homebrew,aur,verify"
+        default: "docker,crates,homebrew,aur,npm,verify"
       dry_run:
         description: Validate and rehearse without publishing or using release credentials
         required: true
@@ -793,6 +793,165 @@ jobs:
                 "${create_args[@]}" \
                 --dry-run
           fi
+
+  npm-prepare:
+    name: Prepare verified npm package
+    needs:
+      - verify-release
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      filename: ${{ steps.prepare.outputs.filename }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+      integrity: ${{ steps.prepare.outputs.integrity }}
+      workflow_commit: ${{ steps.prepare.outputs.workflow_commit }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Check out release source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: release-source
+          ref: ${{ needs.verify-release.outputs.release_commit }}
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Rebuild and verify npm package
+        id: prepare
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_COMMIT: ${{ github.sha }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          RELEASE_COMMIT: ${{ needs.verify-release.outputs.release_commit }}
+        run: |
+          ./scripts/publish-npm-package \
+            --prepare \
+            --version "$RELEASE_VERSION" \
+            --repo-root "$PWD/release-source" \
+            --repository "$REPOSITORY" \
+            --commit "$RELEASE_COMMIT" \
+            --workflow-commit "$WORKFLOW_COMMIT" \
+            --out "$PWD/candidate" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload verified npm package
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-publish-candidate-${{ github.run_attempt }}
+          path: candidate/${{ steps.prepare.outputs.filename }}
+          if-no-files-found: error
+          retention-days: 1
+
+  npm:
+    name: Publish npm package
+    needs:
+      - verify-release
+      - npm-prepare
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.npm-prepare.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment: release
+    concurrency:
+      group: publish-npm
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Download verified npm package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.npm-prepare.outputs.artifact_id }}
+          digest-mismatch: error
+          path: candidate
+
+      - name: Publish verified npm package
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_COMMIT: ${{ needs.npm-prepare.outputs.workflow_commit }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          RELEASE_COMMIT: ${{ needs.verify-release.outputs.release_commit }}
+          TARBALL_FILENAME: ${{ needs.npm-prepare.outputs.filename }}
+          EXPECTED_SHA256: ${{ needs.npm-prepare.outputs.sha256 }}
+          EXPECTED_INTEGRITY: ${{ needs.npm-prepare.outputs.integrity }}
+        run: |
+          ./scripts/publish-npm-package \
+            --publish \
+            --version "$RELEASE_VERSION" \
+            --tarball "$PWD/candidate/$TARBALL_FILENAME" \
+            --sha256 "$EXPECTED_SHA256" \
+            --integrity "$EXPECTED_INTEGRITY" \
+            --repository "$REPOSITORY" \
+            --commit "$RELEASE_COMMIT" \
+            --workflow-commit "$WORKFLOW_COMMIT"
+
+  npm-verify:
+    name: Verify published npm package
+    needs:
+      - verify-release
+      - npm-prepare
+      - npm
+    if: needs.verify-release.outputs.should_publish == 'true' && needs.verify-release.outputs.run_npm == 'true' && needs.verify-release.outputs.dry_run == 'false' && needs.npm.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'refs/heads/main' || github.sha }}
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.13.0
+          package-manager-cache: false
+
+      - name: Verify published npm package
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.verify-release.outputs.release_version }}
+          EXPECTED_INTEGRITY: ${{ needs.npm-prepare.outputs.integrity }}
+          NPM_EXPECTED_OWNER: ${{ vars.NPM_EXPECTED_OWNER || 'dtcristo' }}
+        run: |
+          ./scripts/publish-npm-package \
+            --verify-published \
+            --version "$RELEASE_VERSION" \
+            --integrity "$EXPECTED_INTEGRITY" \
+            --expected-owner "$NPM_EXPECTED_OWNER" \
+            --repository "$REPOSITORY"
 
   npm-dry-run:
     name: Dry-run npm recovery

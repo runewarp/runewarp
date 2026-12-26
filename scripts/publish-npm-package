@@ -2,26 +2,56 @@
 # frozen_string_literal: true
 
 require_relative "lib/runewarp"
-require_relative "lib/runewarp/npm_recovery"
+require_relative "lib/runewarp/npm_publish"
 
-USAGE = "publish-npm-package --version VERSION --repo-root PATH [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--registry URL] --dry-run"
+USAGE = <<~USAGE.strip
+  publish-npm-package (--dry-run | --prepare | --publish | --verify-published) [options]
+    --dry-run --version VERSION --repo-root PATH [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--registry URL]
+    --prepare --version VERSION --repo-root PATH --out DIR [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--github-output PATH]
+    --publish --version VERSION --tarball PATH --sha256 HEX --integrity SRI --commit SHA [--repository OWNER/REPO] [--workflow-commit SHA] [--registry URL]
+    --verify-published --version VERSION --integrity SRI --expected-owner OWNER [--repository OWNER/REPO] [--registry URL]
+USAGE
 
 Runewarp::Core.run_cli do
+  modes = []
   version = nil
   repo_root = nil
+  out = nil
+  tarball = nil
+  sha256 = nil
+  integrity = nil
+  expected_owner = Runewarp::NpmPublish::DEFAULT_EXPECTED_OWNER
   repository = "runewarp/runewarp"
   workflow_commit = nil
   commit = nil
   registry = Runewarp::NpmRecovery::DEFAULT_REGISTRY
-  dry_run = false
+  github_output = nil
 
   args = ARGV.dup
   while (arg = args.shift)
     case arg
+    when "--dry-run"
+      modes << :dry_run
+    when "--prepare"
+      modes << :prepare
+    when "--publish"
+      modes << :publish
+    when "--verify-published"
+      modes << :verify_published
     when "--version"
       version = args.shift
     when "--repo-root"
       repo_root = args.shift
+    when "--out"
+      out = args.shift
+    when "--tarball"
+      tarball = args.shift
+    when "--sha256"
+      sha256 = args.shift
+    when "--integrity"
+      integrity = args.shift
+    when "--expected-owner"
+      expected_owner = args.shift
     when "--repository"
       repository = args.shift
     when "--workflow-commit"
@@ -30,28 +60,64 @@ Runewarp::Core.run_cli do
       commit = args.shift
     when "--registry"
       registry = args.shift
-    when "--dry-run"
-      dry_run = true
+    when "--github-output"
+      github_output = args.shift
     else
       Runewarp::Core.usage_error(USAGE)
     end
   end
 
-  if version.to_s.empty? || repo_root.to_s.empty?
-    Runewarp::Core.usage_error(USAGE)
-  end
+  Runewarp::Core.usage_error(USAGE) if modes.empty?
+  Runewarp::Core.die("specify exactly one mode (--dry-run, --prepare, --publish, or --verify-published)") if modes.uniq.length != 1
 
-  unless dry_run
-    Runewarp::Core.die("live npm publishing is not enabled yet; pass --dry-run to rehearse recovery")
+  case modes.first
+  when :dry_run
+    Runewarp::Core.usage_error(USAGE) if version.to_s.empty? || repo_root.to_s.empty?
+    Runewarp::NpmRecovery.dry_run!(
+      version: version,
+      repo_root: repo_root,
+      repository: repository,
+      workflow_commit: workflow_commit,
+      expected_commit: commit,
+      registry_url: registry,
+      step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
+    )
+  when :prepare
+    Runewarp::Core.usage_error(USAGE) if version.to_s.empty? || repo_root.to_s.empty? || out.to_s.empty?
+    Runewarp::NpmPublish.prepare!(
+      version: version,
+      repo_root: repo_root,
+      out: out,
+      repository: repository,
+      workflow_commit: workflow_commit,
+      expected_commit: commit,
+      github_output: github_output || ENV["GITHUB_OUTPUT"],
+      step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
+    )
+  when :publish
+    if version.to_s.empty? || tarball.to_s.empty? || sha256.to_s.empty? || integrity.to_s.empty? || commit.to_s.empty?
+      Runewarp::Core.usage_error(USAGE)
+    end
+    Runewarp::NpmPublish.publish!(
+      version: version,
+      tarball_path: tarball,
+      expected_sha256: sha256,
+      expected_integrity: integrity,
+      release_commit: commit,
+      workflow_commit: workflow_commit,
+      repository: repository,
+      registry_url: registry,
+      step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
+    )
+  when :verify_published
+    Runewarp::Core.usage_error(USAGE) if version.to_s.empty? || integrity.to_s.empty? || expected_owner.to_s.empty?
+    Runewarp::NpmPublish.verify_published!(
+      version: version,
+      integrity: integrity,
+      expected_owner: expected_owner,
+      repository: repository,
+      registry_url: registry,
+      step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
+    )
   end
-
-  Runewarp::NpmRecovery.dry_run!(
-    version: version,
-    repo_root: repo_root,
-    repository: repository,
-    workflow_commit: workflow_commit,
-    expected_commit: commit,
-    registry_url: registry,
-    step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
-  )
 end

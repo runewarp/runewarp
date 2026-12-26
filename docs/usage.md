@@ -53,7 +53,9 @@ runewarp --version
 runewarp --help
 ```
 
-One binary carries every role: `runewarp run` (Endpoint), `runewarp relay` (Relay), `runewarp relay cert` (self-signed Relay certificate), and `runewarp identity` (identity keys). Each has `--help`.
+One binary carries every role: `runewarp run` (Endpoint), `runewarp connect` (one-shot Peer TCP connection), `runewarp cloud` (management origin sign-in for managed Runewarp), `runewarp relay` (Relay), `runewarp relay cert` (self-signed Relay certificate), and `runewarp identity` (identity keys). Each has `--help`.
+
+`runewarp cloud login` accepts `--cloud <HOST[:PORT]>` (beating `RUNEWARP_CLOUD`, defaulting to `cloud.runewarp.com`), verifies the management origin's OAuth metadata and paired Control address over TLS 1.3 with X25519MLKEM768, and starts RFC 8628 device authorization. Device authorization polling and local session storage are not implemented yet, so the command exits non-zero after that verification boundary.
 
 Runewarp reads config from the XDG config directory by default, so most commands need no flags:
 

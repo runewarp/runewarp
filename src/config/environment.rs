@@ -36,6 +36,7 @@ const RESERVED_PREFIXES: &[&str] = &[
 ];
 const RESERVED_NAMES: &[&str] = &[
     "RUNEWARP_CLI_VERSION",
+    "RUNEWARP_CLOUD",
     "RUNEWARP_GIT_COMMIT",
     "RUNEWARP_IMAGE",
     "RUNEWARP_REPO_ROOT",
@@ -210,6 +211,7 @@ mod tests {
             ),
             (OsString::from("RUNEWARP_RELAY_HOSTNAME"), invalid()),
             (OsString::from("RUNEWARP_BENCH_RUN"), invalid()),
+            (OsString::from("RUNEWARP_CLOUD"), invalid()),
             (OsString::from("PATH"), invalid()),
         ];
 
@@ -280,6 +282,7 @@ mod tests {
             ("RUNEWARP_TEST_SEED_CERTIFICATE", "x"),
             ("RUNEWARP_BUILD_COMMIT", "abc"),
             ("RUNEWARP_CLI_VERSION", "0.4.0"),
+            ("RUNEWARP_CLOUD", "cloud.example.test"),
             ("RUNEWARP_TRACE_TEST_CHILD", "1"),
             ("RUNEWARP_RELAY_HOSTNAME_LOG_TEST_CHILD", "1"),
             ("RUNEWARP_CONFIG", "config.toml"),

@@ -182,11 +182,24 @@ The successful Managed downlink must carry exactly one `runewarp-contract: 2` an
 
 Trust material and the in-memory identity certificate are reloaded when establishing each new Managed-session connection, so Control CA updates and same-SPKI certificate regeneration take effect without a restart. Each Managed Relay and Managed Endpoint pins its startup SPKI identity fingerprint and refuses any key with a different fingerprint on reload or live reconnect with an actionable restart requirement, opening no new Managed stream or Tunnel dial under the changed identity and carrying no prior authorization onto another identity. Other post-start reload failures remain recoverable in-process through the existing reconnect policy.
 
+## Management origin verification
+
+`runewarp cloud login` verifies the management origin before starting OAuth device authorization (RFC 8414 and RFC 8628):
+
+1. The management origin defaults to `cloud.runewarp.com` (port 443) and can be overridden with `--cloud` or `RUNEWARP_CLOUD` (flag beats environment) in `host[:port]` form. Input is rejected before hostname normalization if it contains a scheme, userinfo, path, query, fragment, whitespace, multiple trailing dots, an empty host, port 0 or a non-numeric port, an IPv4 or IPv6 literal, or any host shape other than `cloud.<suffix>` where `<suffix>` has at least two valid DNS labels.
+2. Core fetches `GET https://<cloud>/.well-known/oauth-authorization-server` over TLS 1.3 with X25519MLKEM768 only, refuses all HTTP redirects (3xx), and bounds response size (64 KiB) and request timeout.
+3. Core checks every metadata field against the configured HTTPS origin and exact effective port before making any further request: `issuer` must equal the exact canonical origin (`https://<host>` for port 443, `https://<host>:<port>` otherwise), `device_authorization_endpoint` and `token_endpoint` must be `https://` URLs with the exact normalized host and effective port and no userinfo or fragment, and `runewarp_control` must parse as a valid Control address equal to `control.<suffix>` on the exact same effective port.
+4. Core sends the RFC 8628 device authorization request (`POST` flat `application/x-www-form-urlencoded` with `client_id=runewarp-cli` and no client secret) to the verified `device_authorization_endpoint` over the same hybrid TLS client with redirects refused, and checks that `verification_uri` and any `verification_uri_complete` match the exact HTTPS origin and port with no userinfo or fragment.
+5. `device_code` is kept private: it is never printed to stdout or stderr, never logged, redacted in `Debug` output, and zeroed on drop.
+6. `RUNEWARP_CLOUD` is reserved outside the Endpoint and Relay runtime config namespaces and skipped before UTF-8 decoding, so exporting it never affects Static mode or an independently configured Control (`--control` / `RUNEWARP_CONTROL`).
+
+Automated tests verify this boundary against local HTTPS test fixtures (including substitution, redirect, and classical-only TLS peer rejection); live service verification against a deployed management server is separate from those fixture runs.
+
 ## Crypto provider and key exchange
 
 Every TLS connection Runewarp makes or accepts uses rustls with the aws-lc-rs crypto provider, and only that provider. ring is not in the build. `web-transport-quinn` compiles `rind`, a pure-Rust cryptography library, and its rustls provider for its own keys; Core never uses them for a link. See [ADR 0015](adr/0015-aws-lc-rs-crypto-provider.md).
 
-- Controlled links require hybrid post-quantum key exchange and fail closed. Tunnel connections (both peers) and Managed sessions (to a Control server's TLS terminator) accept only TLS 1.3 with X25519MLKEM768. A peer without it fails the handshake, and the log names the peer and the requirement. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
+- Controlled links require hybrid post-quantum key exchange and fail closed. Tunnel connections (both peers), Endpoint links, Managed sessions (to a Control server's TLS terminator), and native management requests (`runewarp cloud`) accept only TLS 1.3 with X25519MLKEM768. A peer without it fails the handshake, and the log or error names the peer and the requirement. See [ADR 0016](adr/0016-controlled-links-require-hybrid-key-exchange.md).
 - Uncontrolled links prefer X25519MLKEM768 and fall back to classical groups (P-384, X25519, P-256) and TLS 1.2 when the peer doesn't offer it. This applies to Visitor TLS termination, ACME, OTLP trace export, Relay certificate checks and other outbound HTTPS. A classical-only Visitor or server still connects.
 - Hybrid key exchange protects recorded traffic against later decryption by a quantum computer. It does not change authentication. Participant identities stay ECDSA P-256, the pinned Endpoint verifier still accepts only `ecdsa_secp256r1_sha256`, and certificate chains still use classical signatures.
 - Visitor TLS passthrough is unchanged. The Visitor and the Local backend negotiate end to end, and Runewarp never sees that handshake.

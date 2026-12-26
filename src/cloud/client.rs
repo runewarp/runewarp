@@ -13,6 +13,10 @@ use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use super::api::{
+    AccountIdentity, ManagementApiError, ManagementSession, classify_auth_error,
+    parse_account_response, parse_sessions_response, validate_session_id,
+};
 use super::device::{
     DeviceAuthorizationValidationError, DeviceCode, SensitiveBuf, SensitiveBytes,
     VerifiedDeviceAuthorization, encode_device_authorization_request_body,
@@ -21,7 +25,7 @@ use super::device::{
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
 use super::token::{
-    DevicePollOptions, DeviceTokenPollOutcome, TokenPollError, VerifiedTokenResponse,
+    AccessToken, DevicePollOptions, DeviceTokenPollOutcome, TokenPollError, VerifiedTokenResponse,
     encode_device_token_request_body, parse_token_error_response, parse_token_response,
     poll_device_token_with,
 };
@@ -82,6 +86,7 @@ impl ManagementClient {
                 Method::GET,
                 "/.well-known/oauth-authorization-server",
                 None,
+                None,
             )
             .await?;
         parse_and_verify_metadata(body.as_slice(), origin).map_err(ManagementClientError::Metadata)
@@ -101,7 +106,7 @@ impl ManagementClient {
         }
         let form_body = encode_device_authorization_request_body();
         let body = self
-            .send_https_request(origin, Method::POST, &path_and_query, Some(form_body))
+            .send_https_request(origin, Method::POST, &path_and_query, Some(form_body), None)
             .await?;
         parse_and_verify_device_authorization(body.as_slice(), origin)
             .map_err(ManagementClientError::DeviceAuthorization)
@@ -131,7 +136,13 @@ impl ManagementClient {
         }
         let form_body = encode_device_token_request_body(device_code);
         let (status, body) = self
-            .send_https_request_with_status(origin, Method::POST, &path_and_query, Some(form_body))
+            .send_https_request_with_status(
+                origin,
+                Method::POST,
+                &path_and_query,
+                Some(form_body),
+                None,
+            )
             .await?;
         match status {
             StatusCode::OK => parse_token_response(body.as_slice())
@@ -168,15 +179,129 @@ impl ManagementClient {
         .await
     }
 
+    /// Queries `GET /v1/account` with bearer auth to verify live identity for `origin`.
+    pub async fn get_account(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<AccountIdentity, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, "/v1/account", None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_account_response(body.as_slice()).map_err(ManagementClientError::Api)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
+                classify_auth_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/sessions` with bearer auth to list active management sessions.
+    pub async fn list_sessions(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<Vec<ManagementSession>, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, "/v1/sessions", None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_sessions_response(body.as_slice()).map_err(ManagementClientError::Api)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
+                classify_auth_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends `DELETE /v1/sessions/<id>` with bearer auth after validating `session_id` as a safe
+    /// path segment.
+    pub async fn revoke_session(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        session_id: &str,
+    ) -> Result<(), ManagementClientError> {
+        let valid_id = validate_session_id(session_id).map_err(ManagementClientError::Api)?;
+        let path = format!("/v1/sessions/{valid_id}");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::DELETE, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
+                classify_auth_error(status, body.as_slice()),
+            )),
+            StatusCode::NOT_FOUND => Err(ManagementClientError::Api(
+                ManagementApiError::SessionNotFound,
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends `DELETE /v1/sessions/current` with bearer auth to revoke the current session.
+    pub async fn logout_current_session(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<(), ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(
+                origin,
+                Method::DELETE,
+                "/v1/sessions/current",
+                None,
+                Some(token),
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
+                classify_auth_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends `DELETE /v1/sessions` with bearer auth to revoke all management sessions.
+    pub async fn logout_all_sessions(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<(), ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(
+                origin,
+                Method::DELETE,
+                "/v1/sessions",
+                None,
+                Some(token),
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
+                classify_auth_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
     async fn send_https_request(
         &self,
         origin: &ManagementOrigin,
         method: Method,
         path_and_query: &str,
         form_body: Option<SensitiveBytes>,
+        bearer_token: Option<&AccessToken>,
     ) -> Result<SensitiveBytes, ManagementClientError> {
         let (status, body) = self
-            .send_https_request_with_status(origin, method, path_and_query, form_body)
+            .send_https_request_with_status(origin, method, path_and_query, form_body, bearer_token)
             .await?;
         if status != StatusCode::OK {
             return Err(ManagementClientError::UnexpectedStatus { status });
@@ -190,6 +315,7 @@ impl ManagementClient {
         method: Method,
         path_and_query: &str,
         form_body: Option<SensitiveBytes>,
+        bearer_token: Option<&AccessToken>,
     ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
@@ -240,7 +366,14 @@ impl ManagementClient {
                         .await
                         .map_err(ManagementClientError::Http)?;
                 let driver = tokio::spawn(conn);
-                let request = build_request(method, &authority, path_and_query, form_body, true)?;
+                let request = build_request(
+                    method,
+                    &authority,
+                    path_and_query,
+                    form_body,
+                    bearer_token,
+                    true,
+                )?;
                 let response = sender
                     .send_request(request)
                     .await
@@ -253,7 +386,14 @@ impl ManagementClient {
                     .await
                     .map_err(ManagementClientError::Http)?;
                 let driver = tokio::spawn(conn);
-                let request = build_request(method, &authority, path_and_query, form_body, false)?;
+                let request = build_request(
+                    method,
+                    &authority,
+                    path_and_query,
+                    form_body,
+                    bearer_token,
+                    false,
+                )?;
                 let response = sender
                     .send_request(request)
                     .await
@@ -273,6 +413,7 @@ fn build_request(
     authority: &str,
     path_and_query: &str,
     form_body: Option<SensitiveBytes>,
+    bearer_token: Option<&AccessToken>,
     use_h2: bool,
 ) -> Result<Request<Full<SensitiveBuf>>, ManagementClientError> {
     let uri = if use_h2 {
@@ -294,6 +435,16 @@ fn build_request(
             header::USER_AGENT,
             concat!("runewarp/", env!("CARGO_PKG_VERSION")),
         );
+
+    if let Some(token) = bearer_token {
+        let mut auth_bytes = SensitiveBytes::empty();
+        auth_bytes.extend_from_slice(b"Bearer ");
+        auth_bytes.extend_from_slice(token.expose_secret().as_bytes());
+        let mut header_value = http::HeaderValue::from_bytes(auth_bytes.as_slice())
+            .map_err(|_| ManagementClientError::InvalidBearerHeader)?;
+        header_value.set_sensitive(true);
+        builder = builder.header(header::AUTHORIZATION, header_value);
+    }
 
     if !use_h2 {
         builder = builder.header(header::HOST, authority);
@@ -397,6 +548,7 @@ pub enum ManagementClientError {
     ServerName(String),
     Tls(std::io::Error),
     InvalidRequestUri(String),
+    InvalidBearerHeader,
     Http(hyper::Error),
     Timeout,
     RedirectNotAllowed { status: StatusCode },
@@ -405,6 +557,7 @@ pub enum ManagementClientError {
     Metadata(MetadataValidationError),
     DeviceAuthorization(DeviceAuthorizationValidationError),
     TokenPoll(TokenPollError),
+    Api(ManagementApiError),
 }
 
 impl fmt::Display for ManagementClientError {
@@ -425,6 +578,9 @@ impl fmt::Display for ManagementClientError {
             Self::InvalidRequestUri(error) => {
                 write!(formatter, "invalid management request URI: {error}")
             }
+            Self::InvalidBearerHeader => {
+                formatter.write_str("invalid bearer authorization header value")
+            }
             Self::Http(error) => write!(formatter, "management HTTP error: {error}"),
             Self::Timeout => formatter.write_str("management HTTPS request timed out"),
             Self::RedirectNotAllowed { status } => write!(
@@ -442,6 +598,7 @@ impl fmt::Display for ManagementClientError {
             Self::Metadata(error) => write!(formatter, "{error}"),
             Self::DeviceAuthorization(error) => write!(formatter, "{error}"),
             Self::TokenPoll(error) => write!(formatter, "{error}"),
+            Self::Api(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -454,9 +611,11 @@ impl std::error::Error for ManagementClientError {
             Self::Metadata(error) => Some(error),
             Self::DeviceAuthorization(error) => Some(error),
             Self::TokenPoll(error) => Some(error),
+            Self::Api(error) => Some(error),
             Self::Trust(_)
             | Self::ServerName(_)
             | Self::InvalidRequestUri(_)
+            | Self::InvalidBearerHeader
             | Self::Timeout
             | Self::RedirectNotAllowed { .. }
             | Self::UnexpectedStatus { .. }

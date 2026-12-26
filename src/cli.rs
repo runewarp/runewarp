@@ -96,7 +96,12 @@ const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
 const CLOUD_EXAMPLES: &str = "\
 Examples:
   runewarp cloud login
-  runewarp cloud login --cloud cloud.example.test:8443
+  runewarp cloud status
+  runewarp cloud account show --json
+  runewarp cloud session list
+  runewarp cloud session revoke <ID>
+  runewarp cloud logout
+  runewarp cloud logout --all
 
 --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
 
@@ -122,7 +127,7 @@ pub struct Cli {
 pub enum TopLevelCommand {
     /// Run the Endpoint runtime.
     Run(RunArgs),
-    /// Sign in to managed Runewarp.
+    /// Sign in to and manage sessions for managed Runewarp.
     Cloud(CloudArgs),
     /// Carry one TCP connection to a peer's Service on stdin and stdout.
     Connect(ConnectArgs),
@@ -310,7 +315,7 @@ impl<T: KeyTable> FromArgMatches for KeyFlags<T> {
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Sign in to managed Runewarp",
+    about = "Sign in to and manage sessions for managed Runewarp",
     long_about = None,
     before_help = CLOUD_HEADER,
     subcommand_required = true,
@@ -318,6 +323,10 @@ impl<T: KeyTable> FromArgMatches for KeyFlags<T> {
     after_help = CLOUD_EXAMPLES
 )]
 pub struct CloudArgs {
+    /// Management origin in `host[:port]` form (must be `cloud.<suffix>`). Beats RUNEWARP_CLOUD;
+    /// defaults to cloud.runewarp.com.
+    #[arg(long, value_name = "HOST[:PORT]", global = true)]
+    pub cloud: Option<String>,
     #[command(subcommand)]
     pub command: CloudSubcommand,
 }
@@ -325,21 +334,81 @@ pub struct CloudArgs {
 #[derive(Debug, Subcommand)]
 pub enum CloudSubcommand {
     /// Sign in to managed Runewarp using OAuth device authorization.
-    Login(CloudLoginArgs),
+    Login,
+    /// Check local and live sign-in status for the management origin.
+    Status(CloudJsonArgs),
+    /// Inspect the signed-in account and user identity.
+    Account(CloudAccountArgs),
+    /// Inspect and revoke management sessions.
+    Session(CloudSessionArgs),
+    /// Sign out of the current management session, or all sessions with --all.
+    Logout(CloudLogoutArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudJsonArgs {
+    /// Emit a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Sign in to managed Runewarp using OAuth device authorization",
+    about = "Inspect the signed-in account and user identity",
     long_about = None,
     before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
     after_help = CLOUD_EXAMPLES
 )]
-pub struct CloudLoginArgs {
-    /// Management origin in `host[:port]` form (must be `cloud.<suffix>`). Beats RUNEWARP_CLOUD;
-    /// defaults to cloud.runewarp.com.
-    #[arg(long, value_name = "HOST[:PORT]")]
-    pub cloud: Option<String>,
+pub struct CloudAccountArgs {
+    #[command(subcommand)]
+    pub command: CloudAccountSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudAccountSubcommand {
+    /// Show the current Account and User identity.
+    Show(CloudJsonArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Inspect and revoke management sessions",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = CLOUD_EXAMPLES
+)]
+pub struct CloudSessionArgs {
+    #[command(subcommand)]
+    pub command: CloudSessionSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudSessionSubcommand {
+    /// List active management sessions.
+    List(CloudJsonArgs),
+    /// Revoke a management session by ID.
+    Revoke(CloudSessionRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudSessionRevokeArgs {
+    /// Stable management session ID to revoke.
+    #[arg(value_name = "ID")]
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudLogoutArgs {
+    /// Revoke all management sessions instead of only the current session.
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]

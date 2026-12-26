@@ -196,7 +196,7 @@ Trust material and the in-memory identity certificate are reloaded when establis
 
 ### Human and machine credential boundary
 
-Human management sessions are stored separately from machine Endpoint identity keys (`$XDG_DATA_HOME/runewarp/identity.key`) and service configuration files (`$XDG_CONFIG_HOME/runewarp/config.toml`). `runewarp cloud login` stores one scoped opaque bearer session per OS user and normalized management origin under `$XDG_STATE_HOME/runewarp/management/` (`~/.local/state/runewarp/management/`), binding the normalized origin, issuer, paired Control address, opaque bearer token, and optional metadata (`scope`, `session_id`, `user_id`, `account_id`, `created_at`).
+Human management sessions are stored separately from machine Endpoint identity keys (`$XDG_DATA_HOME/runewarp/identity.key`) and service configuration files (`$XDG_CONFIG_HOME/runewarp/config.toml`). `runewarp cloud login` stores one scoped opaque bearer session per OS user and normalized management origin under `$XDG_STATE_HOME/runewarp/management/` (`~/.local/state/runewarp/management/`), binding the normalized origin, issuer, paired Control address, opaque bearer token, and optional metadata (`scope`, `session_id`, `user_id`, `account_id`, `created_at`). Signing out or revoking management sessions never modifies or deletes Endpoint `identity.key` files, Relay keys, or service configuration files.
 
 On Unix, the session store fails closed rather than warning:
 
@@ -206,7 +206,14 @@ On Unix, the session store fails closed rather than warning:
 - replacement is serialized under an exclusive per-origin advisory file lock and written atomically via a unique `0600` temporary file, `sync_all`, and `rename`
 - any denial, expiry, cancellation, or error during replacement login leaves the previously stored session untouched
 
-Automated tests verify this boundary (origin verification, device authorization, token polling, protected storage, symlink and loose-permission refusal, prior-session preservation, and concurrent replacement) against local HTTPS test fixtures; live service verification against a deployed management server is separate from those fixture runs.
+Authenticated management reads and revocations (`runewarp cloud status`, `runewarp cloud account show`, `runewarp cloud session list`, `runewarp cloud session revoke <ID>`, and `runewarp cloud logout [--all]`) use the same TLS 1.3 with X25519MLKEM768 client, refuse all HTTP redirects, bound response size and request timeouts, keep bearer tokens out of stdout, stderr, `--json` output, logs, errors, and CLI arguments, and sanitize untrusted display labels and JSON decode errors:
+
+- `runewarp cloud session revoke <ID>` validates `<ID>` as a single safe ASCII path segment before sending `DELETE /v1/sessions/<ID>`
+- structured recent-verification challenges on `session revoke` and `logout --all` (`recent_verification_required`, `fresh_verification_required`, or `step_up_required`) exit non-zero, never auto-retry, and direct the operator to run `runewarp cloud login` and explicitly retry the command; `logout --all` preserves the local session when refused for fresh verification
+- `runewarp cloud logout` and `runewarp cloud logout --all` never hold the per-origin file lock across network I/O; after the remote request finishes, Runewarp acquires the origin lock, rereads the stored session, and deletes it only if its token still matches the session being logged out, so a newer session written by a concurrent `runewarp cloud login` survives
+- when the management server is unreachable or returns a transport or 5xx error during logout, Runewarp still removes the matching local session under lock and reports uncertain remote revocation on stderr; `logout --all` exits non-zero because global revocation could not be confirmed remotely
+
+Automated tests verify this boundary (origin verification, device authorization, token polling, protected storage, symlink and loose-permission refusal, prior-session preservation, concurrent replacement, account and session inspection, recent-verification challenges, offline logout uncertainty, and logout racing concurrent login) against local HTTPS test fixtures; live service verification against a deployed management server is separate from those fixture runs.
 
 ## Crypto provider and key exchange
 

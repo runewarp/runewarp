@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require_relative "../npm_package_test"
+require "base64"
+require "socket"
 
 class NpmPackageTest
   def test_rebuild_from_signed_release_without_workflow_artifacts
@@ -85,5 +87,118 @@ class NpmPackageTest
     result = rebuild.call({})
     assert result.success?, result.stderr
     assert_equal env["DIGEST"], Digest::SHA256.file("#{@out}/runewarp-0.4.0.tgz").hexdigest
+
+    # Workflow commit != release commit: run from the current workflow checkout (0.4.0-dev)
+    # against the separate release source checkout (--repo-root).
+    out_from_workflow = "#{@root}/out-from-workflow"
+    result = run_command("./scripts/release-archives", "rebuild-npm", "--version", @version,
+                         "--repo-root", source, "--out", out_from_workflow, env: env, chdir: REPO_ROOT)
+    assert result.success?, result.stderr
+    assert_equal env["DIGEST"], Digest::SHA256.file("#{out_from_workflow}/runewarp-0.4.0.tgz").hexdigest
+
+    # Rejects pre-0.4 versions before invoking gh.
+    result = run_command("./scripts/release-archives", "rebuild-npm", "--version", "0.3.0",
+                         "--repo-root", source, "--out", "#{@root}/out-030", env: env, chdir: REPO_ROOT)
+    refute result.success?
+    assert_includes result.stderr, "0.4.0"
+    refute File.exist?("#{@root}/out-030")
+
+    # Rejects unexpected extra release asset and missing release asset.
+    File.write("#{@bundle}/extra.bin", "sneaky")
+    result = run_command("./scripts/release-archives", "rebuild-npm", "--version", @version,
+                         "--repo-root", source, "--out", "#{@root}/out-extra", env: env, chdir: REPO_ROOT)
+    refute result.success?
+    assert_includes result.stderr, "unexpected or missing"
+    File.unlink("#{@bundle}/extra.bin")
+
+    missing = "#{@bundle}/#{Archives.archive_name(@version, TARGETS.first)}"
+    saved = File.binread(missing)
+    File.unlink(missing)
+    result = run_command("./scripts/release-archives", "rebuild-npm", "--version", @version,
+                         "--repo-root", source, "--out", "#{@root}/out-missing", env: env, chdir: REPO_ROOT)
+    refute result.success?
+    assert_includes result.stderr, "unexpected or missing"
+    File.binwrite(missing, saved)
+
+    # Full publish-npm-package --dry-run end-to-end with workflow_commit != release_commit
+    # against a loopback fixture registry (no writes, no auth headers).
+    integrity = "sha512-#{Digest::SHA512.file("#{out_from_workflow}/runewarp-0.4.0.tgz").base64digest}"
+    workflow_commit = Runewarp::Shell.capture!("git", "-C", REPO_ROOT, "rev-parse", "HEAD").strip
+    refute_equal(commit, workflow_commit)
+
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.addr[1]
+    requests = []
+    responses = [
+      JSON.generate(
+        "name" => "runewarp",
+        "dist-tags" => { "latest" => "0.3.0" },
+        "versions" => { "0.3.0" => { "name" => "runewarp", "version" => "0.3.0", "dist" => { "integrity" => "sha512-#{Base64.strict_encode64('0' * 64)}" } } }
+      ),
+      JSON.generate(
+        "name" => "runewarp",
+        "dist-tags" => { "latest" => "0.4.0" },
+        "versions" => { "0.4.0" => { "name" => "runewarp", "version" => "0.4.0", "dist" => { "integrity" => "sha512-#{Base64.strict_encode64('1' * 64)}" } } }
+      )
+    ]
+    thread = Thread.new do
+      responses.each do |body|
+        socket = server.accept
+        req = +""
+        while (line = socket.gets)
+          req << line
+          break if line == "\r\n"
+        end
+        requests << req
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+        socket.close
+      end
+    end
+
+    summary_path = "#{@root}/step-summary.md"
+    result = run_command(
+      "./scripts/publish-npm-package",
+      "--version", @version,
+      "--repo-root", source,
+      "--commit", commit,
+      "--workflow-commit", workflow_commit,
+      "--registry", "http://127.0.0.1:#{port}",
+      "--dry-run",
+      env: env.merge("GITHUB_STEP_SUMMARY" => summary_path),
+      chdir: REPO_ROOT
+    )
+    assert result.success?, result.stderr
+    parsed = JSON.parse(result.stdout)
+    assert_equal(workflow_commit, parsed.fetch("workflow_commit"))
+    assert_equal(commit, parsed.fetch("release_commit"))
+    assert_equal(false, parsed.fetch("workflow_matches_release"))
+    assert_equal(integrity, parsed.fetch("integrity"))
+    assert_equal("absent", parsed.fetch("registry_state"))
+    assert_equal("publish_latest", parsed.fetch("next_action"))
+    summary = File.read(summary_path, encoding: "utf-8")
+    assert_includes(summary, workflow_commit)
+    assert_includes(summary, commit)
+    assert_includes(summary, integrity)
+
+    # Second call sees conflicting integrity and fails closed.
+    result = run_command(
+      "./scripts/publish-npm-package",
+      "--version", @version,
+      "--repo-root", source,
+      "--commit", commit,
+      "--workflow-commit", workflow_commit,
+      "--registry", "http://127.0.0.1:#{port}",
+      "--dry-run",
+      env: env.merge("GITHUB_STEP_SUMMARY" => summary_path),
+      chdir: REPO_ROOT
+    )
+    thread.join
+    server.close
+    refute result.success?
+    assert_includes(result.stderr, "conflicting npm package")
+    requests.each do |req|
+      assert_match(%r{\AGET /runewarp HTTP/1\.1\r\n}, req)
+      refute_match(/authorization:/i, req)
+    end
   end
 end

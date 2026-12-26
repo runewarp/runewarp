@@ -6,9 +6,11 @@ require "json"
 module Runewarp
   # Validates a published GitHub Release before downstream publish channels promote
   # Docker tags, publish the crate, update the Homebrew tap, publish AUR packages,
-  # or run post-publish verification.
+  # rehearse npm recovery, or run post-publish verification.
   module PublishRelease
-    VALID_TARGETS = %w[docker crates homebrew aur verify].freeze
+    RELEASE_EVENT_TARGETS = %w[docker crates homebrew aur verify].freeze
+    VALID_TARGETS = %w[docker crates homebrew aur npm verify].freeze
+    NPM_MIN_VERSION = "0.4.0"
 
     module_function
 
@@ -76,7 +78,7 @@ module Runewarp
         repository: repository,
         image_repository: image_repository,
         release: release,
-        selected_targets: VALID_TARGETS,
+        selected_targets: RELEASE_EVENT_TARGETS,
         dry_run: false,
         signer: signer,
         github_output: github_output
@@ -85,9 +87,10 @@ module Runewarp
 
     def verify_dispatch_event!(repository:, image_repository:, release_tag:, targets:, dry_run:, signer:, github_output:)
       tag = release_tag.to_s.strip
-      ReleaseMetadata.version_from_tag(tag)
+      version = ReleaseMetadata.version_from_tag(tag)
       selected_targets = parse_targets(targets)
       is_dry_run = parse_dry_run(dry_run)
+      validate_target_constraints!(tag: tag, version: version, selected_targets: selected_targets, dry_run: is_dry_run)
 
       release = fetch_published_release_by_tag!(repository, tag)
       Core.die("release #{tag} (id #{release['id']}) is still a draft") if release["draft"] == true
@@ -105,9 +108,21 @@ module Runewarp
       )
     end
 
+    def validate_target_constraints!(tag:, version:, selected_targets:, dry_run:)
+      return unless selected_targets.include?("npm")
+
+      unless ReleaseContract.since?(version, NPM_MIN_VERSION)
+        Core.die("npm target requires release #{NPM_MIN_VERSION} or later; #{tag} is unsupported (0.3.0 is untouched)")
+      end
+      unless dry_run
+        Core.die("npm target supports dry_run=true only; live npm publishing is not enabled yet")
+      end
+    end
+
     def verify_published_release!(repository:, image_repository:, release:, selected_targets:, dry_run:, signer:, github_output:)
       tag = release.fetch("tag_name")
       version = ReleaseMetadata.version_from_tag(tag)
+      validate_target_constraints!(tag: tag, version: version, selected_targets: selected_targets, dry_run: dry_run)
       release_id = release.fetch("id")
       docker_selected = selected_targets.include?("docker")
 

@@ -1,0 +1,57 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require_relative "lib/runewarp"
+require_relative "lib/runewarp/npm_recovery"
+
+USAGE = "publish-npm-package --version VERSION --repo-root PATH [--repository OWNER/REPO] [--workflow-commit SHA] [--commit SHA] [--registry URL] --dry-run"
+
+Runewarp::Core.run_cli do
+  version = nil
+  repo_root = nil
+  repository = "runewarp/runewarp"
+  workflow_commit = nil
+  commit = nil
+  registry = Runewarp::NpmRecovery::DEFAULT_REGISTRY
+  dry_run = false
+
+  args = ARGV.dup
+  while (arg = args.shift)
+    case arg
+    when "--version"
+      version = args.shift
+    when "--repo-root"
+      repo_root = args.shift
+    when "--repository"
+      repository = args.shift
+    when "--workflow-commit"
+      workflow_commit = args.shift
+    when "--commit"
+      commit = args.shift
+    when "--registry"
+      registry = args.shift
+    when "--dry-run"
+      dry_run = true
+    else
+      Runewarp::Core.usage_error(USAGE)
+    end
+  end
+
+  if version.to_s.empty? || repo_root.to_s.empty?
+    Runewarp::Core.usage_error(USAGE)
+  end
+
+  unless dry_run
+    Runewarp::Core.die("live npm publishing is not enabled yet; pass --dry-run to rehearse recovery")
+  end
+
+  Runewarp::NpmRecovery.dry_run!(
+    version: version,
+    repo_root: repo_root,
+    repository: repository,
+    workflow_commit: workflow_commit,
+    expected_commit: commit,
+    registry_url: registry,
+    step_summary_path: ENV["GITHUB_STEP_SUMMARY"]
+  )
+end

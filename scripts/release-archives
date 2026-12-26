@@ -66,10 +66,10 @@ Runewarp::Core.run_cli do
     Runewarp::PackageLint.lint!(dir: fetch.(:dir), version: fetch.(:version))
   when "pack-npm"
     require_relative "lib/runewarp/npm_package"
-    Runewarp::NpmPackage.pack!(dir: fetch.(:dir), out: fetch.(:out))
+    Runewarp::NpmPackage.pack!(dir: fetch.(:dir), out: fetch.(:out), repo_root: options[:repo_root] || Runewarp::NpmPackage::ROOT)
   when "rebuild-npm"
     require_relative "lib/runewarp/npm_package"
-    Runewarp::NpmPackage.rebuild!(version: fetch.(:version), out: fetch.(:out))
+    Runewarp::NpmPackage.rebuild!(version: fetch.(:version), out: fetch.(:out), repo_root: options[:repo_root] || Runewarp::NpmPackage::ROOT)
   when "smoke-npm"
     require_relative "lib/runewarp/npm_package"
     Runewarp::NpmPackage.smoke_candidate!(dir: fetch.(:dir), version: fetch.(:version), commit: fetch.(:commit), sha256: fetch.(:sha256))

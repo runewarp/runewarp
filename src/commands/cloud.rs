@@ -119,10 +119,12 @@ struct SessionListJson {
 }
 
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
+    let secret = session.access_token.expose_secret();
     session
         .session_id
         .as_deref()
         .and_then(|value| validate_session_id(value.trim()).ok())
+        .filter(|value| secret.is_empty() || !value.contains(secret))
         .map(str::to_owned)
 }
 
@@ -407,11 +409,31 @@ async fn run_session_list(
     Ok(())
 }
 
+fn format_revoke_retry_command(
+    id: &str,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let base = format_cloud_command("runewarp cloud session revoke", origin, explicit_cloud);
+    if id.starts_with('-') {
+        format!("{base} -- {id}")
+    } else {
+        format!("{base} {id}")
+    }
+}
+
 async fn run_session_revoke(
     origin: ManagementOrigin,
     explicit_cloud: bool,
     args: CloudSessionRevokeArgs,
 ) -> CommandResult {
+    if args.id.eq_ignore_ascii_case("current") {
+        let logout_cmd = format_cloud_command("runewarp cloud logout", &origin, explicit_cloud);
+        return Err(format!(
+            "cannot revoke the current session with `session revoke`; run `{logout_cmd}` instead"
+        )
+        .into());
+    }
     validate_session_id(&args.id)?;
 
     let store = SessionStore::open_default()?;
@@ -449,11 +471,7 @@ async fn run_session_revoke(
             Ok(())
         }
         Err(ManagementClientError::Api(ManagementApiError::RecentVerificationRequired)) => {
-            let retry_cmd = format_cloud_command(
-                &format!("runewarp cloud session revoke {}", args.id),
-                &origin,
-                explicit_cloud,
-            );
+            let retry_cmd = format_revoke_retry_command(&args.id, &origin, explicit_cloud);
             Err(format!(
                 "revoking session `{}` requires recent verification; run `{login_hint}` and then explicitly retry `{retry_cmd}`",
                 args.id
@@ -760,5 +778,49 @@ mod tests {
             serde_json::to_string(&StatusJson::from_local_error("unreachable", &session)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert!(parsed.get("session_id").is_none());
+
+        // Stored session_id containing the active bearer token must be omitted even if syntactically valid.
+        let reflected_session = StoredSession {
+            session_id: Some("rw_tok_stored_meta_check".to_owned()),
+            ..session
+        };
+        let account_without_sid = AccountIdentity {
+            account_id: "acct_01".to_owned(),
+            account_name: Some("Acme".to_owned()),
+            user_id: "usr_01".to_owned(),
+            user_email: None,
+            user_name: None,
+            session_id: None,
+        };
+        for encoded in [
+            serde_json::to_string(&StatusJson::signed_in(
+                &reflected_session,
+                &account_without_sid,
+            ))
+            .unwrap(),
+            serde_json::to_string(&StatusJson::from_local_error(
+                "unreachable",
+                &reflected_session,
+            ))
+            .unwrap(),
+        ] {
+            assert!(!encoded.contains("rw_tok_stored_meta_check"));
+            let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert!(parsed.get("session_id").is_none());
+        }
+
+        // Leading-hyphen IDs place `--cloud` before `-- <ID>` so retry commands stay valid.
+        assert_eq!(
+            super::format_revoke_retry_command("-abc", &default_origin, false),
+            "runewarp cloud session revoke -- -abc"
+        );
+        assert_eq!(
+            super::format_revoke_retry_command("-abc", &default_origin, true),
+            "runewarp cloud session revoke --cloud cloud.runewarp.com -- -abc"
+        );
+        assert_eq!(
+            super::format_revoke_retry_command("sess_01", &default_origin, true),
+            "runewarp cloud session revoke --cloud cloud.runewarp.com sess_01"
+        );
     }
 }

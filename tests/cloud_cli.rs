@@ -1979,8 +1979,8 @@ mod cli_fixture_tests {
         let addr = server.addr;
         for (bad_id, expected_substr) in [
             ("../other", "invalid session ID"),
-            ("current", "invalid session ID"),
-            ("CURRENT", "invalid session ID"),
+            ("current", "runewarp cloud logout"),
+            ("CURRENT", "runewarp cloud logout"),
             ("sess;whoami", "invalid session ID"),
             ("sess_test_01", "runewarp cloud logout"),
         ] {
@@ -2107,7 +2107,7 @@ mod cli_fixture_tests {
         assert!(
             stderr.contains("runewarp cloud login --cloud cloud.runewarp.com")
                 && stderr.contains(
-                    "runewarp cloud session revoke sess_test_02 --cloud cloud.runewarp.com"
+                    "runewarp cloud session revoke --cloud cloud.runewarp.com sess_test_02"
                 ),
             "explicit --cloud cloud.runewarp.com must be preserved in guidance: {stderr}"
         );
@@ -2208,6 +2208,89 @@ mod cli_fixture_tests {
             assert!(
                 stderr.contains("reflected the active bearer token"),
                 "expected reflected-secret error, got: {stderr}"
+            );
+        }
+
+        // Also verify a stored session_id equal to the active bearer token is omitted on both
+        // online reads (when `/v1/account` omits session_id) and offline/unreachable reads.
+        let clean_server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.account_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "account": { "id": "acct_01", "name": "Acme" },
+                    "user": { "id": "usr_01" }
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let clean_origin = format!("{host}:{}", clean_server.addr.port());
+        let parsed_clean = runewarp::cloud::ManagementOrigin::parse(&clean_origin)?;
+        let store =
+            runewarp::cloud::SessionStore::new(state_dir.path().join("runewarp/management"));
+        store.save(
+            &parsed_clean,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_clean.authority(),
+                issuer: parsed_clean.https_origin(),
+                control: parsed_clean.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new(SECRET_ACCESS_TOKEN.to_owned())?,
+                scope: None,
+                session_id: Some(SECRET_ACCESS_TOKEN.to_owned()),
+                user_id: None,
+                account_id: None,
+                created_at: None,
+            },
+        )?;
+
+        let ca_online = clean_server.ca_path.clone();
+        let addr_online = clean_server.addr;
+        let closed_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        let addr_offline = SocketAddr::from((Ipv4Addr::LOCALHOST, closed_port));
+        let st2 = state_dir.path().to_path_buf();
+        let orig2 = clean_origin.clone();
+        let stored_outputs = tokio::task::spawn_blocking(move || {
+            vec![
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_online,
+                    &st2,
+                    &["status", "--json", "--cloud", &orig2],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_online,
+                    &st2,
+                    &["status", "--cloud", &orig2],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_offline,
+                    &st2,
+                    &["status", "--json", "--cloud", &orig2],
+                    None,
+                ),
+            ]
+        })
+        .await?;
+        assert!(stored_outputs[0].status.success());
+        assert!(stored_outputs[1].status.success());
+        assert!(!stored_outputs[2].status.success());
+        for out in &stored_outputs {
+            let stdout = String::from_utf8(out.stdout.clone())?;
+            let stderr = String::from_utf8(out.stderr.clone())?;
+            assert!(
+                !stdout.contains(SECRET_ACCESS_TOKEN) && !stderr.contains(SECRET_ACCESS_TOKEN),
+                "stored session_id containing bearer token leaked:\nstdout={stdout}\nstderr={stderr}"
             );
         }
 

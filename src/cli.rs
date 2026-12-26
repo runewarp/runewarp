@@ -88,9 +88,17 @@ Examples:
 Each flag beats its RUNEWARP_RELAY_* variable, which beats the key in relay.toml.";
 
 const RUN_HEADER: &str = "Runewarp Endpoint";
+const CLOUD_HEADER: &str = "Managed Runewarp";
 const IDENTITY_HEADER: &str = "Runewarp Endpoint Identity";
 const RELAY_HEADER: &str = "Runewarp Relay";
 const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
+
+const CLOUD_EXAMPLES: &str = "\
+Examples:
+  runewarp cloud login
+  runewarp cloud login --cloud cloud.example.test:8443
+
+--cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -114,6 +122,8 @@ pub struct Cli {
 pub enum TopLevelCommand {
     /// Run the Endpoint runtime.
     Run(RunArgs),
+    /// Sign in to managed Runewarp.
+    Cloud(CloudArgs),
     /// Carry one TCP connection to a peer's Service on stdin and stdout.
     Connect(ConnectArgs),
     /// Manage Endpoint identity.
@@ -296,6 +306,40 @@ impl<T: KeyTable> FromArgMatches for KeyFlags<T> {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Sign in to managed Runewarp",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = CLOUD_EXAMPLES
+)]
+pub struct CloudArgs {
+    #[command(subcommand)]
+    pub command: CloudSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudSubcommand {
+    /// Sign in to managed Runewarp using OAuth device authorization.
+    Login(CloudLoginArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Sign in to managed Runewarp using OAuth device authorization",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    after_help = CLOUD_EXAMPLES
+)]
+pub struct CloudLoginArgs {
+    /// Management origin in `host[:port]` form (must be `cloud.<suffix>`). Beats RUNEWARP_CLOUD;
+    /// defaults to cloud.runewarp.com.
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub cloud: Option<String>,
 }
 
 #[derive(Debug, Args)]

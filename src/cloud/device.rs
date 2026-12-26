@@ -1,0 +1,365 @@
+use std::fmt;
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use serde::{Deserialize, Deserializer};
+use url::Url;
+
+use super::metadata::{MetadataValidationError, validate_origin_https_url};
+use super::origin::ManagementOrigin;
+
+/// Default RFC 8628 polling interval in seconds when the server omits `interval`.
+pub const DEFAULT_DEVICE_POLL_INTERVAL_SECS: u64 = 5;
+
+/// Public OAuth client identifier for the native Runewarp CLI.
+pub const CLI_OAUTH_CLIENT_ID: &str = "runewarp-cli";
+
+/// Raw response bytes that may carry sensitive fields such as `device_code`.
+///
+/// Redacted in `Debug` and zeroed on drop (best-effort safe Rust zeroization).
+pub(crate) struct SensitiveBytes(Vec<u8>);
+
+impl SensitiveBytes {
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SensitiveBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SensitiveBytes([redacted])")
+    }
+}
+
+impl Drop for SensitiveBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Private RFC 8628 `device_code`.
+///
+/// Redacted in `Debug`, never implements `Display`, and zeroes its buffer on drop.
+pub struct DeviceCode(Vec<u8>);
+
+impl DeviceCode {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceCode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|value| Self(value.into_bytes()))
+    }
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeviceCode([redacted])")
+    }
+}
+
+impl Drop for DeviceCode {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Verified RFC 8628 device authorization response bound to one [`ManagementOrigin`].
+#[derive(Debug)]
+pub struct VerifiedDeviceAuthorization {
+    pub device_code: DeviceCode,
+    pub user_code: String,
+    pub verification_uri: Url,
+    pub verification_uri_complete: Option<Url>,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Deserialize)]
+struct RawDeviceAuthorizationResponse {
+    device_code: DeviceCode,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceAuthorizationValidationError {
+    InvalidJson,
+    EmptyField(&'static str),
+    InvalidUserCode,
+    InvalidDuration(&'static str),
+    InvalidVerificationUrl {
+        field: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for DeviceAuthorizationValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson => formatter.write_str("invalid device authorization response JSON"),
+            Self::EmptyField(field) => {
+                write!(
+                    formatter,
+                    "device authorization response `{field}` must not be empty"
+                )
+            }
+            Self::InvalidUserCode => formatter
+                .write_str("device authorization response `user_code` contains invalid characters"),
+            Self::InvalidDuration(field) => write!(
+                formatter,
+                "device authorization response `{field}` must be greater than zero"
+            ),
+            Self::InvalidVerificationUrl { field, reason } => write!(
+                formatter,
+                "device authorization response `{field}` is invalid: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DeviceAuthorizationValidationError {}
+
+/// Encodes the flat `application/x-www-form-urlencoded` body for the RFC 8628 device
+/// authorization request. Sends only `client_id` (public client, no client secret).
+pub(crate) fn encode_device_authorization_request_body() -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", CLI_OAUTH_CLIENT_ID)
+        .finish()
+}
+
+/// Parses and validates an RFC 8628 device authorization response against `origin`.
+pub fn parse_and_verify_device_authorization(
+    body: &[u8],
+    origin: &ManagementOrigin,
+) -> Result<VerifiedDeviceAuthorization, DeviceAuthorizationValidationError> {
+    let raw: RawDeviceAuthorizationResponse = serde_json::from_slice(body)
+        .map_err(|_| DeviceAuthorizationValidationError::InvalidJson)?;
+
+    if raw.device_code.is_empty() {
+        return Err(DeviceAuthorizationValidationError::EmptyField(
+            "device_code",
+        ));
+    }
+    if raw.user_code.trim().is_empty() {
+        return Err(DeviceAuthorizationValidationError::EmptyField("user_code"));
+    }
+    if raw.user_code.chars().any(char::is_control) {
+        return Err(DeviceAuthorizationValidationError::InvalidUserCode);
+    }
+    if raw.expires_in == 0 {
+        return Err(DeviceAuthorizationValidationError::InvalidDuration(
+            "expires_in",
+        ));
+    }
+    let interval = raw.interval.unwrap_or(DEFAULT_DEVICE_POLL_INTERVAL_SECS);
+    if interval == 0 {
+        return Err(DeviceAuthorizationValidationError::InvalidDuration(
+            "interval",
+        ));
+    }
+
+    let verification_uri =
+        validate_origin_https_url("verification_uri", &raw.verification_uri, origin)
+            .map_err(|error| map_url_error("verification_uri", error))?;
+    let verification_uri_complete = match raw.verification_uri_complete {
+        Some(uri) => Some(
+            validate_origin_https_url("verification_uri_complete", &uri, origin)
+                .map_err(|error| map_url_error("verification_uri_complete", error))?,
+        ),
+        None => None,
+    };
+
+    Ok(VerifiedDeviceAuthorization {
+        device_code: raw.device_code,
+        user_code: raw.user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in: raw.expires_in,
+        interval,
+    })
+}
+
+fn map_url_error(
+    field: &'static str,
+    error: MetadataValidationError,
+) -> DeviceAuthorizationValidationError {
+    match error {
+        MetadataValidationError::InvalidUrl { reason, .. } => {
+            DeviceAuthorizationValidationError::InvalidVerificationUrl { field, reason }
+        }
+        _ => DeviceAuthorizationValidationError::InvalidVerificationUrl {
+            field,
+            reason: "URL is invalid",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        CLI_OAUTH_CLIENT_ID, DEFAULT_DEVICE_POLL_INTERVAL_SECS, DeviceAuthorizationValidationError,
+        encode_device_authorization_request_body, parse_and_verify_device_authorization,
+    };
+    use crate::cloud::ManagementOrigin;
+
+    fn origin(raw: &str) -> ManagementOrigin {
+        ManagementOrigin::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn encodes_public_client_form_body_without_secret() {
+        let body = encode_device_authorization_request_body();
+        assert_eq!(body, format!("client_id={CLI_OAUTH_CLIENT_ID}"));
+        assert!(!body.contains("client_secret"));
+    }
+
+    #[test]
+    fn accepts_valid_device_authorization_and_redacts_device_code_in_debug() {
+        let origin = origin("cloud.example.test:8443");
+        let secret = "super-secret-device-code-12345";
+        let body = serde_json::to_vec(&json!({
+            "device_code": secret,
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://cloud.example.test:8443/device",
+            "verification_uri_complete": "https://cloud.example.test:8443/device?user_code=WDJB-MJHT",
+            "expires_in": 600
+        }))
+        .unwrap();
+
+        let verified = parse_and_verify_device_authorization(&body, &origin).unwrap();
+        assert_eq!(verified.user_code, "WDJB-MJHT");
+        assert_eq!(verified.interval, DEFAULT_DEVICE_POLL_INTERVAL_SECS);
+        assert_eq!(verified.expires_in, 600);
+
+        let debug = format!("{verified:?}");
+        assert!(
+            !debug.contains(secret),
+            "device_code leaked in Debug: {debug}"
+        );
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn rejects_invalid_verification_urls() {
+        let origin = origin("cloud.example.test:8443");
+        for bad_url in [
+            "http://cloud.example.test:8443/device",
+            "https://cloud.example.test/device",
+            "https://cloud.example.test:9443/device",
+            "https://evil.example.test:8443/device",
+            "https://127.0.0.1:8443/device",
+            "https://user@cloud.example.test:8443/device",
+            "https:///@cloud.example.test:8443/device",
+            "https://\\@cloud.example.test:8443/device",
+            "https://cloud.example.test:8443\\@evil.example.test/device",
+            "https://cloud.example.test:8443/device#frag",
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "device_code": "secret",
+                "user_code": "ABCD-1234",
+                "verification_uri": bad_url,
+                "expires_in": 600
+            }))
+            .unwrap();
+            assert!(
+                matches!(
+                    parse_and_verify_device_authorization(&body, &origin),
+                    Err(DeviceAuthorizationValidationError::InvalidVerificationUrl {
+                        field: "verification_uri",
+                        ..
+                    })
+                ),
+                "verification_uri: {bad_url}"
+            );
+
+            let complete_body = serde_json::to_vec(&json!({
+                "device_code": "secret",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://cloud.example.test:8443/device",
+                "verification_uri_complete": bad_url,
+                "expires_in": 600
+            }))
+            .unwrap();
+            assert!(
+                matches!(
+                    parse_and_verify_device_authorization(&complete_body, &origin),
+                    Err(DeviceAuthorizationValidationError::InvalidVerificationUrl {
+                        field: "verification_uri_complete",
+                        ..
+                    })
+                ),
+                "verification_uri_complete: {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_codes_and_zero_durations() {
+        let origin = origin("cloud.example.test");
+        let empty_device = serde_json::to_vec(&json!({
+            "device_code": "",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://cloud.example.test/device",
+            "expires_in": 600
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_verify_device_authorization(&empty_device, &origin).unwrap_err(),
+            DeviceAuthorizationValidationError::EmptyField("device_code")
+        );
+
+        let zero_expires = serde_json::to_vec(&json!({
+            "device_code": "secret",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://cloud.example.test/device",
+            "expires_in": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_verify_device_authorization(&zero_expires, &origin).unwrap_err(),
+            DeviceAuthorizationValidationError::InvalidDuration("expires_in")
+        );
+
+        let zero_interval = serde_json::to_vec(&json!({
+            "device_code": "secret",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://cloud.example.test/device",
+            "expires_in": 600,
+            "interval": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_verify_device_authorization(&zero_interval, &origin).unwrap_err(),
+            DeviceAuthorizationValidationError::InvalidDuration("interval")
+        );
+
+        let wrong_type = br#"{"device_code":987654321098765,"user_code":"ABCD-1234"}"#;
+        let err = parse_and_verify_device_authorization(wrong_type, &origin).unwrap_err();
+        assert_eq!(err, DeviceAuthorizationValidationError::InvalidJson);
+        assert!(!err.to_string().contains("987654321098765"));
+    }
+}

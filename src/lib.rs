@@ -2,6 +2,7 @@ mod acme;
 mod acme_cache;
 mod cert_file_ops;
 mod client_hello;
+pub mod cloud;
 pub mod config;
 mod config_reload;
 mod connect_runtime;

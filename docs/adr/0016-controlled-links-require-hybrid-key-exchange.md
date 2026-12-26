@@ -39,3 +39,7 @@ The messages state the requirement instead of claiming the cause. A `handshake_f
 ## Amendment, 14 December 2026
 
 Endpoint links are controlled links too: Runewarp runs both ends. Their inner QUIC uses the same TLS 1.3 and X25519MLKEM768-only builders, with no SNI and no 0-RTT, so the Relay forwarding them cannot downgrade the key exchange. The hybrid inner Initial is one reason a link needs a 1,247-byte inner packet and fails on a minimum 1,280-byte IPv6 path where Visitor TCP still works; see [protocol](../protocol.md#size-checks).
+
+## Amendment, 26 December 2026
+
+Native management requests made by `runewarp cloud` are controlled links too: Runewarp runs the CLI and managed Runewarp runs the HTTPS edge. Metadata discovery (`/.well-known/oauth-authorization-server`) and RFC 8628 device authorization requests use `crypto::controlled_client_config_builder()` with TLS 1.3 and X25519MLKEM768 only and fail closed against a classical-only peer. When a handshake fails in a way that may mean the server lacks TLS 1.3 or X25519MLKEM768, the CLI reports `management TLS handshake failed: the management server's TLS terminator must support hybrid post-quantum key exchange (TLS 1.3 with X25519MLKEM768); upgrade it if it doesn't`, followed by the TLS error.

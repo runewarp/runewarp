@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
@@ -15,7 +16,7 @@ use tokio_rustls::TlsConnector;
 
 use super::api::{
     AccountIdentity, ManagementApiError, ManagementSession, classify_auth_error,
-    parse_account_response, parse_sessions_response, validate_session_id,
+    parse_account_response_checked, parse_sessions_response_checked, validate_session_id,
 };
 use super::device::{
     DeviceAuthorizationValidationError, DeviceCode, SensitiveBuf, SensitiveBytes,
@@ -189,9 +190,8 @@ impl ManagementClient {
             .send_https_request_with_status(origin, Method::GET, "/v1/account", None, Some(token))
             .await?;
         match status {
-            StatusCode::OK => {
-                parse_account_response(body.as_slice()).map_err(ManagementClientError::Api)
-            }
+            StatusCode::OK => parse_account_response_checked(body.as_slice(), Some(token))
+                .map_err(ManagementClientError::Api),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
                 classify_auth_error(status, body.as_slice()),
             )),
@@ -209,9 +209,8 @@ impl ManagementClient {
             .send_https_request_with_status(origin, Method::GET, "/v1/sessions", None, Some(token))
             .await?;
         match status {
-            StatusCode::OK => {
-                parse_sessions_response(body.as_slice()).map_err(ManagementClientError::Api)
-            }
+            StatusCode::OK => parse_sessions_response_checked(body.as_slice(), Some(token))
+                .map_err(ManagementClientError::Api),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
                 classify_auth_error(status, body.as_slice()),
             )),
@@ -440,7 +439,7 @@ fn build_request(
         let mut auth_bytes = SensitiveBytes::empty();
         auth_bytes.extend_from_slice(b"Bearer ");
         auth_bytes.extend_from_slice(token.expose_secret().as_bytes());
-        let mut header_value = http::HeaderValue::from_bytes(auth_bytes.as_slice())
+        let mut header_value = http::HeaderValue::from_maybe_shared(Bytes::from_owner(auth_bytes))
             .map_err(|_| ManagementClientError::InvalidBearerHeader)?;
         header_value.set_sensitive(true);
         builder = builder.header(header::AUTHORIZATION, header_value);

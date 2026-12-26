@@ -17,19 +17,26 @@ use crate::cli::{
 };
 
 pub(super) async fn run(args: CloudArgs) -> CommandResult {
+    let explicit_cloud = args.cloud.is_some();
     let origin =
         ManagementOrigin::resolve_os(args.cloud.as_deref(), env::var_os(RUNEWARP_CLOUD_ENV))?;
     match args.command {
         CloudSubcommand::Login => run_login(origin).await,
-        CloudSubcommand::Status(opts) => run_status(origin, opts).await,
+        CloudSubcommand::Status(opts) => run_status(origin, explicit_cloud, opts).await,
         CloudSubcommand::Account(account) => match account.command {
-            CloudAccountSubcommand::Show(opts) => run_account_show(origin, opts).await,
+            CloudAccountSubcommand::Show(opts) => {
+                run_account_show(origin, explicit_cloud, opts).await
+            }
         },
         CloudSubcommand::Session(session) => match session.command {
-            CloudSessionSubcommand::List(opts) => run_session_list(origin, opts).await,
-            CloudSessionSubcommand::Revoke(revoke) => run_session_revoke(origin, revoke).await,
+            CloudSessionSubcommand::List(opts) => {
+                run_session_list(origin, explicit_cloud, opts).await
+            }
+            CloudSessionSubcommand::Revoke(revoke) => {
+                run_session_revoke(origin, explicit_cloud, revoke).await
+            }
         },
-        CloudSubcommand::Logout(logout) => run_logout(origin, logout).await,
+        CloudSubcommand::Logout(logout) => run_logout(origin, explicit_cloud, logout).await,
     }
 }
 
@@ -111,6 +118,14 @@ struct SessionListJson {
     sessions: Vec<ManagementSession>,
 }
 
+fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
+    session
+        .session_id
+        .as_deref()
+        .and_then(|value| validate_session_id(value.trim()).ok())
+        .map(str::to_owned)
+}
+
 impl StatusJson {
     fn signed_out(origin: &ManagementOrigin) -> Self {
         Self {
@@ -133,7 +148,7 @@ impl StatusJson {
             session_id: account
                 .session_id
                 .clone()
-                .or_else(|| session.session_id.clone()),
+                .or_else(|| validated_stored_session_id(session)),
             account: Some(AccountSummaryJson {
                 id: account.account_id.clone(),
                 name: account.account_name.clone(),
@@ -152,19 +167,23 @@ impl StatusJson {
             origin: session.origin.clone(),
             issuer: session.issuer.clone(),
             control: session.control.to_string(),
-            session_id: session.session_id.clone(),
+            session_id: validated_stored_session_id(session),
             account: None,
             user: None,
         }
     }
 }
 
-fn format_login_hint(origin: &ManagementOrigin) -> String {
-    if origin.authority() == DEFAULT_MANAGEMENT_HOST {
-        "runewarp cloud login".to_owned()
+fn format_cloud_command(base: &str, origin: &ManagementOrigin, explicit_cloud: bool) -> String {
+    if explicit_cloud || origin.authority() != DEFAULT_MANAGEMENT_HOST {
+        format!("{base} --cloud {}", origin.authority())
     } else {
-        format!("runewarp cloud login --cloud {}", origin.authority())
+        base.to_owned()
     }
+}
+
+fn format_login_hint(origin: &ManagementOrigin, explicit_cloud: bool) -> String {
+    format_cloud_command("runewarp cloud login", origin, explicit_cloud)
 }
 
 fn write_json_stdout<T: Serialize>(value: &T) -> io::Result<()> {
@@ -199,17 +218,22 @@ fn write_account_identity_human(
         (None, Some(email)) => writeln!(stdout, "User:    {} ({email})", account.user_id)?,
         (None, None) => writeln!(stdout, "User:    {}", account.user_id)?,
     }
+    let validated_local_id = validated_stored_session_id(session);
     if let Some(session_id) = account
         .session_id
         .as_deref()
-        .or(session.session_id.as_deref())
+        .or(validated_local_id.as_deref())
     {
         writeln!(stdout, "Session: {session_id}")?;
     }
     Ok(())
 }
 
-async fn run_status(origin: ManagementOrigin, opts: CloudJsonArgs) -> CommandResult {
+async fn run_status(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    opts: CloudJsonArgs,
+) -> CommandResult {
     let store = SessionStore::open_default()?;
     let Some(session) = store.load(&origin)? else {
         if opts.json {
@@ -225,7 +249,7 @@ async fn run_status(origin: ManagementOrigin, opts: CloudJsonArgs) -> CommandRes
 
     let (config, _) = build_client_settings()?;
     let client = ManagementClient::new(config);
-    let login_hint = format_login_hint(&origin);
+    let login_hint = format_login_hint(&origin, explicit_cloud);
 
     match client.get_account(&origin, &session.access_token).await {
         Ok(account) => {
@@ -275,9 +299,13 @@ async fn run_status(origin: ManagementOrigin, opts: CloudJsonArgs) -> CommandRes
     }
 }
 
-async fn run_account_show(origin: ManagementOrigin, opts: CloudJsonArgs) -> CommandResult {
+async fn run_account_show(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    opts: CloudJsonArgs,
+) -> CommandResult {
     let store = SessionStore::open_default()?;
-    let login_hint = format_login_hint(&origin);
+    let login_hint = format_login_hint(&origin, explicit_cloud);
     let Some(session) = store.load(&origin)? else {
         if opts.json {
             write_json_stdout(&StatusJson::signed_out(&origin))?;
@@ -328,9 +356,13 @@ async fn run_account_show(origin: ManagementOrigin, opts: CloudJsonArgs) -> Comm
     }
 }
 
-async fn run_session_list(origin: ManagementOrigin, opts: CloudJsonArgs) -> CommandResult {
+async fn run_session_list(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    opts: CloudJsonArgs,
+) -> CommandResult {
     let store = SessionStore::open_default()?;
-    let login_hint = format_login_hint(&origin);
+    let login_hint = format_login_hint(&origin, explicit_cloud);
     let Some(session) = store.load(&origin)? else {
         return Err(format!(
             "not signed in to {}; run `{login_hint}`",
@@ -377,12 +409,13 @@ async fn run_session_list(origin: ManagementOrigin, opts: CloudJsonArgs) -> Comm
 
 async fn run_session_revoke(
     origin: ManagementOrigin,
+    explicit_cloud: bool,
     args: CloudSessionRevokeArgs,
 ) -> CommandResult {
     validate_session_id(&args.id)?;
 
     let store = SessionStore::open_default()?;
-    let login_hint = format_login_hint(&origin);
+    let login_hint = format_login_hint(&origin, explicit_cloud);
     let Some(session) = store.load(&origin)? else {
         return Err(format!(
             "not signed in to {}; run `{login_hint}`",
@@ -390,6 +423,15 @@ async fn run_session_revoke(
         )
         .into());
     };
+
+    if session.session_id.as_deref() == Some(args.id.as_str()) {
+        let logout_cmd = format_cloud_command("runewarp cloud logout", &origin, explicit_cloud);
+        return Err(format!(
+            "cannot revoke the current session `{}` with `session revoke`; run `{logout_cmd}` instead",
+            args.id
+        )
+        .into());
+    }
 
     let (config, _) = build_client_settings()?;
     let client = ManagementClient::new(config);
@@ -407,15 +449,11 @@ async fn run_session_revoke(
             Ok(())
         }
         Err(ManagementClientError::Api(ManagementApiError::RecentVerificationRequired)) => {
-            let retry_cmd = if origin.authority() == DEFAULT_MANAGEMENT_HOST {
-                format!("runewarp cloud session revoke {}", args.id)
-            } else {
-                format!(
-                    "runewarp cloud session revoke {} --cloud {}",
-                    args.id,
-                    origin.authority()
-                )
-            };
+            let retry_cmd = format_cloud_command(
+                &format!("runewarp cloud session revoke {}", args.id),
+                &origin,
+                explicit_cloud,
+            );
             Err(format!(
                 "revoking session `{}` requires recent verification; run `{login_hint}` and then explicitly retry `{retry_cmd}`",
                 args.id
@@ -426,9 +464,13 @@ async fn run_session_revoke(
     }
 }
 
-async fn run_logout(origin: ManagementOrigin, args: CloudLogoutArgs) -> CommandResult {
+async fn run_logout(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudLogoutArgs,
+) -> CommandResult {
     let store = SessionStore::open_default()?;
-    let login_hint = format_login_hint(&origin);
+    let login_hint = format_login_hint(&origin, explicit_cloud);
     let Some(session) = store.load(&origin)? else {
         if args.all {
             return Err(format!(
@@ -472,11 +514,8 @@ async fn run_logout(origin: ManagementOrigin, args: CloudLogoutArgs) -> CommandR
                 Ok(())
             }
             Err(ManagementClientError::Api(ManagementApiError::RecentVerificationRequired)) => {
-                let retry_cmd = if origin.authority() == DEFAULT_MANAGEMENT_HOST {
-                    "runewarp cloud logout --all".to_owned()
-                } else {
-                    format!("runewarp cloud logout --all --cloud {}", origin.authority())
-                };
+                let retry_cmd =
+                    format_cloud_command("runewarp cloud logout --all", &origin, explicit_cloud);
                 Err(format!(
                     "revoking all sessions requires recent verification; local session was preserved. Run `{login_hint}` and then explicitly retry `{retry_cmd}`"
                 )
@@ -503,11 +542,7 @@ async fn run_logout(origin: ManagementOrigin, args: CloudLogoutArgs) -> CommandR
         if let Err(ManagementClientError::Api(ManagementApiError::RecentVerificationRequired)) =
             remote_result
         {
-            let retry_cmd = if origin.authority() == DEFAULT_MANAGEMENT_HOST {
-                "runewarp cloud logout".to_owned()
-            } else {
-                format!("runewarp cloud logout --cloud {}", origin.authority())
-            };
+            let retry_cmd = format_cloud_command("runewarp cloud logout", &origin, explicit_cloud);
             return Err(format!(
                 "signing out requires recent verification; local session was preserved. Run `{login_hint}` and then explicitly retry `{retry_cmd}`"
             )
@@ -695,5 +730,35 @@ mod tests {
             assert!(!encoded.contains("access_token"));
             assert!(!encoded.contains("Bearer"));
         }
+    }
+
+    #[test]
+    fn json_outputs_omit_invalid_stored_session_id_and_preserve_explicit_cloud_flag() {
+        let default_origin = ManagementOrigin::parse("cloud.runewarp.com").unwrap();
+        assert_eq!(
+            super::format_cloud_command("runewarp cloud login", &default_origin, false),
+            "runewarp cloud login"
+        );
+        assert_eq!(
+            super::format_cloud_command("runewarp cloud login", &default_origin, true),
+            "runewarp cloud login --cloud cloud.runewarp.com"
+        );
+
+        let session = StoredSession {
+            version: SESSION_SCHEMA_VERSION,
+            origin: default_origin.authority(),
+            issuer: default_origin.https_origin(),
+            control: default_origin.expected_control_address().clone(),
+            access_token: AccessToken::new("rw_tok_stored_meta_check".to_owned()).unwrap(),
+            scope: None,
+            session_id: Some("sess;bad".to_owned()),
+            user_id: None,
+            account_id: None,
+            created_at: None,
+        };
+        let encoded =
+            serde_json::to_string(&StatusJson::from_local_error("unreachable", &session)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(parsed.get("session_id").is_none());
     }
 }

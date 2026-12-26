@@ -3,6 +3,8 @@ use std::fmt;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::token::AccessToken;
+
 /// Maximum accepted length for a management session identifier.
 pub const MAX_SESSION_ID_LEN: usize = 256;
 
@@ -45,13 +47,14 @@ pub enum ManagementApiError {
     Unauthorized { status: StatusCode },
     RecentVerificationRequired,
     SessionNotFound,
+    ReflectedSecret,
 }
 
 impl fmt::Display for ManagementApiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSessionId => formatter.write_str(
-                "invalid session ID: must be a non-empty single path segment with no `/`, `\\`, `..`, `?`, `#`, `%`, whitespace, or control characters",
+                "invalid session ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.`, `..`, or `current`",
             ),
             Self::InvalidResponseJson => {
                 formatter.write_str("invalid JSON response from management server")
@@ -76,26 +79,30 @@ impl fmt::Display for ManagementApiError {
                 "this action requires recent verification; run `runewarp cloud login` and retry the command",
             ),
             Self::SessionNotFound => formatter.write_str("management session not found"),
+            Self::ReflectedSecret => formatter.write_str(
+                "management server response unexpectedly reflected the active bearer token",
+            ),
         }
     }
 }
 
 impl std::error::Error for ManagementApiError {}
 
-/// Validates a management session identifier before interpolating it into `/v1/sessions/<id>`.
+/// Validates a management session identifier before interpolating it into `/v1/sessions/<id>` or
+/// displaying it in retry guidance.
 ///
-/// Rejects empty values, oversized IDs, path separators (`/`, `\`), traversal segments (`.` or
-/// `..`), query/fragment/percent delimiters (`?`, `#`, `%`), whitespace, control characters, and
-/// non-ASCII bytes.
+/// Allows only non-empty ASCII identifiers composed of `[A-Za-z0-9._-]` up to 256 bytes, and
+/// rejects `.`, `..` (anywhere), and `current` (case-insensitively) so `session revoke` cannot
+/// traverse paths, inject shell syntax, or hit `DELETE /v1/sessions/current`.
 pub fn validate_session_id(id: &str) -> Result<&str, ManagementApiError> {
     if id.is_empty()
         || id.len() > MAX_SESSION_ID_LEN
         || id == "."
         || id.contains("..")
-        || !id.bytes().all(|byte| byte.is_ascii_graphic())
-        || id
+        || id.eq_ignore_ascii_case("current")
+        || !id
             .bytes()
-            .any(|byte| matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
         return Err(ManagementApiError::InvalidSessionId);
     }
@@ -172,10 +179,38 @@ struct RawAccountResponse {
     session_id: Option<String>,
 }
 
+fn check_not_reflected(
+    value: Option<&str>,
+    active_token: Option<&AccessToken>,
+) -> Result<(), ManagementApiError> {
+    let Some(token) = active_token else {
+        return Ok(());
+    };
+    let secret = token.expose_secret();
+    if secret.is_empty() {
+        return Ok(());
+    }
+    if let Some(text) = value
+        && text.contains(secret)
+    {
+        return Err(ManagementApiError::ReflectedSecret);
+    }
+    Ok(())
+}
+
 /// Parses and validates a `GET /v1/account` JSON response.
 ///
 /// Serde diagnostics are intentionally discarded so malformed responses never leak secrets.
 pub fn parse_account_response(body: &[u8]) -> Result<AccountIdentity, ManagementApiError> {
+    parse_account_response_checked(body, None)
+}
+
+/// Parses and validates a `GET /v1/account` JSON response, additionally rejecting any response
+/// that reflects `active_token` (either raw or after terminal display sanitization).
+pub fn parse_account_response_checked(
+    body: &[u8],
+    active_token: Option<&AccessToken>,
+) -> Result<AccountIdentity, ManagementApiError> {
     let raw: RawAccountResponse =
         serde_json::from_slice(body).map_err(|_| ManagementApiError::InvalidResponseJson)?;
 
@@ -187,6 +222,23 @@ pub fn parse_account_response(body: &[u8]) -> Result<AccountIdentity, Management
         Some(user) => (user.id, user.email, user.name),
         None => (None, None, None),
     };
+
+    for candidate in [
+        nested_account_id.as_deref(),
+        nested_account_name.as_deref(),
+        nested_user_id.as_deref(),
+        nested_user_email.as_deref(),
+        nested_user_name.as_deref(),
+        raw.account_id.as_deref(),
+        raw.account_name.as_deref(),
+        raw.user_id.as_deref(),
+        raw.user_email.as_deref(),
+        raw.email.as_deref(),
+        raw.user_name.as_deref(),
+        raw.session_id.as_deref(),
+    ] {
+        check_not_reflected(candidate, active_token)?;
+    }
 
     let account_id = require_clean_field(
         nested_account_id.or(raw.account_id),
@@ -214,6 +266,17 @@ pub fn parse_account_response(body: &[u8]) -> Result<AccountIdentity, Management
         .as_deref()
         .and_then(|value| validate_session_id(value.trim()).ok())
         .map(str::to_owned);
+
+    for sanitized in [
+        Some(account_id.as_str()),
+        account_name.as_deref(),
+        Some(user_id.as_str()),
+        user_email.as_deref(),
+        user_name.as_deref(),
+        session_id.as_deref(),
+    ] {
+        check_not_reflected(sanitized, active_token)?;
+    }
 
     Ok(AccountIdentity {
         account_id,
@@ -249,6 +312,15 @@ struct RawManagementSession {
 ///
 /// Serde diagnostics are intentionally discarded so malformed responses never leak secrets.
 pub fn parse_sessions_response(body: &[u8]) -> Result<Vec<ManagementSession>, ManagementApiError> {
+    parse_sessions_response_checked(body, None)
+}
+
+/// Parses and validates a `GET /v1/sessions` JSON response, additionally rejecting any response
+/// that reflects `active_token` (either raw or after terminal display sanitization).
+pub fn parse_sessions_response_checked(
+    body: &[u8],
+    active_token: Option<&AccessToken>,
+) -> Result<Vec<ManagementSession>, ManagementApiError> {
     let envelope: RawSessionsEnvelope =
         serde_json::from_slice(body).map_err(|_| ManagementApiError::InvalidResponseJson)?;
     let raw_sessions = match envelope {
@@ -257,6 +329,15 @@ pub fn parse_sessions_response(body: &[u8]) -> Result<Vec<ManagementSession>, Ma
 
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     for raw in raw_sessions {
+        for candidate in [
+            Some(raw.id.as_str()),
+            Some(raw.created_at.as_str()),
+            raw.last_used_at.as_deref(),
+            raw.device_label.as_deref(),
+        ] {
+            check_not_reflected(candidate, active_token)?;
+        }
+
         let id = validate_session_id(raw.id.trim())
             .map_err(|_| ManagementApiError::InvalidSessionsResponse("invalid session ID"))?
             .to_owned();
@@ -264,6 +345,15 @@ pub fn parse_sessions_response(body: &[u8]) -> Result<Vec<ManagementSession>, Ma
             .map_err(ManagementApiError::InvalidSessionsResponse)?;
         let last_used_at = raw.last_used_at.as_deref().and_then(sanitize_display_text);
         let device_label = raw.device_label.as_deref().and_then(sanitize_display_text);
+
+        for sanitized in [
+            Some(id.as_str()),
+            Some(created_at.as_str()),
+            last_used_at.as_deref(),
+            device_label.as_deref(),
+        ] {
+            check_not_reflected(sanitized, active_token)?;
+        }
 
         sessions.push(ManagementSession {
             id,
@@ -335,6 +425,9 @@ mod tests {
             "",
             ".",
             "..",
+            "current",
+            "CURRENT",
+            "Current",
             "../other",
             "a/b",
             "a\\b",
@@ -342,6 +435,11 @@ mod tests {
             "sess?foo=bar",
             "sess#frag",
             "sess%2fother",
+            "sess;id",
+            "sess$(id)",
+            "sess`id`",
+            "sess'id",
+            "sess\"id",
             "sess id",
             "sess\nid",
             "sess\tid",
@@ -465,5 +563,61 @@ mod tests {
             }
         );
         assert!(!err.to_string().contains(sentinel));
+    }
+
+    #[test]
+    fn rejects_reflected_bearer_token_in_account_and_sessions_raw_and_post_sanitization() {
+        let token = super::AccessToken::new("rw_tok_secret_reflect_999".to_owned()).unwrap();
+
+        // Raw reflection in account name
+        let acct_raw = serde_json::to_vec(&json!({
+            "account": { "id": "acct_01", "name": "prefix rw_tok_secret_reflect_999 suffix" },
+            "user": { "id": "usr_01" }
+        }))
+        .unwrap();
+        assert_eq!(
+            super::parse_account_response_checked(&acct_raw, Some(&token)).unwrap_err(),
+            ManagementApiError::ReflectedSecret
+        );
+
+        // Post-sanitization reflection (split by control char that sanitizer strips)
+        let acct_sanitized = serde_json::to_vec(&json!({
+            "account": { "id": "acct_01" },
+            "user": { "id": "usr_01", "name": "rw_tok_secret_\x1breflect_999" }
+        }))
+        .unwrap();
+        assert_eq!(
+            super::parse_account_response_checked(&acct_sanitized, Some(&token)).unwrap_err(),
+            ManagementApiError::ReflectedSecret
+        );
+
+        // Raw and post-sanitization reflection in sessions device_label
+        let sess_raw = serde_json::to_vec(&json!({
+            "sessions": [{
+                "id": "sess_01",
+                "created_at": "2026-12-26T05:00:00Z",
+                "current": true,
+                "device_label": "rw_tok_secret_reflect_999"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            super::parse_sessions_response_checked(&sess_raw, Some(&token)).unwrap_err(),
+            ManagementApiError::ReflectedSecret
+        );
+
+        let sess_sanitized = serde_json::to_vec(&json!({
+            "sessions": [{
+                "id": "sess_01",
+                "created_at": "2026-12-26T05:00:00Z",
+                "current": true,
+                "device_label": "rw_tok_\x1bsecret_reflect_999"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            super::parse_sessions_response_checked(&sess_sanitized, Some(&token)).unwrap_err(),
+            ManagementApiError::ReflectedSecret
+        );
     }
 }

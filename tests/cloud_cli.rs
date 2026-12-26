@@ -415,7 +415,11 @@ mod cli_fixture_tests {
                                         entered.notify_one();
                                     }
                                     if let Some(release) = &behavior.logout_current_release {
-                                        release.notified().await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            release.notified(),
+                                        )
+                                        .await;
                                     }
                                     let reply = behavior.logout_current_reply.clone();
                                     if let Some(delay) = reply.delay {
@@ -1970,23 +1974,37 @@ mod cli_fixture_tests {
         let state_dir = tempfile::tempdir()?;
         seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
 
-        // 1. Invalid session ID rejected locally before any HTTP call
-        let ca = server.ca_path.clone();
+        // 1. Invalid session IDs (traversal, `current`, shell metacharacters, and the locally
+        //    known current session ID) are rejected locally before any HTTP call.
         let addr = server.addr;
-        let st = state_dir.path().to_path_buf();
-        let orig = origin.clone();
-        let bad = tokio::task::spawn_blocking(move || {
-            run_cloud_cmd_with_state(
-                &ca,
-                addr,
-                &st,
-                &["session", "revoke", "../other", "--cloud", &orig],
-                None,
-            )
-        })
-        .await?;
-        assert!(!bad.status.success());
-        assert!(String::from_utf8(bad.stderr)?.contains("invalid session ID"));
+        for (bad_id, expected_substr) in [
+            ("../other", "invalid session ID"),
+            ("current", "invalid session ID"),
+            ("CURRENT", "invalid session ID"),
+            ("sess;whoami", "invalid session ID"),
+            ("sess_test_01", "runewarp cloud logout"),
+        ] {
+            let ca = server.ca_path.clone();
+            let st = state_dir.path().to_path_buf();
+            let orig = origin.clone();
+            let id_owned = bad_id.to_owned();
+            let bad = tokio::task::spawn_blocking(move || {
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "revoke", &id_owned, "--cloud", &orig],
+                    None,
+                )
+            })
+            .await?;
+            assert!(!bad.status.success(), "expected failure for id={bad_id}");
+            let stderr = String::from_utf8(bad.stderr)?;
+            assert!(
+                stderr.contains(expected_substr),
+                "expected {expected_substr:?} for id={bad_id}, got: {stderr}"
+            );
+        }
         assert_eq!(server.requests().len(), 0);
 
         // 2. Valid session ID succeeds
@@ -2049,6 +2067,150 @@ mod cli_fixture_tests {
             "must never auto-retry on recent verification challenge"
         );
 
+        // 4. Explicit `--cloud cloud.runewarp.com` is preserved in step-up guidance even when
+        //    RUNEWARP_CLOUD points elsewhere.
+        let default_host_server =
+            TestManagementServer::start("cloud.runewarp.com", default_provider(), |port| {
+                let mut behavior =
+                    ServerBehavior::valid_for("cloud.runewarp.com", "control.runewarp.com", port);
+                behavior.revoke_reply = TokenReply {
+                    status: StatusCode::FORBIDDEN,
+                    location: None,
+                    body: json!({ "error": "recent_verification_required" }).to_string(),
+                    delay: None,
+                };
+                behavior
+            })
+            .await?;
+        seed_session(state_dir.path(), "cloud.runewarp.com", SECRET_ACCESS_TOKEN)?;
+        let ca = default_host_server.ca_path.clone();
+        let daddr = default_host_server.addr;
+        let st = state_dir.path().to_path_buf();
+        let explicit_default = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                daddr,
+                &st,
+                &[
+                    "session",
+                    "revoke",
+                    "sess_test_02",
+                    "--cloud",
+                    "cloud.runewarp.com",
+                ],
+                Some("cloud.other.example:8443"),
+            )
+        })
+        .await?;
+        assert!(!explicit_default.status.success());
+        let stderr = String::from_utf8(explicit_default.stderr)?;
+        assert!(
+            stderr.contains("runewarp cloud login --cloud cloud.runewarp.com")
+                && stderr.contains(
+                    "runewarp cloud session revoke sess_test_02 --cloud cloud.runewarp.com"
+                ),
+            "explicit --cloud cloud.runewarp.com must be preserved in guidance: {stderr}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_reads_reject_reflected_bearer_token_in_human_and_json_output() -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.account_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "account": { "id": "acct_01", "name": format!("leaked {SECRET_ACCESS_TOKEN}") },
+                    "user": { "id": "usr_01" }
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior.sessions_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "sessions": [{
+                        "id": "sess_01",
+                        "created_at": "2026-12-26T05:00:00Z",
+                        "current": true,
+                        "device_label": format!("dev-{SECRET_ACCESS_TOKEN}")
+                    }]
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let outputs = tokio::task::spawn_blocking(move || {
+            vec![
+                run_cloud_cmd_with_state(&ca, addr, &st, &["status", "--cloud", &orig], None),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["status", "--json", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["account", "show", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["account", "show", "--json", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--json", "--cloud", &orig],
+                    None,
+                ),
+            ]
+        })
+        .await?;
+
+        for output in outputs {
+            assert!(!output.status.success(), "reflected bearer token must fail");
+            let stdout = String::from_utf8(output.stdout)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                !stdout.contains(SECRET_ACCESS_TOKEN) && !stderr.contains(SECRET_ACCESS_TOKEN),
+                "bearer token leaked: stdout={stdout:?} stderr={stderr:?}"
+            );
+            assert!(
+                stderr.contains("reflected the active bearer token"),
+                "expected reflected-secret error, got: {stderr}"
+            );
+        }
+
         Ok(())
     }
 
@@ -2063,17 +2225,41 @@ mod cli_fixture_tests {
         let origin = format!("{host}:{}", server.addr.port());
         let state_dir = tempfile::tempdir()?;
         let data_dir = tempfile::tempdir()?;
+        let config_dir = tempfile::tempdir()?;
         let identity_key = data_dir.path().join("runewarp/identity.key");
+        let config_file = config_dir.path().join("runewarp/config.toml");
         std::fs::create_dir_all(identity_key.parent().unwrap())?;
+        std::fs::create_dir_all(config_file.parent().unwrap())?;
         std::fs::write(&identity_key, "sentinel-endpoint-identity-key")?;
+        std::fs::write(&config_file, "control = \"control.example.test\"\n")?;
+
+        let run_logout_with_xdg = |ca_path: &Path,
+                                   connect_addr: SocketAddr,
+                                   state_home: &Path,
+                                   data_home: &Path,
+                                   config_home: &Path,
+                                   args: &[&str]| {
+            let mut cmd = Command::cargo_bin("runewarp").unwrap();
+            cmd.arg("cloud")
+                .args(args)
+                .env_remove("RUNEWARP_CLOUD")
+                .env("XDG_STATE_HOME", state_home)
+                .env("XDG_DATA_HOME", data_home)
+                .env("XDG_CONFIG_HOME", config_home)
+                .env("RUNEWARP_TEST_CLOUD_CA_FILE", ca_path)
+                .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", connect_addr.to_string());
+            cmd.output().unwrap()
+        };
 
         // 1. Already signed out
         let ca = server.ca_path.clone();
         let addr = server.addr;
         let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
         let orig = origin.clone();
         let already = tokio::task::spawn_blocking(move || {
-            run_cloud_cmd_with_state(&ca, addr, &st, &["logout", "--cloud", &orig], None)
+            run_logout_with_xdg(&ca, addr, &st, &dh, &ch, &["logout", "--cloud", &orig])
         })
         .await?;
         assert!(already.status.success());
@@ -2083,9 +2269,11 @@ mod cli_fixture_tests {
         seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
         let ca = server.ca_path.clone();
         let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
         let orig = origin.clone();
         let online = tokio::task::spawn_blocking(move || {
-            run_cloud_cmd_with_state(&ca, addr, &st, &["logout", "--cloud", &orig], None)
+            run_logout_with_xdg(&ca, addr, &st, &dh, &ch, &["logout", "--cloud", &orig])
         })
         .await?;
         assert!(online.status.success());
@@ -2094,13 +2282,17 @@ mod cli_fixture_tests {
         assert_eq!(reqs[0].method, "DELETE");
         assert_eq!(reqs[0].path, "/v1/sessions/current");
 
-        // Reload / status must never resurrect deleted session
+        // Reload / status must never resurrect deleted session, and machine files stay untouched
         let parsed_origin = ManagementOrigin::parse(&origin)?;
         let store = SessionStore::new(state_dir.path().join("runewarp/management"));
         assert!(store.load(&parsed_origin)?.is_none());
         assert_eq!(
             std::fs::read_to_string(&identity_key)?,
             "sentinel-endpoint-identity-key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file)?,
+            "control = \"control.example.test\"\n"
         );
 
         // 3. Offline logout still deletes local session and reports uncertain remote revocation
@@ -2112,9 +2304,18 @@ mod cli_fixture_tests {
 
         let ca = server.ca_path.clone();
         let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
         let orig = offline_origin.clone();
         let offline = tokio::task::spawn_blocking(move || {
-            run_cloud_cmd_with_state(&ca, closed_addr, &st, &["logout", "--cloud", &orig], None)
+            run_logout_with_xdg(
+                &ca,
+                closed_addr,
+                &st,
+                &dh,
+                &ch,
+                &["logout", "--cloud", &orig],
+            )
         })
         .await?;
         assert!(offline.status.success());
@@ -2130,9 +2331,31 @@ mod cli_fixture_tests {
                 .is_none(),
             "local session must still be deleted on offline logout"
         );
+        // Verify no resurrection via a fresh `runewarp cloud status --json` subprocess.
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let orig = offline_origin.clone();
+        let status_after_offline = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                closed_addr,
+                &st,
+                &["status", "--json", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(status_after_offline.status.success());
+        let status_val: Value =
+            serde_json::from_str(&String::from_utf8(status_after_offline.stdout)?)?;
+        assert_eq!(status_val["status"], "signed_out");
         assert_eq!(
             std::fs::read_to_string(&identity_key)?,
             "sentinel-endpoint-identity-key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file)?,
+            "control = \"control.example.test\"\n"
         );
 
         Ok(())
@@ -2277,8 +2500,10 @@ mod cli_fixture_tests {
             )
         });
 
-        // Wait until logout's HTTP request reaches the server.
-        entered.notified().await;
+        // Wait until logout's HTTP request reaches the server (bounded timeout).
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("timed out waiting for DELETE /v1/sessions/current");
 
         // Complete a concurrent `cloud login` that replaces the stored session with the newer token.
         let ca_login = server.ca_path.clone();
@@ -2296,10 +2521,24 @@ mod cli_fixture_tests {
         .await?;
         assert!(login_out.status.success());
 
-        // Release the older logout request; it must NOT delete the newer login session.
+        // Release the older logout request; it must confirm remote success and NOT delete the
+        // newer login session.
         release.notify_one();
-        let logout_out = logout_task.await?;
+        let logout_out = tokio::time::timeout(Duration::from_secs(5), logout_task)
+            .await
+            .expect("timed out waiting for cloud logout to finish")?;
         assert!(logout_out.status.success());
+        let logout_stdout = String::from_utf8(logout_out.stdout)?;
+        let logout_stderr = String::from_utf8(logout_out.stderr)?;
+        assert!(
+            logout_stderr.is_empty(),
+            "expected confirmed remote revocation without stderr warnings, got: {logout_stderr:?}"
+        );
+        assert!(
+            logout_stdout.contains("Revoked prior session")
+                && logout_stdout.contains("kept newer local session"),
+            "expected confirmed remote revocation preserving newer session, got: {logout_stdout:?}"
+        );
 
         let store = SessionStore::new(state_dir.path().join("runewarp/management"));
         let surviving = store

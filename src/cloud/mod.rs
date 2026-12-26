@@ -11,7 +11,8 @@ mod token;
 
 pub use api::{
     AccountIdentity, MAX_SESSION_ID_LEN, ManagementApiError, ManagementSession,
-    classify_auth_error, parse_account_response, parse_sessions_response, sanitize_display_text,
+    classify_auth_error, parse_account_response, parse_account_response_checked,
+    parse_sessions_response, parse_sessions_response_checked, sanitize_display_text,
     validate_session_id,
 };
 

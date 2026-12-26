@@ -96,6 +96,7 @@ mod cli_fixture_tests {
         method: String,
         path: String,
         content_type: Option<String>,
+        authorization: Option<String>,
         body: String,
     }
 
@@ -146,6 +147,13 @@ mod cli_fixture_tests {
         device_body: String,
         token_replies: VecDeque<TokenReply>,
         default_token_reply: TokenReply,
+        account_reply: TokenReply,
+        sessions_reply: TokenReply,
+        revoke_reply: TokenReply,
+        logout_current_reply: TokenReply,
+        logout_all_reply: TokenReply,
+        logout_current_entered: Option<Arc<tokio::sync::Notify>>,
+        logout_current_release: Option<Arc<tokio::sync::Notify>>,
         classical_after_connections: Option<usize>,
     }
 
@@ -177,6 +185,60 @@ mod cli_fixture_tests {
                 .to_string(),
                 token_replies: VecDeque::new(),
                 default_token_reply: TokenReply::ok_token(SECRET_ACCESS_TOKEN),
+                account_reply: TokenReply {
+                    status: StatusCode::OK,
+                    location: None,
+                    body: json!({
+                        "account": { "id": "acct_test_01", "name": "Acme Corp" },
+                        "user": { "id": "usr_test_01", "email": "alice@example.com", "name": "Alice" },
+                        "session_id": "sess_test_01"
+                    })
+                    .to_string(),
+                    delay: None,
+                },
+                sessions_reply: TokenReply {
+                    status: StatusCode::OK,
+                    location: None,
+                    body: json!({
+                        "sessions": [
+                            {
+                                "id": "sess_test_01",
+                                "created_at": "2026-12-26T05:00:00Z",
+                                "last_used_at": "2026-12-26T05:30:00Z",
+                                "current": true,
+                                "device_label": "macbook\x1b[31m-pro"
+                            },
+                            {
+                                "id": "sess_test_02",
+                                "created_at": "2026-12-25T10:00:00Z",
+                                "current": false,
+                                "device_label": "workstation"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                    delay: None,
+                },
+                revoke_reply: TokenReply {
+                    status: StatusCode::NO_CONTENT,
+                    location: None,
+                    body: String::new(),
+                    delay: None,
+                },
+                logout_current_reply: TokenReply {
+                    status: StatusCode::NO_CONTENT,
+                    location: None,
+                    body: String::new(),
+                    delay: None,
+                },
+                logout_all_reply: TokenReply {
+                    status: StatusCode::NO_CONTENT,
+                    location: None,
+                    body: String::new(),
+                    delay: None,
+                },
+                logout_current_entered: None,
+                logout_current_release: None,
                 classical_after_connections: None,
             }
         }
@@ -279,6 +341,11 @@ mod cli_fixture_tests {
                                     .get(header::CONTENT_TYPE)
                                     .and_then(|v| v.to_str().ok())
                                     .map(str::to_owned);
+                                let authorization = request
+                                    .headers()
+                                    .get(header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
                                 let body_bytes = request
                                     .collect()
                                     .await
@@ -286,9 +353,10 @@ mod cli_fixture_tests {
                                     .unwrap_or_default();
                                 let body = String::from_utf8_lossy(&body_bytes).into_owned();
                                 requests.lock().unwrap().push(RecordedRequest {
-                                    method,
+                                    method: method.clone(),
                                     path: path.clone(),
                                     content_type,
+                                    authorization,
                                     body,
                                 });
 
@@ -314,6 +382,69 @@ mod cli_fixture_tests {
                                     if let Some(delay) = reply.delay {
                                         tokio::time::sleep(delay).await;
                                     }
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
+                                } else if path == "/v1/account" && method == "GET" {
+                                    let reply = behavior.account_reply.clone();
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
+                                } else if path == "/v1/sessions" && method == "GET" {
+                                    let reply = behavior.sessions_reply.clone();
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
+                                } else if path == "/v1/sessions/current" && method == "DELETE" {
+                                    if let Some(entered) = &behavior.logout_current_entered {
+                                        entered.notify_one();
+                                    }
+                                    if let Some(release) = &behavior.logout_current_release {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            release.notified(),
+                                        )
+                                        .await;
+                                    }
+                                    let reply = behavior.logout_current_reply.clone();
+                                    if let Some(delay) = reply.delay {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
+                                } else if path == "/v1/sessions" && method == "DELETE" {
+                                    let reply = behavior.logout_all_reply.clone();
+                                    let mut builder = Response::builder().status(reply.status);
+                                    if let Some(location) = &reply.location {
+                                        builder = builder.header(header::LOCATION, location);
+                                    }
+                                    builder
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(reply.body)))
+                                        .unwrap()
+                                } else if path.starts_with("/v1/sessions/") && method == "DELETE" {
+                                    let reply = behavior.revoke_reply.clone();
                                     let mut builder = Response::builder().status(reply.status);
                                     if let Some(location) = &reply.location {
                                         builder = builder.header(header::LOCATION, location);
@@ -383,24 +514,63 @@ mod cli_fixture_tests {
         }
     }
 
+    fn run_cloud_cmd_with_state(
+        ca_path: &Path,
+        connect_addr: SocketAddr,
+        state_home: &Path,
+        args: &[&str],
+        env_cloud: Option<&str>,
+    ) -> std::process::Output {
+        let mut cmd = Command::cargo_bin("runewarp").unwrap();
+        cmd.arg("cloud")
+            .args(args)
+            .env_remove("RUNEWARP_CLOUD")
+            .env("XDG_STATE_HOME", state_home)
+            .env("RUNEWARP_TEST_CLOUD_CA_FILE", ca_path)
+            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", connect_addr.to_string())
+            .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5");
+        if let Some(cloud) = env_cloud {
+            cmd.env("RUNEWARP_CLOUD", cloud);
+        }
+        cmd.output().unwrap()
+    }
+
+    fn seed_session(state_home: &Path, origin_str: &str, token: &str) -> TestResult {
+        let parsed_origin = ManagementOrigin::parse(origin_str)?;
+        let store = SessionStore::new(state_home.join("runewarp/management"));
+        store.save(
+            &parsed_origin,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_origin.authority(),
+                issuer: parsed_origin.https_origin(),
+                control: parsed_origin.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new(token.to_owned())?,
+                scope: Some("management:read management:write".to_owned()),
+                session_id: Some("sess_test_01".to_owned()),
+                user_id: Some("usr_test_01".to_owned()),
+                account_id: Some("acct_test_01".to_owned()),
+                created_at: Some("2026-12-26T05:00:00Z".to_owned()),
+            },
+        )?;
+        Ok(())
+    }
+
     fn run_cloud_login_with_state(
         server: &TestManagementServer,
         state_home: &Path,
         args: &[&str],
         env_cloud: Option<&str>,
     ) -> std::process::Output {
-        let mut cmd = Command::cargo_bin("runewarp").unwrap();
-        cmd.args(["cloud", "login"])
-            .args(args)
-            .env_remove("RUNEWARP_CLOUD")
-            .env("XDG_STATE_HOME", state_home)
-            .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
-            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string())
-            .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5");
-        if let Some(cloud) = env_cloud {
-            cmd.env("RUNEWARP_CLOUD", cloud);
-        }
-        cmd.output().unwrap()
+        let mut full_args = vec!["login"];
+        full_args.extend_from_slice(args);
+        run_cloud_cmd_with_state(
+            &server.ca_path,
+            server.addr,
+            state_home,
+            &full_args,
+            env_cloud,
+        )
     }
 
     fn run_cloud_login(
@@ -1470,6 +1640,1039 @@ mod cli_fixture_tests {
             "expected error naming TLS 1.3 and X25519MLKEM768, got: {stderr}"
         );
         assert_eq!(server.requests().len(), 0, "no HTTP request may be sent");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_status_and_account_show_distinguish_signed_out_signed_in_unauthorized_and_unreachable()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let state_path = state_dir.path().to_path_buf();
+        let ca_path = server.ca_path.clone();
+        let addr = server.addr;
+
+        // 1. Signed out (no local session)
+        let (status_human, status_json, acct_human, acct_json) = {
+            let ca = ca_path.clone();
+            let st = state_path.clone();
+            let orig = origin.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    run_cloud_cmd_with_state(&ca, addr, &st, &["status", "--cloud", &orig], None),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["status", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["account", "show", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["account", "show", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                )
+            })
+            .await?
+        };
+        assert!(status_human.status.success());
+        assert!(String::from_utf8(status_human.stdout)?.contains("signed out"));
+        assert!(status_json.status.success());
+        let parsed: Value = serde_json::from_str(&String::from_utf8(status_json.stdout)?)?;
+        assert_eq!(parsed["status"], "signed_out");
+        assert_eq!(parsed["origin"], origin);
+        assert!(status_json.stderr.is_empty());
+
+        assert!(!acct_human.status.success());
+        assert!(String::from_utf8(acct_human.stderr)?.contains("not signed in"));
+        assert!(!acct_json.status.success());
+        let parsed_acct: Value = serde_json::from_str(&String::from_utf8(acct_json.stdout)?)?;
+        assert_eq!(parsed_acct["status"], "signed_out");
+        assert!(!String::from_utf8(acct_json.stderr)?.is_empty());
+        assert_eq!(server.requests().len(), 0);
+
+        // 2. Signed in
+        seed_session(&state_path, &origin, SECRET_ACCESS_TOKEN)?;
+        let (status_human, status_json, acct_human, acct_json) = {
+            let ca = ca_path.clone();
+            let st = state_path.clone();
+            let orig = origin.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    run_cloud_cmd_with_state(&ca, addr, &st, &["status", "--cloud", &orig], None),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["status", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["account", "show", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        addr,
+                        &st,
+                        &["account", "show", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                )
+            })
+            .await?
+        };
+        assert!(status_human.status.success());
+        let sh_out = String::from_utf8(status_human.stdout)?;
+        assert!(sh_out.contains("signed in") && sh_out.contains("acct_test_01"));
+        assert!(!sh_out.contains(SECRET_ACCESS_TOKEN));
+
+        assert!(status_json.status.success());
+        let sj_out = String::from_utf8(status_json.stdout)?;
+        assert!(!sj_out.contains(SECRET_ACCESS_TOKEN));
+        let sj_val: Value = serde_json::from_str(&sj_out)?;
+        assert_eq!(sj_val["status"], "signed_in");
+        assert_eq!(sj_val["account"]["id"], "acct_test_01");
+        assert_eq!(sj_val["user"]["id"], "usr_test_01");
+        assert_eq!(sj_val["user"]["email"], "alice@example.com");
+
+        assert!(acct_human.status.success());
+        let ah_out = String::from_utf8(acct_human.stdout)?;
+        assert!(ah_out.contains("acct_test_01") && ah_out.contains("alice@example.com"));
+        assert!(!ah_out.contains(SECRET_ACCESS_TOKEN));
+
+        assert!(acct_json.status.success());
+        let aj_out = String::from_utf8(acct_json.stdout)?;
+        assert!(!aj_out.contains(SECRET_ACCESS_TOKEN));
+        let aj_val: Value = serde_json::from_str(&aj_out)?;
+        assert_eq!(aj_val["status"], "signed_in");
+        assert_eq!(aj_val["account"]["id"], "acct_test_01");
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 4);
+        for req in &reqs {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.path, "/v1/account");
+            assert_eq!(
+                req.authorization.as_deref(),
+                Some(format!("Bearer {SECRET_ACCESS_TOKEN}").as_str())
+            );
+        }
+
+        // 3. Unauthorized / revoked (HTTP 401)
+        let revoked_server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.account_reply = TokenReply {
+                status: StatusCode::UNAUTHORIZED,
+                location: None,
+                body: json!({ "error": "invalid_token" }).to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let revoked_origin = format!("{host}:{}", revoked_server.addr.port());
+        seed_session(&state_path, &revoked_origin, SECRET_ACCESS_TOKEN)?;
+        let (st_rev_json, acct_rev_json) = {
+            let ca = revoked_server.ca_path.clone();
+            let raddr = revoked_server.addr;
+            let st = state_path.clone();
+            let orig = revoked_origin.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        raddr,
+                        &st,
+                        &["status", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        raddr,
+                        &st,
+                        &["account", "show", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                )
+            })
+            .await?
+        };
+        assert!(!st_rev_json.status.success());
+        let rev_stdout = String::from_utf8(st_rev_json.stdout)?;
+        let rev_stderr = String::from_utf8(st_rev_json.stderr)?;
+        assert!(
+            !rev_stdout.contains(SECRET_ACCESS_TOKEN) && !rev_stderr.contains(SECRET_ACCESS_TOKEN)
+        );
+        let rev_val: Value = serde_json::from_str(&rev_stdout)?;
+        assert_eq!(rev_val["status"], "unauthorized");
+        assert!(rev_stderr.contains("unauthorized or revoked"));
+
+        assert!(!acct_rev_json.status.success());
+        let acct_rev_val: Value = serde_json::from_str(&String::from_utf8(acct_rev_json.stdout)?)?;
+        assert_eq!(acct_rev_val["status"], "unauthorized");
+
+        // 4. Unreachable (closed TCP port)
+        let closed_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let closed_addr = closed_listener.local_addr()?;
+        drop(closed_listener);
+        let unreachable_origin = format!("{host}:{}", closed_addr.port());
+        seed_session(&state_path, &unreachable_origin, SECRET_ACCESS_TOKEN)?;
+        let (st_unreach_human, st_unreach_json, acct_unreach_json) = {
+            let ca = ca_path.clone();
+            let st = state_path.clone();
+            let orig = unreachable_origin.clone();
+            tokio::task::spawn_blocking(move || {
+                (
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        closed_addr,
+                        &st,
+                        &["status", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        closed_addr,
+                        &st,
+                        &["status", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                    run_cloud_cmd_with_state(
+                        &ca,
+                        closed_addr,
+                        &st,
+                        &["account", "show", "--json", "--cloud", &orig],
+                        None,
+                    ),
+                )
+            })
+            .await?
+        };
+        assert!(!st_unreach_human.status.success());
+        assert!(String::from_utf8(st_unreach_human.stdout)?.contains("unreachable"));
+        assert!(!st_unreach_json.status.success());
+        let unreach_stdout = String::from_utf8(st_unreach_json.stdout)?;
+        let unreach_stderr = String::from_utf8(st_unreach_json.stderr)?;
+        assert!(
+            !unreach_stdout.contains(SECRET_ACCESS_TOKEN)
+                && !unreach_stderr.contains(SECRET_ACCESS_TOKEN)
+        );
+        let unreach_val: Value = serde_json::from_str(&unreach_stdout)?;
+        assert_eq!(unreach_val["status"], "unreachable");
+        assert_eq!(unreach_val["origin"], unreachable_origin);
+        assert_eq!(
+            unreach_val["control"],
+            format!("control.example.test:{}", closed_addr.port())
+        );
+        assert!(unreach_stderr.contains("unreachable"));
+
+        assert!(!acct_unreach_json.status.success());
+        let acct_unreach_val: Value =
+            serde_json::from_str(&String::from_utf8(acct_unreach_json.stdout)?)?;
+        assert_eq!(acct_unreach_val["status"], "unreachable");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_session_list_emits_human_and_secret_free_json_with_sanitized_labels()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let (human, json_out) = tokio::task::spawn_blocking(move || {
+            (
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--json", "--cloud", &orig],
+                    None,
+                ),
+            )
+        })
+        .await?;
+
+        assert!(human.status.success());
+        let h_stdout = String::from_utf8(human.stdout)?;
+        assert!(h_stdout.contains("sess_test_01"));
+        assert!(h_stdout.contains("sess_test_02"));
+        assert!(h_stdout.contains("2026-12-26T05:00:00Z"));
+        assert!(h_stdout.contains("2026-12-26T05:30:00Z"));
+        assert!(h_stdout.contains('*'));
+        assert!(
+            !h_stdout.contains('\x1b'),
+            "control chars must be sanitized"
+        );
+        assert!(!h_stdout.contains(SECRET_ACCESS_TOKEN));
+
+        assert!(json_out.status.success());
+        assert!(json_out.stderr.is_empty());
+        let j_stdout = String::from_utf8(json_out.stdout)?;
+        assert!(!j_stdout.contains(SECRET_ACCESS_TOKEN));
+        let val: Value = serde_json::from_str(&j_stdout)?;
+        assert_eq!(val["origin"], origin);
+        let list = val["sessions"].as_array().expect("sessions array");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"], "sess_test_01");
+        assert_eq!(list[0]["current"], true);
+        assert_eq!(list[0]["created_at"], "2026-12-26T05:00:00Z");
+        assert_eq!(list[0]["last_used_at"], "2026-12-26T05:30:00Z");
+        assert_eq!(list[0]["device_label"], "macbook[31m-pro");
+        assert_eq!(list[1]["id"], "sess_test_02");
+        assert_eq!(list[1]["current"], false);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_session_revoke_handles_invalid_id_recent_verification_and_success() -> TestResult
+    {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+
+        // 1. Invalid session IDs (traversal, `current`, shell metacharacters, and the locally
+        //    known current session ID) are rejected locally before any HTTP call.
+        let addr = server.addr;
+        for (bad_id, expected_substr) in [
+            ("../other", "invalid session ID"),
+            ("current", "runewarp cloud logout"),
+            ("CURRENT", "runewarp cloud logout"),
+            ("sess;whoami", "invalid session ID"),
+            ("sess_test_01", "runewarp cloud logout"),
+        ] {
+            let ca = server.ca_path.clone();
+            let st = state_dir.path().to_path_buf();
+            let orig = origin.clone();
+            let id_owned = bad_id.to_owned();
+            let bad = tokio::task::spawn_blocking(move || {
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "revoke", &id_owned, "--cloud", &orig],
+                    None,
+                )
+            })
+            .await?;
+            assert!(!bad.status.success(), "expected failure for id={bad_id}");
+            let stderr = String::from_utf8(bad.stderr)?;
+            assert!(
+                stderr.contains(expected_substr),
+                "expected {expected_substr:?} for id={bad_id}, got: {stderr}"
+            );
+        }
+        assert_eq!(server.requests().len(), 0);
+
+        // 2. Valid session ID succeeds
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                addr,
+                &st,
+                &["session", "revoke", "sess_test_02", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(ok.status.success());
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "DELETE");
+        assert_eq!(reqs[0].path, "/v1/sessions/sess_test_02");
+
+        // 3. Structured recent-verification challenge directs explicit `runewarp cloud login` + retry
+        let step_up_server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.revoke_reply = TokenReply {
+                status: StatusCode::FORBIDDEN,
+                location: None,
+                body: json!({ "error": "recent_verification_required" }).to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let step_up_origin = format!("{host}:{}", step_up_server.addr.port());
+        seed_session(state_dir.path(), &step_up_origin, SECRET_ACCESS_TOKEN)?;
+        let ca = step_up_server.ca_path.clone();
+        let saddr = step_up_server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = step_up_origin.clone();
+        let step_up = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                saddr,
+                &st,
+                &["session", "revoke", "sess_test_02", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(!step_up.status.success());
+        let stderr = String::from_utf8(step_up.stderr)?;
+        assert!(
+            stderr.contains("recent verification") && stderr.contains("runewarp cloud login"),
+            "expected step-up guidance, got: {stderr}"
+        );
+        assert_eq!(
+            step_up_server.requests().len(),
+            1,
+            "must never auto-retry on recent verification challenge"
+        );
+
+        // 4. Explicit `--cloud cloud.runewarp.com` is preserved in step-up guidance even when
+        //    RUNEWARP_CLOUD points elsewhere.
+        let default_host_server =
+            TestManagementServer::start("cloud.runewarp.com", default_provider(), |port| {
+                let mut behavior =
+                    ServerBehavior::valid_for("cloud.runewarp.com", "control.runewarp.com", port);
+                behavior.revoke_reply = TokenReply {
+                    status: StatusCode::FORBIDDEN,
+                    location: None,
+                    body: json!({ "error": "recent_verification_required" }).to_string(),
+                    delay: None,
+                };
+                behavior
+            })
+            .await?;
+        seed_session(state_dir.path(), "cloud.runewarp.com", SECRET_ACCESS_TOKEN)?;
+        let ca = default_host_server.ca_path.clone();
+        let daddr = default_host_server.addr;
+        let st = state_dir.path().to_path_buf();
+        let explicit_default = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                daddr,
+                &st,
+                &[
+                    "session",
+                    "revoke",
+                    "sess_test_02",
+                    "--cloud",
+                    "cloud.runewarp.com",
+                ],
+                Some("cloud.other.example:8443"),
+            )
+        })
+        .await?;
+        assert!(!explicit_default.status.success());
+        let stderr = String::from_utf8(explicit_default.stderr)?;
+        assert!(
+            stderr.contains("runewarp cloud login --cloud cloud.runewarp.com")
+                && stderr.contains(
+                    "runewarp cloud session revoke --cloud cloud.runewarp.com sess_test_02"
+                ),
+            "explicit --cloud cloud.runewarp.com must be preserved in guidance: {stderr}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_reads_reject_reflected_bearer_token_in_human_and_json_output() -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.account_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "account": { "id": "acct_01", "name": format!("leaked {SECRET_ACCESS_TOKEN}") },
+                    "user": { "id": "usr_01" }
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior.sessions_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "sessions": [{
+                        "id": "sess_01",
+                        "created_at": "2026-12-26T05:00:00Z",
+                        "current": true,
+                        "device_label": format!("dev-{SECRET_ACCESS_TOKEN}")
+                    }]
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let outputs = tokio::task::spawn_blocking(move || {
+            vec![
+                run_cloud_cmd_with_state(&ca, addr, &st, &["status", "--cloud", &orig], None),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["status", "--json", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["account", "show", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["account", "show", "--json", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--cloud", &orig],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--json", "--cloud", &orig],
+                    None,
+                ),
+            ]
+        })
+        .await?;
+
+        for output in outputs {
+            assert!(!output.status.success(), "reflected bearer token must fail");
+            let stdout = String::from_utf8(output.stdout)?;
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                !stdout.contains(SECRET_ACCESS_TOKEN) && !stderr.contains(SECRET_ACCESS_TOKEN),
+                "bearer token leaked: stdout={stdout:?} stderr={stderr:?}"
+            );
+            assert!(
+                stderr.contains("reflected the active bearer token"),
+                "expected reflected-secret error, got: {stderr}"
+            );
+        }
+
+        // Also verify a stored session_id equal to the active bearer token is omitted on both
+        // online reads (when `/v1/account` omits session_id) and offline/unreachable reads.
+        let clean_server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.account_reply = TokenReply {
+                status: StatusCode::OK,
+                location: None,
+                body: json!({
+                    "account": { "id": "acct_01", "name": "Acme" },
+                    "user": { "id": "usr_01" }
+                })
+                .to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let clean_origin = format!("{host}:{}", clean_server.addr.port());
+        let parsed_clean = runewarp::cloud::ManagementOrigin::parse(&clean_origin)?;
+        let store =
+            runewarp::cloud::SessionStore::new(state_dir.path().join("runewarp/management"));
+        store.save(
+            &parsed_clean,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_clean.authority(),
+                issuer: parsed_clean.https_origin(),
+                control: parsed_clean.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new(SECRET_ACCESS_TOKEN.to_owned())?,
+                scope: None,
+                session_id: Some(SECRET_ACCESS_TOKEN.to_owned()),
+                user_id: None,
+                account_id: None,
+                created_at: None,
+            },
+        )?;
+
+        let ca_online = clean_server.ca_path.clone();
+        let addr_online = clean_server.addr;
+        let closed_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        let addr_offline = SocketAddr::from((Ipv4Addr::LOCALHOST, closed_port));
+        let st2 = state_dir.path().to_path_buf();
+        let orig2 = clean_origin.clone();
+        let stored_outputs = tokio::task::spawn_blocking(move || {
+            vec![
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_online,
+                    &st2,
+                    &["status", "--json", "--cloud", &orig2],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_online,
+                    &st2,
+                    &["status", "--cloud", &orig2],
+                    None,
+                ),
+                run_cloud_cmd_with_state(
+                    &ca_online,
+                    addr_offline,
+                    &st2,
+                    &["status", "--json", "--cloud", &orig2],
+                    None,
+                ),
+            ]
+        })
+        .await?;
+        assert!(stored_outputs[0].status.success());
+        assert!(stored_outputs[1].status.success());
+        assert!(!stored_outputs[2].status.success());
+        for out in &stored_outputs {
+            let stdout = String::from_utf8(out.stdout.clone())?;
+            let stderr = String::from_utf8(out.stderr.clone())?;
+            assert!(
+                !stdout.contains(SECRET_ACCESS_TOKEN) && !stderr.contains(SECRET_ACCESS_TOKEN),
+                "stored session_id containing bearer token leaked:\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_logout_online_offline_no_resurrection_and_leaves_identity_key_untouched()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let config_dir = tempfile::tempdir()?;
+        let identity_key = data_dir.path().join("runewarp/identity.key");
+        let config_file = config_dir.path().join("runewarp/config.toml");
+        std::fs::create_dir_all(identity_key.parent().unwrap())?;
+        std::fs::create_dir_all(config_file.parent().unwrap())?;
+        std::fs::write(&identity_key, "sentinel-endpoint-identity-key")?;
+        std::fs::write(&config_file, "control = \"control.example.test\"\n")?;
+
+        let run_logout_with_xdg = |ca_path: &Path,
+                                   connect_addr: SocketAddr,
+                                   state_home: &Path,
+                                   data_home: &Path,
+                                   config_home: &Path,
+                                   args: &[&str]| {
+            let mut cmd = Command::cargo_bin("runewarp").unwrap();
+            cmd.arg("cloud")
+                .args(args)
+                .env_remove("RUNEWARP_CLOUD")
+                .env("XDG_STATE_HOME", state_home)
+                .env("XDG_DATA_HOME", data_home)
+                .env("XDG_CONFIG_HOME", config_home)
+                .env("RUNEWARP_TEST_CLOUD_CA_FILE", ca_path)
+                .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", connect_addr.to_string());
+            cmd.output().unwrap()
+        };
+
+        // 1. Already signed out
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let already = tokio::task::spawn_blocking(move || {
+            run_logout_with_xdg(&ca, addr, &st, &dh, &ch, &["logout", "--cloud", &orig])
+        })
+        .await?;
+        assert!(already.status.success());
+        assert!(String::from_utf8(already.stdout)?.contains("Already signed out"));
+
+        // 2. Online logout
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let online = tokio::task::spawn_blocking(move || {
+            run_logout_with_xdg(&ca, addr, &st, &dh, &ch, &["logout", "--cloud", &orig])
+        })
+        .await?;
+        assert!(online.status.success());
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "DELETE");
+        assert_eq!(reqs[0].path, "/v1/sessions/current");
+
+        // Reload / status must never resurrect deleted session, and machine files stay untouched
+        let parsed_origin = ManagementOrigin::parse(&origin)?;
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        assert!(store.load(&parsed_origin)?.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&identity_key)?,
+            "sentinel-endpoint-identity-key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file)?,
+            "control = \"control.example.test\"\n"
+        );
+
+        // 3. Offline logout still deletes local session and reports uncertain remote revocation
+        let closed_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let closed_addr = closed_listener.local_addr()?;
+        drop(closed_listener);
+        let offline_origin = format!("{host}:{}", closed_addr.port());
+        seed_session(state_dir.path(), &offline_origin, SECRET_ACCESS_TOKEN)?;
+
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let dh = data_dir.path().to_path_buf();
+        let ch = config_dir.path().to_path_buf();
+        let orig = offline_origin.clone();
+        let offline = tokio::task::spawn_blocking(move || {
+            run_logout_with_xdg(
+                &ca,
+                closed_addr,
+                &st,
+                &dh,
+                &ch,
+                &["logout", "--cloud", &orig],
+            )
+        })
+        .await?;
+        assert!(offline.status.success());
+        let stderr = String::from_utf8(offline.stderr)?;
+        assert!(
+            stderr.contains("uncertain"),
+            "expected uncertain remote revocation warning on stderr, got: {stderr}"
+        );
+        assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
+        assert!(
+            store
+                .load(&ManagementOrigin::parse(&offline_origin)?)?
+                .is_none(),
+            "local session must still be deleted on offline logout"
+        );
+        // Verify no resurrection via a fresh `runewarp cloud status --json` subprocess.
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let orig = offline_origin.clone();
+        let status_after_offline = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                closed_addr,
+                &st,
+                &["status", "--json", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(status_after_offline.status.success());
+        let status_val: Value =
+            serde_json::from_str(&String::from_utf8(status_after_offline.stdout)?)?;
+        assert_eq!(status_val["status"], "signed_out");
+        assert_eq!(
+            std::fs::read_to_string(&identity_key)?,
+            "sentinel-endpoint-identity-key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_file)?,
+            "control = \"control.example.test\"\n"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_logout_all_handles_online_recent_verification_and_offline_uncertainty()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let state_dir = tempfile::tempdir()?;
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+
+        // 1. Online logout --all
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let online = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(&ca, addr, &st, &["logout", "--all", "--cloud", &orig], None)
+        })
+        .await?;
+        assert!(online.status.success());
+        assert_eq!(server.requests()[0].method, "DELETE");
+        assert_eq!(server.requests()[0].path, "/v1/sessions");
+        assert!(store.load(&ManagementOrigin::parse(&origin)?)?.is_none());
+
+        // 2. Recent-verification challenge preserves local session and exits non-zero
+        let step_up_server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.logout_all_reply = TokenReply {
+                status: StatusCode::FORBIDDEN,
+                location: None,
+                body: json!({ "code": "fresh_verification_required" }).to_string(),
+                delay: None,
+            };
+            behavior
+        })
+        .await?;
+        let step_up_origin = format!("{host}:{}", step_up_server.addr.port());
+        seed_session(state_dir.path(), &step_up_origin, SECRET_ACCESS_TOKEN)?;
+        let ca = step_up_server.ca_path.clone();
+        let saddr = step_up_server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = step_up_origin.clone();
+        let refused = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                saddr,
+                &st,
+                &["logout", "--all", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8(refused.stderr)?;
+        assert!(
+            stderr.contains("recent verification") && stderr.contains("runewarp cloud login"),
+            "expected step-up guidance, got: {stderr}"
+        );
+        assert!(
+            store
+                .load(&ManagementOrigin::parse(&step_up_origin)?)?
+                .is_some(),
+            "local session must be preserved when logout --all is refused for recent verification"
+        );
+
+        // 3. Offline logout --all removes local session, reports uncertain remote revocation, exits non-zero
+        let closed_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let closed_addr = closed_listener.local_addr()?;
+        drop(closed_listener);
+        let offline_origin = format!("{host}:{}", closed_addr.port());
+        seed_session(state_dir.path(), &offline_origin, SECRET_ACCESS_TOKEN)?;
+        let ca = server.ca_path.clone();
+        let st = state_dir.path().to_path_buf();
+        let orig = offline_origin.clone();
+        let offline = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                closed_addr,
+                &st,
+                &["logout", "--all", "--cloud", &orig],
+                None,
+            )
+        })
+        .await?;
+        assert!(!offline.status.success());
+        let stderr = String::from_utf8(offline.stderr)?;
+        assert!(
+            stderr.contains("uncertain"),
+            "expected uncertain remote revocation on stderr, got: {stderr}"
+        );
+        assert!(
+            store
+                .load(&ManagementOrigin::parse(&offline_origin)?)?
+                .is_none(),
+            "local session must be removed on offline logout --all"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_logout_racing_concurrent_login_preserves_newer_session() -> TestResult {
+        let host = "cloud.example.test";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_for_server = Arc::clone(&entered);
+        let release_for_server = Arc::clone(&release);
+
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.default_token_reply = TokenReply::ok_token("rw_tok_newer_login_session");
+            behavior.logout_current_entered = Some(entered_for_server);
+            behavior.logout_current_release = Some(release_for_server);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, "rw_tok_older_logout_session")?;
+
+        // Start `cloud logout` in the background; it will pause inside DELETE /v1/sessions/current
+        // without holding the origin file lock.
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st_logout = state_dir.path().to_path_buf();
+        let orig_logout = origin.clone();
+        let logout_task = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca,
+                addr,
+                &st_logout,
+                &["logout", "--cloud", &orig_logout],
+                None,
+            )
+        });
+
+        // Wait until logout's HTTP request reaches the server (bounded timeout).
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("timed out waiting for DELETE /v1/sessions/current");
+
+        // Complete a concurrent `cloud login` that replaces the stored session with the newer token.
+        let ca_login = server.ca_path.clone();
+        let st_login = state_dir.path().to_path_buf();
+        let orig_login = origin.clone();
+        let login_out = tokio::task::spawn_blocking(move || {
+            run_cloud_cmd_with_state(
+                &ca_login,
+                addr,
+                &st_login,
+                &["login", "--cloud", &orig_login],
+                None,
+            )
+        })
+        .await?;
+        assert!(login_out.status.success());
+
+        // Release the older logout request; it must confirm remote success and NOT delete the
+        // newer login session.
+        release.notify_one();
+        let logout_out = tokio::time::timeout(Duration::from_secs(5), logout_task)
+            .await
+            .expect("timed out waiting for cloud logout to finish")?;
+        assert!(logout_out.status.success());
+        let logout_stdout = String::from_utf8(logout_out.stdout)?;
+        let logout_stderr = String::from_utf8(logout_out.stderr)?;
+        assert!(
+            logout_stderr.is_empty(),
+            "expected confirmed remote revocation without stderr warnings, got: {logout_stderr:?}"
+        );
+        assert!(
+            logout_stdout.contains("Revoked prior session")
+                && logout_stdout.contains("kept newer local session"),
+            "expected confirmed remote revocation preserving newer session, got: {logout_stdout:?}"
+        );
+
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        let surviving = store
+            .load(&ManagementOrigin::parse(&origin)?)?
+            .expect("newer session from concurrent login must survive");
+        assert_eq!(
+            surviving.access_token.expose_secret(),
+            "rw_tok_newer_login_session"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_authenticated_endpoints_reject_classical_only_tls_peer() -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, classical_provider(), |port| {
+            ServerBehavior::valid_for(host, "control.example.test", port)
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        seed_session(state_dir.path(), &origin, SECRET_ACCESS_TOKEN)?;
+
+        let ca = server.ca_path.clone();
+        let addr = server.addr;
+        let st = state_dir.path().to_path_buf();
+        let orig = origin.clone();
+        let (status_out, sessions_out) = tokio::task::spawn_blocking(move || {
+            (
+                run_cloud_cmd_with_state(&ca, addr, &st, &["status", "--cloud", &orig], None),
+                run_cloud_cmd_with_state(
+                    &ca,
+                    addr,
+                    &st,
+                    &["session", "list", "--cloud", &orig],
+                    None,
+                ),
+            )
+        })
+        .await?;
+
+        for output in [status_out, sessions_out] {
+            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains("TLS 1.3") && stderr.contains("X25519MLKEM768"),
+                "expected hybrid key exchange error, got: {stderr}"
+            );
+        }
+        assert_eq!(server.requests().len(), 0);
 
         Ok(())
     }

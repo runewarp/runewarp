@@ -108,6 +108,17 @@ struct RawStoredSession {
     created_at: Option<String>,
 }
 
+/// Outcome of [`SessionStore::delete_if_matches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConditionalDeleteOutcome {
+    /// The stored session matched `expected_token` and was removed.
+    Deleted,
+    /// No stored session existed for the origin.
+    NotFound,
+    /// A newer session with a different token was stored and preserved.
+    Replaced,
+}
+
 /// Exclusive per-origin advisory file lock guard held while reading, writing, or deleting a
 /// stored session.
 #[derive(Debug)]
@@ -362,54 +373,81 @@ impl SessionStore {
             })?
         };
 
-        let bytes = read_sensitive_bounded(file, &path, MAX_SESSION_FILE_BYTES)?;
+        load_session_from_file(file, &path, origin).map(Some)
+    }
 
-        let raw: RawStoredSession = serde_json::from_slice(bytes.as_slice()).map_err(|_| {
-            SessionStoreError::InvalidSession {
-                path: path.clone(),
-                reason: "invalid session JSON",
+    /// Deletes the stored session for `origin` under an exclusive lock ONLY if the stored
+    /// session's access token still matches `expected_token`.
+    ///
+    /// Rereads the stored session under the origin lock so a concurrent `runewarp cloud login`
+    /// replacement is never deleted by an older logout finishing later.
+    pub fn delete_if_matches(
+        &self,
+        origin: &ManagementOrigin,
+        expected_token: &AccessToken,
+    ) -> Result<ConditionalDeleteOutcome, SessionStoreError> {
+        let session_name = Self::session_filename(origin);
+        let path = self.root.join(&session_name);
+
+        #[cfg(unix)]
+        {
+            if open_existing_protected_directory_unix(&self.root)?.is_none() {
+                return Ok(ConditionalDeleteOutcome::NotFound);
             }
-        })?;
-
-        if raw.version != SESSION_SCHEMA_VERSION {
-            return Err(SessionStoreError::InvalidSession {
-                path,
-                reason: "unsupported session schema version",
-            });
+            let lock = self.lock_origin(origin)?;
+            let Some(file) =
+                open_existing_protected_file_unix(&lock.dir_file, &session_name, &path)?
+            else {
+                return Ok(ConditionalDeleteOutcome::NotFound);
+            };
+            let current = load_session_from_file(file, &path, origin)?;
+            if &current.access_token != expected_token {
+                return Ok(ConditionalDeleteOutcome::Replaced);
+            }
+            rustix::fs::unlinkat(&lock.dir_file, &session_name, rustix::fs::AtFlags::empty())
+                .map_err(|errno| SessionStoreError::Io {
+                    path,
+                    source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                })?;
+            let _ = lock.dir_file.sync_all();
+            Ok(ConditionalDeleteOutcome::Deleted)
         }
 
-        let control =
-            ControlAddress::parse(&raw.control).map_err(|_| SessionStoreError::InvalidSession {
-                path: path.clone(),
-                reason: "invalid stored Control address",
-            })?;
-        raw.access_token
-            .validate()
-            .map_err(|_| SessionStoreError::InvalidSession {
-                path: path.clone(),
-                reason: "invalid stored access_token",
-            })?;
-
-        let session = StoredSession {
-            version: raw.version,
-            origin: raw.origin,
-            issuer: raw.issuer,
-            control,
-            access_token: raw.access_token,
-            scope: raw.scope,
-            session_id: raw.session_id,
-            user_id: raw.user_id,
-            account_id: raw.account_id,
-            created_at: raw.created_at,
-        };
-        validate_session_binding(origin, &session).map_err(|_| {
-            SessionStoreError::InvalidSession {
-                path,
-                reason: "stored session does not match requested management origin",
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(&self.root) {
+                Ok(metadata) => {
+                    verify_protected_directory_metadata_non_unix(&self.root, &metadata)?
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(ConditionalDeleteOutcome::NotFound);
+                }
+                Err(source) => {
+                    return Err(SessionStoreError::Io {
+                        path: self.root.clone(),
+                        source,
+                    });
+                }
             }
-        })?;
-
-        Ok(Some(session))
+            let _lock = self.lock_origin(origin)?;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => verify_protected_file_metadata_non_unix(&path, &metadata)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(ConditionalDeleteOutcome::NotFound);
+                }
+                Err(source) => return Err(SessionStoreError::Io { path, source }),
+            }
+            let file = File::open(&path).map_err(|source| SessionStoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let current = load_session_from_file(file, &path, origin)?;
+            if &current.access_token != expected_token {
+                return Ok(ConditionalDeleteOutcome::Replaced);
+            }
+            fs::remove_file(&path).map_err(|source| SessionStoreError::Io { path, source })?;
+            Ok(ConditionalDeleteOutcome::Deleted)
+        }
     }
 
     /// Deletes the stored session for `origin` under an exclusive lock. Returns `true` if a
@@ -459,6 +497,59 @@ impl SessionStore {
             Ok(true)
         }
     }
+}
+
+fn load_session_from_file(
+    file: File,
+    path: &Path,
+    origin: &ManagementOrigin,
+) -> Result<StoredSession, SessionStoreError> {
+    let bytes = read_sensitive_bounded(file, path, MAX_SESSION_FILE_BYTES)?;
+
+    let raw: RawStoredSession = serde_json::from_slice(bytes.as_slice()).map_err(|_| {
+        SessionStoreError::InvalidSession {
+            path: path.to_path_buf(),
+            reason: "invalid session JSON",
+        }
+    })?;
+
+    if raw.version != SESSION_SCHEMA_VERSION {
+        return Err(SessionStoreError::InvalidSession {
+            path: path.to_path_buf(),
+            reason: "unsupported session schema version",
+        });
+    }
+
+    let control =
+        ControlAddress::parse(&raw.control).map_err(|_| SessionStoreError::InvalidSession {
+            path: path.to_path_buf(),
+            reason: "invalid stored Control address",
+        })?;
+    raw.access_token
+        .validate()
+        .map_err(|_| SessionStoreError::InvalidSession {
+            path: path.to_path_buf(),
+            reason: "invalid stored access_token",
+        })?;
+
+    let session = StoredSession {
+        version: raw.version,
+        origin: raw.origin,
+        issuer: raw.issuer,
+        control,
+        access_token: raw.access_token,
+        scope: raw.scope,
+        session_id: raw.session_id,
+        user_id: raw.user_id,
+        account_id: raw.account_id,
+        created_at: raw.created_at,
+    };
+    validate_session_binding(origin, &session).map_err(|_| SessionStoreError::InvalidSession {
+        path: path.to_path_buf(),
+        reason: "stored session does not match requested management origin",
+    })?;
+
+    Ok(session)
 }
 
 fn serialize_and_validate_session(
@@ -1611,5 +1702,69 @@ mod tests {
             store.lock_origin(&origin).unwrap_err(),
             SessionStoreError::NotARegularFile { .. }
         ));
+    }
+
+    #[test]
+    fn delete_if_matches_deletes_matching_session_and_reload_never_resurrects_it() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("management"));
+        let origin = origin("cloud.example.test");
+        let original = make_session(&origin, "rw_tok_to_delete");
+
+        assert_eq!(
+            store
+                .delete_if_matches(&origin, &original.access_token)
+                .unwrap(),
+            super::ConditionalDeleteOutcome::NotFound
+        );
+
+        store.save(&origin, &original).unwrap();
+        assert_eq!(
+            store
+                .delete_if_matches(&origin, &original.access_token)
+                .unwrap(),
+            super::ConditionalDeleteOutcome::Deleted
+        );
+        assert!(store.load(&origin).unwrap().is_none());
+
+        // Fresh store handle (simulating reload/restart) must never resurrect a deleted session.
+        let reloaded_store = SessionStore::new(dir.path().join("management"));
+        assert!(reloaded_store.load(&origin).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_if_matches_preserves_newer_session_when_replaced_concurrently_under_lock() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(SessionStore::new(dir.path().join("management")));
+        let origin = Arc::new(origin("cloud.example.test"));
+
+        let old_session = make_session(&origin, "rw_tok_old_session");
+        let new_session = make_session(&origin, "rw_tok_new_session");
+        store.save(&origin, &old_session).unwrap();
+
+        // Hold the origin lock to simulate a concurrent login committing while logout waits.
+        let lock = store.lock_origin(&origin).unwrap();
+        let store_for_logout = Arc::clone(&store);
+        let origin_for_logout = Arc::clone(&origin);
+        let old_token = old_session.access_token.clone();
+        let logout_thread = thread::spawn(move || {
+            store_for_logout.delete_if_matches(&origin_for_logout, &old_token)
+        });
+
+        // Commit the replacement session while holding the lock, then release the lock.
+        let bytes = super::serialize_and_validate_session(&origin, &new_session).unwrap();
+        store
+            .commit_locked(&lock, &origin, bytes.as_slice(), || false)
+            .unwrap();
+        drop(lock);
+
+        let outcome = logout_thread.join().unwrap().unwrap();
+        assert_eq!(outcome, super::ConditionalDeleteOutcome::Replaced);
+
+        let loaded = store
+            .load(&origin)
+            .unwrap()
+            .expect("newer session must survive");
+        assert_eq!(loaded.access_token.expose_secret(), "rw_tok_new_session");
     }
 }

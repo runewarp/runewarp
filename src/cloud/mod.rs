@@ -1,12 +1,20 @@
 //! Verified management origin discovery, OAuth device authorization, and protected session
 //! storage boundary.
 
+mod api;
 mod client;
 mod device;
 mod metadata;
 mod origin;
 mod session;
 mod token;
+
+pub use api::{
+    AccountIdentity, MAX_SESSION_ID_LEN, ManagementApiError, ManagementSession,
+    classify_auth_error, parse_account_response, parse_account_response_checked,
+    parse_sessions_response, parse_sessions_response_checked, sanitize_display_text,
+    validate_session_id,
+};
 
 pub use client::{
     DEFAULT_MANAGEMENT_REQUEST_TIMEOUT, MAX_MANAGEMENT_RESPONSE_BYTES, ManagementClient,
@@ -22,8 +30,8 @@ pub use origin::{
     ManagementOriginResolveError, RUNEWARP_CLOUD_ENV,
 };
 pub use session::{
-    MAX_SESSION_FILE_BYTES, SESSION_SCHEMA_VERSION, SessionLockGuard, SessionStore,
-    SessionStoreError, StoredSession,
+    ConditionalDeleteOutcome, MAX_SESSION_FILE_BYTES, SESSION_SCHEMA_VERSION, SessionLockGuard,
+    SessionStore, SessionStoreError, StoredSession,
 };
 pub use token::{
     AccessToken, DEVICE_CODE_GRANT_TYPE, DevicePollOptions, DeviceTokenPollOutcome,

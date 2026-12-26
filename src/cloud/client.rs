@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
@@ -15,8 +14,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::device::{
-    DeviceAuthorizationValidationError, DeviceCode, SensitiveBytes, VerifiedDeviceAuthorization,
-    encode_device_authorization_request_body, parse_and_verify_device_authorization,
+    DeviceAuthorizationValidationError, DeviceCode, SensitiveBuf, SensitiveBytes,
+    VerifiedDeviceAuthorization, encode_device_authorization_request_body,
+    parse_and_verify_device_authorization,
 };
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
@@ -173,7 +173,7 @@ impl ManagementClient {
         origin: &ManagementOrigin,
         method: Method,
         path_and_query: &str,
-        form_body: Option<String>,
+        form_body: Option<SensitiveBytes>,
     ) -> Result<SensitiveBytes, ManagementClientError> {
         let (status, body) = self
             .send_https_request_with_status(origin, method, path_and_query, form_body)
@@ -189,7 +189,7 @@ impl ManagementClient {
         origin: &ManagementOrigin,
         method: Method,
         path_and_query: &str,
-        form_body: Option<String>,
+        form_body: Option<SensitiveBytes>,
     ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
@@ -272,9 +272,9 @@ fn build_request(
     method: Method,
     authority: &str,
     path_and_query: &str,
-    form_body: Option<String>,
+    form_body: Option<SensitiveBytes>,
     use_h2: bool,
-) -> Result<Request<Full<Bytes>>, ManagementClientError> {
+) -> Result<Request<Full<SensitiveBuf>>, ManagementClientError> {
     let uri = if use_h2 {
         Uri::builder()
             .scheme("https")
@@ -302,9 +302,9 @@ fn build_request(
     let body = match form_body {
         Some(encoded) => {
             builder = builder.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-            Full::new(Bytes::from(encoded))
+            Full::new(SensitiveBuf::new(encoded))
         }
-        None => Full::new(Bytes::new()),
+        None => Full::new(SensitiveBuf::new(SensitiveBytes::empty())),
     };
 
     builder

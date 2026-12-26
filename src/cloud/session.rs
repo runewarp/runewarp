@@ -1,9 +1,14 @@
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, DirBuilder, File};
+use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::client::MAX_MANAGEMENT_RESPONSE_BYTES;
@@ -17,6 +22,10 @@ use crate::private_permissions::{PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE};
 
 /// On-disk schema version for stored management sessions.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum serialized session file size (64 KiB), enforced on both save and load so a save can
+/// never overwrite a valid session with an unreadable file.
+pub const MAX_SESSION_FILE_BYTES: usize = MAX_MANAGEMENT_RESPONSE_BYTES;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,13 +113,16 @@ struct RawStoredSession {
 #[derive(Debug)]
 pub struct SessionLockGuard {
     _file: File,
+    #[cfg(unix)]
+    dir_file: File,
 }
 
 /// Protected per-user, per-origin management session store.
 ///
 /// Keeps human management sessions in a dedicated owner-only directory (`0700` directory, `0600`
-/// files on Unix), refuses symlinks and loose permissions without auto-chmod, and serializes
-/// replacement under an exclusive advisory file lock with atomic write + sync + rename.
+/// files on Unix), refuses symlinks via `O_NOFOLLOW` descriptor-relative opens and refuses loose
+/// permissions without auto-chmod, and serializes replacement under an exclusive advisory file
+/// lock with atomic write + sync + rename.
 #[derive(Clone, Debug)]
 pub struct SessionStore {
     root: PathBuf,
@@ -130,18 +142,24 @@ impl SessionStore {
         &self.root
     }
 
+    fn session_filename(origin: &ManagementOrigin) -> String {
+        format!("{}_{}.json", origin.host(), origin.port())
+    }
+
+    fn lock_filename(origin: &ManagementOrigin) -> String {
+        format!("{}_{}.lock", origin.host(), origin.port())
+    }
+
     /// Deterministic per-origin session file path inside the store directory.
     ///
     /// DNS hostnames never contain `_`, so `<host>_<port>.json` is injective and portable.
     pub fn session_path(&self, origin: &ManagementOrigin) -> PathBuf {
-        self.root
-            .join(format!("{}_{}.json", origin.host(), origin.port()))
+        self.root.join(Self::session_filename(origin))
     }
 
     /// Deterministic per-origin advisory lock file path inside the store directory.
     pub fn lock_path(&self, origin: &ManagementOrigin) -> PathBuf {
-        self.root
-            .join(format!("{}_{}.lock", origin.host(), origin.port()))
+        self.root.join(Self::lock_filename(origin))
     }
 
     /// Acquires an exclusive advisory lock for `origin`, ensuring the store directory and lock
@@ -150,14 +168,71 @@ impl SessionStore {
         &self,
         origin: &ManagementOrigin,
     ) -> Result<SessionLockGuard, SessionStoreError> {
-        ensure_protected_directory(&self.root)?;
-        let lock_path = self.lock_path(origin);
-        let file = open_protected_lock_file(&lock_path)?;
-        file.lock().map_err(|source| SessionStoreError::Io {
-            path: lock_path,
-            source,
-        })?;
-        Ok(SessionLockGuard { _file: file })
+        let lock_name = Self::lock_filename(origin);
+        let lock_path = self.root.join(&lock_name);
+        #[cfg(unix)]
+        {
+            let dir_file = ensure_and_open_protected_directory_unix(&self.root)?;
+            let file = open_protected_lock_file_unix(&dir_file, &lock_name, &lock_path)?;
+            file.lock().map_err(|source| SessionStoreError::Io {
+                path: lock_path,
+                source,
+            })?;
+            Ok(SessionLockGuard {
+                _file: file,
+                dir_file,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_protected_directory_non_unix(&self.root)?;
+            let file = open_protected_lock_file_non_unix(&lock_path)?;
+            file.lock().map_err(|source| SessionStoreError::Io {
+                path: lock_path,
+                source,
+            })?;
+            Ok(SessionLockGuard { _file: file })
+        }
+    }
+
+    /// Attempts to acquire the exclusive advisory lock for `origin` without blocking.
+    ///
+    /// Returns `Ok(None)` when another process currently holds the lock.
+    pub fn try_lock_origin(
+        &self,
+        origin: &ManagementOrigin,
+    ) -> Result<Option<SessionLockGuard>, SessionStoreError> {
+        let lock_name = Self::lock_filename(origin);
+        let lock_path = self.root.join(&lock_name);
+        #[cfg(unix)]
+        {
+            let dir_file = ensure_and_open_protected_directory_unix(&self.root)?;
+            let file = open_protected_lock_file_unix(&dir_file, &lock_name, &lock_path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(SessionLockGuard {
+                    _file: file,
+                    dir_file,
+                })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(source)) => Err(SessionStoreError::Io {
+                    path: lock_path,
+                    source,
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_protected_directory_non_unix(&self.root)?;
+            let file = open_protected_lock_file_non_unix(&lock_path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(SessionLockGuard { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+                Err(std::fs::TryLockError::Error(source)) => Err(SessionStoreError::Io {
+                    path: lock_path,
+                    source,
+                }),
+            }
+        }
     }
 
     /// Atomically saves or replaces the stored session for `origin` under an exclusive lock.
@@ -166,30 +241,80 @@ impl SessionStore {
         origin: &ManagementOrigin,
         session: &StoredSession,
     ) -> Result<PathBuf, SessionStoreError> {
-        validate_session_binding(origin, session)?;
-        let _lock = self.lock_origin(origin)?;
+        let bytes = serialize_and_validate_session(origin, session)?;
+        let lock = self.lock_origin(origin)?;
+        self.commit_locked(&lock, origin, bytes.as_slice(), || false)
+    }
 
-        let path = self.session_path(origin);
-        check_existing_protected_file(&path)?;
+    /// Atomically saves or replaces the stored session for `origin` while keeping `cancel` active
+    /// during lock acquisition and immediately before committing the atomic rename.
+    pub async fn save_with_cancel<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        session: &StoredSession,
+        cancel: CancelFut,
+    ) -> Result<PathBuf, SessionStoreError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let bytes = serialize_and_validate_session(origin, session)?;
+        let mut cancel = Box::pin(cancel);
 
-        let raw = RawStoredSession {
-            version: session.version,
-            origin: session.origin.clone(),
-            issuer: session.issuer.clone(),
-            control: session.control.to_string(),
-            access_token: session.access_token.clone(),
-            scope: session.scope.clone(),
-            session_id: session.session_id.clone(),
-            user_id: session.user_id.clone(),
-            account_id: session.account_id.clone(),
-            created_at: session.created_at.clone(),
+        let lock = loop {
+            if cancel.as_mut().now_or_never().is_some() {
+                return Err(SessionStoreError::Cancelled);
+            }
+            if let Some(guard) = self.try_lock_origin(origin)? {
+                break guard;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut cancel => return Err(SessionStoreError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         };
-        let bytes = SensitiveBytes::from_vec(
-            serde_json::to_vec(&raw).map_err(|_| SessionStoreError::SerializeSession)?,
-        );
 
-        write_protected_file_atomically(&self.root, &path, bytes.as_slice())?;
-        Ok(path)
+        self.commit_locked(&lock, origin, bytes.as_slice(), || {
+            cancel.as_mut().now_or_never().is_some()
+        })
+    }
+
+    fn commit_locked(
+        &self,
+        lock: &SessionLockGuard,
+        origin: &ManagementOrigin,
+        contents: &[u8],
+        pre_commit_cancelled: impl FnMut() -> bool,
+    ) -> Result<PathBuf, SessionStoreError> {
+        let session_name = Self::session_filename(origin);
+        let session_path = self.root.join(&session_name);
+
+        #[cfg(unix)]
+        {
+            verify_existing_session_file_unix(&lock.dir_file, &session_name, &session_path)?;
+            write_protected_file_atomically_unix(
+                &lock.dir_file,
+                &self.root,
+                &session_name,
+                &session_path,
+                contents,
+                pre_commit_cancelled,
+            )?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = lock;
+            check_existing_protected_file_non_unix(&session_path)?;
+            write_protected_file_atomically_non_unix(
+                &self.root,
+                &session_path,
+                contents,
+                pre_commit_cancelled,
+            )?;
+        }
+
+        Ok(session_path)
     }
 
     /// Loads the stored session for `origin` if present, refusing symlinks and loose permissions.
@@ -197,50 +322,47 @@ impl SessionStore {
         &self,
         origin: &ManagementOrigin,
     ) -> Result<Option<StoredSession>, SessionStoreError> {
-        match fs::symlink_metadata(&self.root) {
-            Ok(metadata) => verify_protected_directory_metadata(&self.root, &metadata)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(SessionStoreError::Io {
-                    path: self.root.clone(),
-                    source,
-                });
+        let session_name = Self::session_filename(origin);
+        let path = self.root.join(&session_name);
+
+        #[cfg(unix)]
+        let file = {
+            let Some(dir_file) = open_existing_protected_directory_unix(&self.root)? else {
+                return Ok(None);
+            };
+            let Some(file) = open_existing_protected_file_unix(&dir_file, &session_name, &path)?
+            else {
+                return Ok(None);
+            };
+            file
+        };
+
+        #[cfg(not(unix))]
+        let file = {
+            match fs::symlink_metadata(&self.root) {
+                Ok(metadata) => {
+                    verify_protected_directory_metadata_non_unix(&self.root, &metadata)?
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(SessionStoreError::Io {
+                        path: self.root.clone(),
+                        source,
+                    });
+                }
             }
-        }
-
-        let path = self.session_path(origin);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => verify_protected_file_metadata(&path, &metadata)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(SessionStoreError::Io { path, source }),
-        }
-
-        let file = File::open(&path).map_err(|source| SessionStoreError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        // Re-check file metadata after open to catch swaps or loose permissions.
-        let opened_meta = file.metadata().map_err(|source| SessionStoreError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        verify_protected_file_metadata(&path, &opened_meta)?;
-
-        let mut buf = Vec::new();
-        let limit = (MAX_MANAGEMENT_RESPONSE_BYTES as u64).saturating_add(1);
-        file.take(limit)
-            .read_to_end(&mut buf)
-            .map_err(|source| SessionStoreError::Io {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => verify_protected_file_metadata_non_unix(&path, &metadata)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(source) => return Err(SessionStoreError::Io { path, source }),
+            }
+            File::open(&path).map_err(|source| SessionStoreError::Io {
                 path: path.clone(),
                 source,
-            })?;
-        let bytes = SensitiveBytes::from_vec(buf);
-        if bytes.len() > MAX_MANAGEMENT_RESPONSE_BYTES {
-            return Err(SessionStoreError::InvalidSession {
-                path,
-                reason: "session file exceeds maximum size",
-            });
-        }
+            })?
+        };
+
+        let bytes = read_sensitive_bounded(file, &path, MAX_SESSION_FILE_BYTES)?;
 
         let raw: RawStoredSession = serde_json::from_slice(bytes.as_slice()).map_err(|_| {
             SessionStoreError::InvalidSession {
@@ -261,12 +383,11 @@ impl SessionStore {
                 path: path.clone(),
                 reason: "invalid stored Control address",
             })?;
-        let access_token =
-            AccessToken::new(raw.access_token.expose_secret().to_owned()).map_err(|_| {
-                SessionStoreError::InvalidSession {
-                    path: path.clone(),
-                    reason: "invalid stored access_token",
-                }
+        raw.access_token
+            .validate()
+            .map_err(|_| SessionStoreError::InvalidSession {
+                path: path.clone(),
+                reason: "invalid stored access_token",
             })?;
 
         let session = StoredSession {
@@ -274,7 +395,7 @@ impl SessionStore {
             origin: raw.origin,
             issuer: raw.issuer,
             control,
-            access_token,
+            access_token: raw.access_token,
             scope: raw.scope,
             session_id: raw.session_id,
             user_id: raw.user_id,
@@ -294,27 +415,116 @@ impl SessionStore {
     /// Deletes the stored session for `origin` under an exclusive lock. Returns `true` if a
     /// session file existed and was removed.
     pub fn delete(&self, origin: &ManagementOrigin) -> Result<bool, SessionStoreError> {
-        match fs::symlink_metadata(&self.root) {
-            Ok(metadata) => verify_protected_directory_metadata(&self.root, &metadata)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        let session_name = Self::session_filename(origin);
+        let path = self.root.join(&session_name);
+
+        #[cfg(unix)]
+        {
+            if open_existing_protected_directory_unix(&self.root)?.is_none() {
+                return Ok(false);
+            }
+            let lock = self.lock_origin(origin)?;
+            if open_existing_protected_file_unix(&lock.dir_file, &session_name, &path)?.is_none() {
+                return Ok(false);
+            }
+            rustix::fs::unlinkat(&lock.dir_file, &session_name, rustix::fs::AtFlags::empty())
+                .map_err(|errno| SessionStoreError::Io {
+                    path,
+                    source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                })?;
+            Ok(true)
+        }
+
+        #[cfg(not(unix))]
+        {
+            match fs::symlink_metadata(&self.root) {
+                Ok(metadata) => {
+                    verify_protected_directory_metadata_non_unix(&self.root, &metadata)?
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(source) => {
+                    return Err(SessionStoreError::Io {
+                        path: self.root.clone(),
+                        source,
+                    });
+                }
+            }
+            let _lock = self.lock_origin(origin)?;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => verify_protected_file_metadata_non_unix(&path, &metadata)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(source) => return Err(SessionStoreError::Io { path, source }),
+            }
+            fs::remove_file(&path).map_err(|source| SessionStoreError::Io { path, source })?;
+            Ok(true)
+        }
+    }
+}
+
+fn serialize_and_validate_session(
+    origin: &ManagementOrigin,
+    session: &StoredSession,
+) -> Result<SensitiveBytes, SessionStoreError> {
+    validate_session_binding(origin, session)?;
+
+    let raw = RawStoredSession {
+        version: session.version,
+        origin: session.origin.clone(),
+        issuer: session.issuer.clone(),
+        control: session.control.to_string(),
+        access_token: session.access_token.clone(),
+        scope: session.scope.clone(),
+        session_id: session.session_id.clone(),
+        user_id: session.user_id.clone(),
+        account_id: session.account_id.clone(),
+        created_at: session.created_at.clone(),
+    };
+    let mut bytes = SensitiveBytes::empty();
+    serde_json::to_writer(&mut bytes, &raw).map_err(|_| SessionStoreError::SerializeSession)?;
+    if bytes.len() > MAX_SESSION_FILE_BYTES {
+        return Err(SessionStoreError::SessionTooLarge {
+            limit: MAX_SESSION_FILE_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
+fn read_sensitive_bounded(
+    mut file: File,
+    path: &Path,
+    limit: usize,
+) -> Result<SensitiveBytes, SessionStoreError> {
+    let mut bytes = SensitiveBytes::empty();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read_result = file.read(&mut chunk);
+        match read_result {
+            Ok(0) => {
+                chunk.fill(0);
+                compiler_fence(Ordering::SeqCst);
+                return Ok(bytes);
+            }
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                chunk[..n].fill(0);
+                compiler_fence(Ordering::SeqCst);
+                if bytes.len() > limit {
+                    return Err(SessionStoreError::InvalidSession {
+                        path: path.to_path_buf(),
+                        reason: "session file exceeds maximum size",
+                    });
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(source) => {
+                chunk.fill(0);
+                compiler_fence(Ordering::SeqCst);
                 return Err(SessionStoreError::Io {
-                    path: self.root.clone(),
+                    path: path.to_path_buf(),
                     source,
                 });
             }
         }
-
-        let _lock = self.lock_origin(origin)?;
-        let path = self.session_path(origin);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => verify_protected_file_metadata(&path, &metadata)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(source) => return Err(SessionStoreError::Io { path, source }),
-        }
-
-        fs::remove_file(&path).map_err(|source| SessionStoreError::Io { path, source })?;
-        Ok(true)
     }
 }
 
@@ -334,9 +544,350 @@ fn validate_session_binding(
     Ok(())
 }
 
-fn ensure_protected_directory(dir: &Path) -> Result<(), SessionStoreError> {
+#[cfg(unix)]
+fn verify_dir_fd_permissions(path: &Path, dir_file: &File) -> Result<(), SessionStoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = dir_file
+        .metadata()
+        .map_err(|source| SessionStoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if !metadata.is_dir() {
+        return Err(SessionStoreError::NotADirectory {
+            path: path.to_path_buf(),
+        });
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(SessionStoreError::LoosePermissions {
+            path: path.to_path_buf(),
+            mode,
+            expected_mode: PRIVATE_DIRECTORY_MODE,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_file_fd_permissions(path: &Path, file: &File) -> Result<(), SessionStoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = file.metadata().map_err(|source| SessionStoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(SessionStoreError::NotARegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(SessionStoreError::LoosePermissions {
+            path: path.to_path_buf(),
+            mode,
+            expected_mode: PRIVATE_FILE_MODE,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn classify_dir_open_error(dir: &Path, errno: rustix::io::Errno) -> SessionStoreError {
+    if errno == rustix::io::Errno::LOOP {
+        return SessionStoreError::SymlinkNotAllowed {
+            path: dir.to_path_buf(),
+        };
+    }
+    if errno == rustix::io::Errno::NOTDIR {
+        if let Ok(meta) = fs::symlink_metadata(dir)
+            && meta.file_type().is_symlink()
+        {
+            return SessionStoreError::SymlinkNotAllowed {
+                path: dir.to_path_buf(),
+            };
+        }
+        return SessionStoreError::NotADirectory {
+            path: dir.to_path_buf(),
+        };
+    }
+    SessionStoreError::Io {
+        path: dir.to_path_buf(),
+        source: io::Error::from_raw_os_error(errno.raw_os_error()),
+    }
+}
+
+#[cfg(unix)]
+fn open_existing_protected_directory_unix(dir: &Path) -> Result<Option<File>, SessionStoreError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+
+    match openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            verify_dir_fd_permissions(dir, &file)?;
+            Ok(Some(file))
+        }
+        Err(errno) if errno == rustix::io::Errno::NOENT => Ok(None),
+        Err(errno) => Err(classify_dir_open_error(dir, errno)),
+    }
+}
+
+#[cfg(unix)]
+fn ensure_and_open_protected_directory_unix(dir: &Path) -> Result<File, SessionStoreError> {
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, openat};
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Some(existing) = open_existing_protected_directory_unix(dir)? {
+        return Ok(existing);
+    }
+
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|source| SessionStoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let mut builder = DirBuilder::new();
+    builder.mode(PRIVATE_DIRECTORY_MODE);
+    let created_by_us = match builder.create(dir) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+        Err(source) => {
+            return Err(SessionStoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| classify_dir_open_error(dir, errno))?;
+
+    if created_by_us {
+        // Set exact 0700 on the opened directory descriptor (never path-based) so umask never
+        // alters a freshly created store directory.
+        fchmod(&fd, Mode::from_raw_mode(PRIVATE_DIRECTORY_MODE as _)).map_err(|errno| {
+            SessionStoreError::Io {
+                path: dir.to_path_buf(),
+                source: io::Error::from_raw_os_error(errno.raw_os_error()),
+            }
+        })?;
+    }
+
+    let file = File::from(fd);
+    verify_dir_fd_permissions(dir, &file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_protected_lock_file_unix(
+    dir_file: &File,
+    lock_name: &str,
+    lock_path: &Path,
+) -> Result<File, SessionStoreError> {
+    use rustix::fs::{Mode, OFlags, fchmod, openat};
+
+    for _ in 0..4 {
+        match openat(
+            dir_file,
+            lock_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(PRIVATE_FILE_MODE as _),
+        ) {
+            Ok(fd) => {
+                fchmod(&fd, Mode::from_raw_mode(PRIVATE_FILE_MODE as _)).map_err(|errno| {
+                    SessionStoreError::Io {
+                        path: lock_path.to_path_buf(),
+                        source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                    }
+                })?;
+                let file = File::from(fd);
+                verify_file_fd_permissions(lock_path, &file)?;
+                return Ok(file);
+            }
+            Err(errno) if errno == rustix::io::Errno::EXIST => {
+                match openat(
+                    dir_file,
+                    lock_name,
+                    OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => {
+                        let file = File::from(fd);
+                        verify_file_fd_permissions(lock_path, &file)?;
+                        return Ok(file);
+                    }
+                    Err(open_err) if open_err == rustix::io::Errno::NOENT => continue,
+                    Err(open_err) if open_err == rustix::io::Errno::LOOP => {
+                        return Err(SessionStoreError::SymlinkNotAllowed {
+                            path: lock_path.to_path_buf(),
+                        });
+                    }
+                    Err(open_err) => {
+                        return Err(SessionStoreError::Io {
+                            path: lock_path.to_path_buf(),
+                            source: io::Error::from_raw_os_error(open_err.raw_os_error()),
+                        });
+                    }
+                }
+            }
+            Err(errno) if errno == rustix::io::Errno::LOOP => {
+                return Err(SessionStoreError::SymlinkNotAllowed {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(errno) => {
+                return Err(SessionStoreError::Io {
+                    path: lock_path.to_path_buf(),
+                    source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                });
+            }
+        }
+    }
+
+    Err(SessionStoreError::Io {
+        path: lock_path.to_path_buf(),
+        source: io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to open protected session lock file after concurrent creation",
+        ),
+    })
+}
+
+#[cfg(unix)]
+fn open_existing_protected_file_unix(
+    dir_file: &File,
+    filename: &str,
+    path: &Path,
+) -> Result<Option<File>, SessionStoreError> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    match openat(
+        dir_file,
+        filename,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let file = File::from(fd);
+            verify_file_fd_permissions(path, &file)?;
+            Ok(Some(file))
+        }
+        Err(errno) if errno == rustix::io::Errno::NOENT => Ok(None),
+        Err(errno) if errno == rustix::io::Errno::LOOP => {
+            Err(SessionStoreError::SymlinkNotAllowed {
+                path: path.to_path_buf(),
+            })
+        }
+        Err(errno) => Err(SessionStoreError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn verify_existing_session_file_unix(
+    dir_file: &File,
+    session_name: &str,
+    session_path: &Path,
+) -> Result<(), SessionStoreError> {
+    let _ = open_existing_protected_file_unix(dir_file, session_name, session_path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_protected_file_atomically_unix(
+    dir_file: &File,
+    dir_path: &Path,
+    session_name: &str,
+    session_path: &Path,
+    contents: &[u8],
+    mut pre_commit_cancelled: impl FnMut() -> bool,
+) -> Result<(), SessionStoreError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+
+    for _ in 0..16 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(".{session_name}.runewarp-tmp-{}-{seq}", std::process::id());
+        let temp_path = dir_path.join(&temp_name);
+
+        let fd = match openat(
+            dir_file,
+            &temp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(PRIVATE_FILE_MODE as _),
+        ) {
+            Ok(fd) => fd,
+            Err(errno) if errno == rustix::io::Errno::EXIST => continue,
+            Err(errno) => {
+                return Err(SessionStoreError::Io {
+                    path: temp_path,
+                    source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                });
+            }
+        };
+
+        let write_result = (|| -> io::Result<()> {
+            fchmod(&fd, Mode::from_raw_mode(PRIVATE_FILE_MODE as _))
+                .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+            let mut file = File::from(fd);
+            file.write_all(contents)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = unlinkat(dir_file, &temp_name, AtFlags::empty());
+            return Err(SessionStoreError::Io {
+                path: temp_path,
+                source,
+            });
+        }
+
+        if pre_commit_cancelled() {
+            let _ = unlinkat(dir_file, &temp_name, AtFlags::empty());
+            return Err(SessionStoreError::Cancelled);
+        }
+
+        if let Err(errno) = renameat(dir_file, &temp_name, dir_file, session_name) {
+            let _ = unlinkat(dir_file, &temp_name, AtFlags::empty());
+            return Err(SessionStoreError::Io {
+                path: session_path.to_path_buf(),
+                source: io::Error::from_raw_os_error(errno.raw_os_error()),
+            });
+        }
+
+        let _ = dir_file.sync_all();
+        return Ok(());
+    }
+
+    Err(SessionStoreError::Io {
+        path: session_path.to_path_buf(),
+        source: io::Error::new(
+            ErrorKind::AlreadyExists,
+            "failed to allocate a unique temporary file for atomic session replacement",
+        ),
+    })
+}
+
+#[cfg(not(unix))]
+fn ensure_protected_directory_non_unix(dir: &Path) -> Result<(), SessionStoreError> {
     match fs::symlink_metadata(dir) {
-        Ok(metadata) => return verify_protected_directory_metadata(dir, &metadata),
+        Ok(metadata) => return verify_protected_directory_metadata_non_unix(dir, &metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(source) => {
             return Err(SessionStoreError::Io {
@@ -353,26 +904,8 @@ fn ensure_protected_directory(dir: &Path) -> Result<(), SessionStoreError> {
         })?;
     }
 
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(PRIVATE_DIRECTORY_MODE);
-    }
-
-    match builder.create(dir) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // Override any restrictive umask on the newly created directory.
-                fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
-                    .map_err(|source| SessionStoreError::Io {
-                        path: dir.to_path_buf(),
-                        source,
-                    })?;
-            }
-        }
+    match DirBuilder::new().create(dir) {
+        Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(source) => {
             return Err(SessionStoreError::Io {
@@ -386,10 +919,11 @@ fn ensure_protected_directory(dir: &Path) -> Result<(), SessionStoreError> {
         path: dir.to_path_buf(),
         source,
     })?;
-    verify_protected_directory_metadata(dir, &metadata)
+    verify_protected_directory_metadata_non_unix(dir, &metadata)
 }
 
-fn verify_protected_directory_metadata(
+#[cfg(not(unix))]
+fn verify_protected_directory_metadata_non_unix(
     path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<(), SessionStoreError> {
@@ -403,24 +937,13 @@ fn verify_protected_directory_metadata(
             path: path.to_path_buf(),
         });
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            return Err(SessionStoreError::LoosePermissions {
-                path: path.to_path_buf(),
-                mode,
-                expected_mode: PRIVATE_DIRECTORY_MODE,
-            });
-        }
-    }
     Ok(())
 }
 
-fn check_existing_protected_file(path: &Path) -> Result<(), SessionStoreError> {
+#[cfg(not(unix))]
+fn check_existing_protected_file_non_unix(path: &Path) -> Result<(), SessionStoreError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => verify_protected_file_metadata(path, &metadata),
+        Ok(metadata) => verify_protected_file_metadata_non_unix(path, &metadata),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(source) => Err(SessionStoreError::Io {
             path: path.to_path_buf(),
@@ -429,7 +952,8 @@ fn check_existing_protected_file(path: &Path) -> Result<(), SessionStoreError> {
     }
 }
 
-fn verify_protected_file_metadata(
+#[cfg(not(unix))]
+fn verify_protected_file_metadata_non_unix(
     path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<(), SessionStoreError> {
@@ -443,68 +967,32 @@ fn verify_protected_file_metadata(
             path: path.to_path_buf(),
         });
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            return Err(SessionStoreError::LoosePermissions {
-                path: path.to_path_buf(),
-                mode,
-                expected_mode: PRIVATE_FILE_MODE,
-            });
-        }
-    }
     Ok(())
 }
 
-fn open_protected_lock_file(path: &Path) -> Result<File, SessionStoreError> {
+#[cfg(not(unix))]
+fn open_protected_lock_file_non_unix(path: &Path) -> Result<File, SessionStoreError> {
     for _ in 0..4 {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
-                verify_protected_file_metadata(path, &metadata)?;
-                let file = OpenOptions::new()
+                verify_protected_file_metadata_non_unix(path, &metadata)?;
+                return OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(path)
                     .map_err(|source| SessionStoreError::Io {
                         path: path.to_path_buf(),
                         source,
-                    })?;
-                let post_meta =
-                    fs::symlink_metadata(path).map_err(|source| SessionStoreError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
-                verify_protected_file_metadata(path, &post_meta)?;
-                let fd_meta = file.metadata().map_err(|source| SessionStoreError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                verify_protected_file_metadata(path, &fd_meta)?;
-                return Ok(file);
+                    });
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                let mut options = OpenOptions::new();
-                options.read(true).write(true).create_new(true);
-                #[cfg(unix)]
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
                 {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(PRIVATE_FILE_MODE);
-                }
-                match options.open(path) {
-                    Ok(file) => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
-                                .map_err(|source| SessionStoreError::Io {
-                                    path: path.to_path_buf(),
-                                    source,
-                                })?;
-                        }
-                        return Ok(file);
-                    }
+                    Ok(file) => return Ok(file),
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                     Err(source) => {
                         return Err(SessionStoreError::Io {
@@ -522,7 +1010,6 @@ fn open_protected_lock_file(path: &Path) -> Result<File, SessionStoreError> {
             }
         }
     }
-
     Err(SessionStoreError::Io {
         path: path.to_path_buf(),
         source: io::Error::new(
@@ -532,10 +1019,12 @@ fn open_protected_lock_file(path: &Path) -> Result<File, SessionStoreError> {
     })
 }
 
-fn write_protected_file_atomically(
+#[cfg(not(unix))]
+fn write_protected_file_atomically_non_unix(
     dir: &Path,
     dest: &Path,
     contents: &[u8],
+    mut pre_commit_cancelled: impl FnMut() -> bool,
 ) -> Result<(), SessionStoreError> {
     let filename = dest
         .file_name()
@@ -548,15 +1037,11 @@ fn write_protected_file_atomically(
             ".{filename}.runewarp-tmp-{}-{seq}",
             std::process::id()
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(PRIVATE_FILE_MODE);
-        }
-
-        let mut file = match options.open(&temp_path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(source) => {
@@ -568,16 +1053,10 @@ fn write_protected_file_atomically(
         };
 
         let write_result = (|| -> io::Result<()> {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-            }
             file.write_all(contents)?;
             file.sync_all()?;
             Ok(())
         })();
-
         drop(file);
 
         if let Err(source) = write_result {
@@ -588,19 +1067,17 @@ fn write_protected_file_atomically(
             });
         }
 
+        if pre_commit_cancelled() {
+            let _ = fs::remove_file(&temp_path);
+            return Err(SessionStoreError::Cancelled);
+        }
+
         if let Err(source) = fs::rename(&temp_path, dest) {
             let _ = fs::remove_file(&temp_path);
             return Err(SessionStoreError::Io {
                 path: dest.to_path_buf(),
                 source,
             });
-        }
-
-        #[cfg(unix)]
-        {
-            if let Ok(dir_handle) = File::open(dir) {
-                let _ = dir_handle.sync_all();
-            }
         }
 
         return Ok(());
@@ -619,6 +1096,7 @@ fn write_protected_file_atomically(
 #[derive(Debug)]
 pub enum SessionStoreError {
     ResolvePath(XdgPathError),
+    Cancelled,
     SymlinkNotAllowed {
         path: PathBuf,
     },
@@ -636,6 +1114,9 @@ pub enum SessionStoreError {
     OriginMismatch {
         expected: String,
     },
+    SessionTooLarge {
+        limit: usize,
+    },
     SerializeSession,
     InvalidSession {
         path: PathBuf,
@@ -651,6 +1132,7 @@ impl fmt::Display for SessionStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ResolvePath(error) => write!(formatter, "{error}"),
+            Self::Cancelled => formatter.write_str("device authorization cancelled"),
             Self::SymlinkNotAllowed { path } => write!(
                 formatter,
                 "refusing symlink at protected management session path {}",
@@ -678,6 +1160,10 @@ impl fmt::Display for SessionStoreError {
             Self::OriginMismatch { expected } => write!(
                 formatter,
                 "management session does not match expected origin `{expected}`"
+            ),
+            Self::SessionTooLarge { limit } => write!(
+                formatter,
+                "management session exceeds the {limit}-byte storage limit"
             ),
             Self::SerializeSession => formatter.write_str("failed to serialize management session"),
             Self::InvalidSession { path, reason } => write!(
@@ -714,7 +1200,10 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{SESSION_SCHEMA_VERSION, SessionStore, SessionStoreError, StoredSession};
+    use super::{
+        MAX_SESSION_FILE_BYTES, SESSION_SCHEMA_VERSION, SessionStore, SessionStoreError,
+        StoredSession,
+    };
     use crate::cloud::{AccessToken, ManagementOrigin};
 
     fn origin(raw: &str) -> ManagementOrigin {
@@ -796,6 +1285,37 @@ mod tests {
         assert!(!store.delete(&prod).unwrap());
     }
 
+    #[test]
+    fn refuses_oversized_session_before_writing_and_preserves_prior_session() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("management"));
+        let origin = origin("cloud.example.test");
+
+        store
+            .save(&origin, &make_session(&origin, "rw_tok_valid_prior"))
+            .unwrap();
+
+        let mut oversized = make_session(&origin, "rw_tok_oversized");
+        oversized.scope = Some("a".repeat(MAX_SESSION_FILE_BYTES + 1));
+
+        let err = store.save(&origin, &oversized).unwrap_err();
+        assert!(matches!(
+            err,
+            SessionStoreError::SessionTooLarge {
+                limit: MAX_SESSION_FILE_BYTES
+            }
+        ));
+        assert_eq!(
+            store
+                .load(&origin)
+                .unwrap()
+                .unwrap()
+                .access_token
+                .expose_secret(),
+            "rw_tok_valid_prior"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn creates_0700_dir_and_0600_files_under_umask_022_and_000() {
@@ -833,7 +1353,7 @@ mod tests {
         let origin = origin("cloud.example.test");
         let session = make_session(&origin, "rw_tok_symlink");
 
-        // 1. Directory symlink
+        // 1. Directory symlink (refused by O_NOFOLLOW | O_DIRECTORY)
         let real_dir = dir.path().join("real_dir");
         fs::create_dir(&real_dir).unwrap();
         fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -848,8 +1368,12 @@ mod tests {
             link_store.load(&origin),
             Err(SessionStoreError::SymlinkNotAllowed { .. })
         ));
+        assert!(matches!(
+            link_store.delete(&origin),
+            Err(SessionStoreError::SymlinkNotAllowed { .. })
+        ));
 
-        // 2. Session file symlink
+        // 2. Session file symlink (refused by openat O_NOFOLLOW)
         let store_dir = dir.path().join("management_file_link");
         fs::create_dir(&store_dir).unwrap();
         fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -866,9 +1390,28 @@ mod tests {
             store.load(&origin),
             Err(SessionStoreError::SymlinkNotAllowed { .. })
         ));
+        assert!(matches!(
+            store.delete(&origin),
+            Err(SessionStoreError::SymlinkNotAllowed { .. })
+        ));
         assert_eq!(fs::read(&decoy).unwrap(), b"decoy");
 
-        // 3. Lock file symlink
+        // 3. Dangling session file symlink
+        let dangling_dir = dir.path().join("management_dangling_link");
+        fs::create_dir(&dangling_dir).unwrap();
+        fs::set_permissions(&dangling_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let dangling_store = SessionStore::new(dangling_dir);
+        std::os::unix::fs::symlink(
+            dir.path().join("nonexistent.json"),
+            dangling_store.session_path(&origin),
+        )
+        .unwrap();
+        assert!(matches!(
+            dangling_store.save(&origin, &session),
+            Err(SessionStoreError::SymlinkNotAllowed { .. })
+        ));
+
+        // 4. Lock file symlink (refused by openat O_NOFOLLOW)
         let lock_store_dir = dir.path().join("management_lock_link");
         fs::create_dir(&lock_store_dir).unwrap();
         fs::set_permissions(&lock_store_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -944,6 +1487,40 @@ mod tests {
                 & 0o7777,
             0o644,
             "must never auto-chmod existing session file"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_with_cancel_cancels_while_lock_is_held_and_preserves_prior_session() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("management"));
+        let origin = origin("cloud.example.test");
+        store
+            .save(&origin, &make_session(&origin, "rw_tok_held_prior"))
+            .unwrap();
+
+        let _held_lock = store.lock_origin(&origin).unwrap();
+        let err = store
+            .save_with_cancel(
+                &origin,
+                &make_session(&origin, "rw_tok_should_not_commit"),
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionStoreError::Cancelled));
+        drop(_held_lock);
+
+        assert_eq!(
+            store
+                .load(&origin)
+                .unwrap()
+                .unwrap()
+                .access_token
+                .expose_secret(),
+            "rw_tok_held_prior"
         );
     }
 

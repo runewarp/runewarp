@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::client::ManagementClientError;
-use super::device::{CLI_OAUTH_CLIENT_ID, DeviceCode};
+use super::device::{CLI_OAUTH_CLIENT_ID, DeviceCode, SensitiveBytes};
 
 /// RFC 8628 Section 3.4 device code grant type.
 pub const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -16,9 +16,6 @@ pub const SLOW_DOWN_INCREMENT_SECS: u64 = 5;
 
 /// Upper bound on transient transport backoff during token polling (in advertised seconds).
 pub const MAX_TRANSIENT_BACKOFF_SECS: u64 = 30;
-
-/// Maximum length of a sanitized OAuth error code retained in error messages.
-const MAX_OAUTH_ERROR_CODE_LEN: usize = 64;
 
 /// Opaque bearer access token returned by the management token endpoint.
 ///
@@ -30,16 +27,24 @@ impl AccessToken {
     /// Creates an [`AccessToken`] after verifying it is non-empty and contains no whitespace or
     /// control characters.
     pub fn new(raw: String) -> Result<Self, TokenPollError> {
-        if raw.is_empty() {
+        let token = Self(raw.into_bytes());
+        token.validate()?;
+        Ok(token)
+    }
+
+    /// Validates the token bytes in place without copying into an unprotected `String`.
+    pub(crate) fn validate(&self) -> Result<(), TokenPollError> {
+        if self.0.is_empty() {
             return Err(TokenPollError::InvalidAccessToken);
         }
-        if raw
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control() || !ch.is_ascii())
+        if self
+            .0
+            .iter()
+            .any(|&byte| !byte.is_ascii() || byte.is_ascii_whitespace() || byte.is_ascii_control())
         {
             return Err(TokenPollError::InvalidAccessToken);
         }
-        Ok(Self(raw.into_bytes()))
+        Ok(())
     }
 
     /// Exposes the raw bearer token string for authenticated requests and protected storage.
@@ -154,7 +159,7 @@ pub enum TokenPollError {
     InvalidErrorJson,
     UnsupportedTokenType,
     InvalidAccessToken,
-    OAuthError { error: String },
+    OAuthError,
     Transport(Box<ManagementClientError>),
 }
 
@@ -193,9 +198,8 @@ impl fmt::Display for TokenPollError {
             Self::InvalidAccessToken => formatter.write_str(
                 "management server returned an invalid access_token; restart `runewarp cloud login`",
             ),
-            Self::OAuthError { error } => write!(
-                formatter,
-                "device authorization failed with OAuth error `{error}`; restart `runewarp cloud login`"
+            Self::OAuthError => formatter.write_str(
+                "device authorization failed with an OAuth error from the management server; restart `runewarp cloud login`",
             ),
             Self::Transport(error) => write!(formatter, "{error}"),
         }
@@ -213,13 +217,16 @@ impl std::error::Error for TokenPollError {
 
 /// Encodes the flat `application/x-www-form-urlencoded` body for the RFC 8628 token polling
 /// request. Public client: sends `grant_type`, `device_code`, and `client_id` with no
-/// `client_secret`.
-pub(crate) fn encode_device_token_request_body(device_code: &DeviceCode) -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("grant_type", DEVICE_CODE_GRANT_TYPE)
-        .append_pair("device_code", device_code.as_str())
-        .append_pair("client_id", CLI_OAUTH_CLIENT_ID)
-        .finish()
+/// `client_secret`. Returned in [`SensitiveBytes`] so `device_code` is zeroed on drop.
+pub(crate) fn encode_device_token_request_body(device_code: &DeviceCode) -> SensitiveBytes {
+    SensitiveBytes::from_vec(
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", DEVICE_CODE_GRANT_TYPE)
+            .append_pair("device_code", device_code.as_str())
+            .append_pair("client_id", CLI_OAUTH_CLIENT_ID)
+            .finish()
+            .into_bytes(),
+    )
 }
 
 /// Parses and validates an HTTP 200 RFC 8628 token response.
@@ -233,11 +240,10 @@ pub fn parse_token_response(body: &[u8]) -> Result<VerifiedTokenResponse, TokenP
         return Err(TokenPollError::UnsupportedTokenType);
     }
 
-    let token_str = raw.access_token.expose_secret().to_owned();
-    let access_token = AccessToken::new(token_str)?;
+    raw.access_token.validate()?;
 
     Ok(VerifiedTokenResponse {
-        access_token,
+        access_token: raw.access_token,
         scope: normalize_optional_metadata(raw.scope),
         expires_in: raw.expires_in,
         session_id: normalize_optional_metadata(raw.session_id),
@@ -249,7 +255,8 @@ pub fn parse_token_response(body: &[u8]) -> Result<VerifiedTokenResponse, TokenP
 
 /// Parses an HTTP 400 RFC 8628 / RFC 6749 OAuth token error response.
 ///
-/// Serde diagnostics are intentionally discarded so malformed error bodies never leak secrets.
+/// Serde diagnostics and unknown server-supplied `error` strings are intentionally discarded so
+/// malformed or adversarial responses never echo secrets to stderr.
 pub fn parse_token_error_response(body: &[u8]) -> Result<DeviceTokenPollOutcome, TokenPollError> {
     let raw: RawTokenErrorResponse =
         serde_json::from_slice(body).map_err(|_| TokenPollError::InvalidErrorJson)?;
@@ -259,9 +266,7 @@ pub fn parse_token_error_response(body: &[u8]) -> Result<DeviceTokenPollOutcome,
         "slow_down" => Ok(DeviceTokenPollOutcome::SlowDown),
         "access_denied" => Err(TokenPollError::AccessDenied),
         "expired_token" => Err(TokenPollError::ExpiredToken),
-        other => Err(TokenPollError::OAuthError {
-            error: sanitize_oauth_error_code(other),
-        }),
+        _ => Err(TokenPollError::OAuthError),
     }
 }
 
@@ -274,19 +279,6 @@ fn normalize_optional_metadata(value: Option<String>) -> Option<String> {
             Some(trimmed.to_owned())
         }
     })
-}
-
-fn sanitize_oauth_error_code(raw: &str) -> String {
-    let sanitized: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        .take(MAX_OAUTH_ERROR_CODE_LEN)
-        .collect();
-    if sanitized.is_empty() {
-        "unknown_error".to_owned()
-    } else {
-        sanitized
-    }
 }
 
 /// Polls an RFC 8628 token endpoint until authorization succeeds, fails terminally, expires,
@@ -345,18 +337,27 @@ where
             _ = sleep_fut => {}
         }
 
-        if now() >= deadline {
+        let remaining_for_request = deadline.saturating_duration_since(now());
+        if remaining_for_request.is_zero() {
             return Err(TokenPollError::ExpiredToken);
         }
 
         let outcome = {
+            let expiry_fut = sleep(remaining_for_request);
             let poll_fut = request_once();
             tokio::select! {
                 biased;
                 _ = &mut cancel => return Err(TokenPollError::Cancelled),
                 result = poll_fut => result,
+                _ = expiry_fut => return Err(TokenPollError::ExpiredToken),
             }
         };
+
+        // Re-check deadline after the in-flight request completes so a delayed response arriving
+        // past `expires_in` is never accepted.
+        if now() >= deadline {
+            return Err(TokenPollError::ExpiredToken);
+        }
 
         match outcome {
             Ok(DeviceTokenPollOutcome::Authorized(token)) => return Ok(token),
@@ -369,15 +370,15 @@ where
             }
             Err(ManagementClientError::TokenPoll(terminal)) => return Err(terminal),
             Err(client_error) if TokenPollError::is_transient_client_error(&client_error) => {
+                // RFC 8628 §3.5: reduce polling frequency immediately on the first timeout or
+                // transient transport failure, bounded by MAX_TRANSIENT_BACKOFF_SECS while still
+                // respecting the server's minimum interval.
+                let cap = MAX_TRANSIENT_BACKOFF_SECS.max(interval_secs);
                 let next_backoff = match transient_backoff_secs {
-                    None => interval_secs.min(MAX_TRANSIENT_BACKOFF_SECS),
-                    Some(prev) => prev.saturating_mul(2).min(MAX_TRANSIENT_BACKOFF_SECS),
+                    None => interval_secs.saturating_mul(2).min(cap),
+                    Some(prev) => prev.saturating_mul(2).min(cap),
                 };
-                transient_backoff_secs = Some(
-                    next_backoff
-                        .max(interval_secs)
-                        .min(MAX_TRANSIENT_BACKOFF_SECS.max(interval_secs)),
-                );
+                transient_backoff_secs = Some(next_backoff.max(interval_secs));
             }
             Err(terminal_client_error) => {
                 return Err(TokenPollError::Transport(Box::new(terminal_client_error)));
@@ -408,7 +409,8 @@ mod tests {
     fn encodes_device_token_form_body_for_public_client_without_secret() {
         let code = DeviceCode::from_test_str("dev_code+with/chars=123");
         let body = encode_device_token_request_body(&code);
-        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+        let text = std::str::from_utf8(body.as_slice()).unwrap();
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_slice())
             .into_owned()
             .collect();
         assert_eq!(
@@ -422,7 +424,7 @@ mod tests {
                 ("client_id".to_owned(), CLI_OAUTH_CLIENT_ID.to_owned()),
             ]
         );
-        assert!(!body.contains("client_secret"));
+        assert!(!text.contains("client_secret"));
     }
 
     #[test]
@@ -518,10 +520,13 @@ mod tests {
             parse_token_error_response(br#"{"error":"expired_token"}"#),
             Err(TokenPollError::ExpiredToken)
         ));
-        match parse_token_error_response(br#"{"error":"invalid_grant"}"#) {
-            Err(TokenPollError::OAuthError { error }) => assert_eq!(error, "invalid_grant"),
-            other => panic!("unexpected result: {other:?}"),
-        }
+        let err = parse_token_error_response(br#"{"error":"reflected_secret_device_code_999"}"#)
+            .unwrap_err();
+        assert!(matches!(err, TokenPollError::OAuthError));
+        assert!(
+            !err.to_string().contains("reflected_secret_device_code_999"),
+            "unknown OAuth error must not echo server text: {err}"
+        );
 
         let sentinel = "rw_secret_error_sentinel_12345";
         let malformed = format!(r#"{{"error":123,"detail":"{sentinel}"}}"#);
@@ -571,9 +576,12 @@ mod tests {
             },
             move || *now_ref.borrow(),
             move |duration| {
-                sleeps_ref.borrow_mut().push(duration);
-                *sleep_now_ref.borrow_mut() += duration;
-                async {}
+                let sleeps_inner = Rc::clone(&sleeps_ref);
+                let sleep_now = Rc::clone(&sleep_now_ref);
+                async move {
+                    sleeps_inner.borrow_mut().push(duration);
+                    *sleep_now.borrow_mut() += duration;
+                }
             },
             std::future::pending(),
         )
@@ -587,12 +595,74 @@ mod tests {
                 Duration::from_secs(5),  // initial interval
                 Duration::from_secs(5),  // after authorization_pending
                 Duration::from_secs(10), // after slow_down (+5s)
-                Duration::from_secs(10), // after 1st Timeout (starts at current interval 10s)
-                Duration::from_secs(20), // after 2nd Timeout (doubled)
-                Duration::from_secs(30), // after 3rd Timeout (clamped to 30s)
+                Duration::from_secs(20), // after 1st Timeout (immediately increased above 10s)
+                Duration::from_secs(30), // after 2nd Timeout (clamped to 30s)
+                Duration::from_secs(30), // after 3rd Timeout (stays clamped at 30s)
                 Duration::from_secs(10), // reset to interval (10s) after authorization_pending
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_delayed_success_arriving_after_expiry_deadline() {
+        let now_cell = Rc::new(RefCell::new(Instant::now()));
+        let now_ref = Rc::clone(&now_cell);
+        let req_now_ref = Rc::clone(&now_cell);
+        let sleep_now_ref = Rc::clone(&now_cell);
+
+        let err = poll_device_token_with(
+            5,
+            10,
+            DevicePollOptions::default(),
+            move || {
+                let req_now = Rc::clone(&req_now_ref);
+                async move {
+                    // Simulate an in-flight request that took 6s, pushing clock past the 10s deadline.
+                    *req_now.borrow_mut() += Duration::from_secs(6);
+                    Ok(DeviceTokenPollOutcome::Authorized(dummy_token(
+                        "tok_too_late",
+                    )))
+                }
+            },
+            move || *now_ref.borrow(),
+            move |duration| {
+                let sleep_now = Rc::clone(&sleep_now_ref);
+                async move {
+                    *sleep_now.borrow_mut() += duration;
+                }
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, TokenPollError::ExpiredToken));
+    }
+
+    #[tokio::test]
+    async fn expires_in_flight_request_when_deadline_elapses() {
+        let now_cell = Rc::new(RefCell::new(Instant::now()));
+        let now_ref = Rc::clone(&now_cell);
+        let sleep_now_ref = Rc::clone(&now_cell);
+
+        let err = poll_device_token_with(
+            5,
+            10,
+            DevicePollOptions::default(),
+            std::future::pending::<Result<DeviceTokenPollOutcome, ManagementClientError>>,
+            move || *now_ref.borrow(),
+            move |duration| {
+                let sleep_now = Rc::clone(&sleep_now_ref);
+                async move {
+                    *sleep_now.borrow_mut() += duration;
+                }
+            },
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, TokenPollError::ExpiredToken));
     }
 
     #[tokio::test]
@@ -663,8 +733,10 @@ mod tests {
             },
             move || *now_ref.borrow(),
             move |duration| {
-                *sleep_now_ref.borrow_mut() += duration;
-                async {}
+                let sleep_now = Rc::clone(&sleep_now_ref);
+                async move {
+                    *sleep_now.borrow_mut() += duration;
+                }
             },
             std::future::pending(),
         )

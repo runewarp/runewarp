@@ -104,6 +104,7 @@ mod cli_fixture_tests {
         status: StatusCode,
         location: Option<String>,
         body: String,
+        delay: Option<Duration>,
     }
 
     impl TokenReply {
@@ -121,6 +122,7 @@ mod cli_fixture_tests {
                     "created_at": "2026-12-26T05:00:00Z"
                 })
                 .to_string(),
+                delay: None,
             }
         }
 
@@ -129,6 +131,7 @@ mod cli_fixture_tests {
                 status: StatusCode::BAD_REQUEST,
                 location: None,
                 body: json!({ "error": error }).to_string(),
+                delay: None,
             }
         }
     }
@@ -308,6 +311,9 @@ mod cli_fixture_tests {
                                         token_queue.lock().unwrap().pop_front().unwrap_or_else(
                                             || behavior.default_token_reply.clone(),
                                         );
+                                    if let Some(delay) = reply.delay {
+                                        tokio::time::sleep(delay).await;
+                                    }
                                     let mut builder = Response::builder().status(reply.status);
                                     if let Some(location) = &reply.location {
                                         builder = builder.header(header::LOCATION, location);
@@ -662,6 +668,7 @@ mod cli_fixture_tests {
                 status: StatusCode::OK,
                 location: None,
                 body: format!(r#"{{"access_token":{sentinel},"token_type":"Bearer"}}"#),
+                delay: None,
             }]);
             behavior
         })
@@ -857,6 +864,309 @@ mod cli_fixture_tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("runewarp-tmp"))
             .count();
         assert_eq!(leftover_temps, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_rejects_reflected_device_code_in_display_fields_and_oauth_error()
+    -> TestResult {
+        let host = "cloud.example.test";
+
+        // 1. Reflected device_code in verification_uri_complete
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            let mut device: Value = serde_json::from_str(&behavior.device_body).unwrap();
+            device["verification_uri_complete"] = json!(format!(
+                "https://{host}:{port}/device?user_code={SECRET_DEVICE_CODE}"
+            ));
+            behavior.device_body = device.to_string();
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE));
+        assert_eq!(server.token_hits(), 0);
+
+        // 2. Reflected device_code in user_code
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            let mut device: Value = serde_json::from_str(&behavior.device_body).unwrap();
+            device["user_code"] = json!(format!("CODE-{SECRET_DEVICE_CODE}"));
+            behavior.device_body = device.to_string();
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE));
+        assert_eq!(server.token_hits(), 0);
+
+        // 3. Reflected device_code in unknown OAuth error field on token endpoint
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            behavior.token_replies = VecDeque::from([TokenReply::oauth_error(SECRET_DEVICE_CODE)]);
+            behavior
+        })
+        .await?;
+        let origin = format!("{host}:{}", server.addr.port());
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let out = run_cloud_login(&server, &["--cloud", &origin], None);
+            (out, server)
+        })
+        .await?;
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("OAuth error"), "{stderr}");
+        assert!(!stdout.contains(SECRET_DEVICE_CODE) && !stderr.contains(SECRET_DEVICE_CODE));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_rejects_delayed_success_past_expiry_and_preserves_prior_session()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            let mut device: Value = serde_json::from_str(&behavior.device_body).unwrap();
+            // With poll scale = 5ms/sec, interval=5 -> 25ms and expires_in=10 -> 50ms.
+            // A 120ms delayed 200 OK arrives well after the 50ms expiry deadline.
+            device["expires_in"] = json!(10);
+            device["interval"] = json!(5);
+            behavior.device_body = device.to_string();
+            let mut delayed_ok = TokenReply::ok_token("rw_tok_delayed_past_expiry");
+            delayed_ok.delay = Some(Duration::from_millis(120));
+            behavior.token_replies = VecDeque::from([delayed_ok]);
+            behavior
+        })
+        .await?;
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        store.save(
+            &parsed_origin,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_origin.authority(),
+                issuer: parsed_origin.https_origin(),
+                control: parsed_origin.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new("rw_tok_prior_expiry".to_owned())?,
+                scope: None,
+                session_id: None,
+                user_id: None,
+                account_id: None,
+                created_at: None,
+            },
+        )?;
+
+        let state_path = state_dir.path().to_path_buf();
+        let origin_clone = origin_str.clone();
+        let (output, _server) = tokio::task::spawn_blocking(move || {
+            let out =
+                run_cloud_login_with_state(&server, &state_path, &["--cloud", &origin_clone], None);
+            (out, server)
+        })
+        .await?;
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("expired"), "{stderr}");
+        assert_eq!(
+            store
+                .load(&parsed_origin)?
+                .expect("prior session preserved")
+                .access_token
+                .expose_secret(),
+            "rw_tok_prior_expiry"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cloud_login_cancels_on_sigterm_while_waiting_for_origin_lock_and_preserves_prior_session()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = Arc::new(
+            TestManagementServer::start(host, default_provider(), |port| {
+                let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+                behavior.token_replies = VecDeque::from([TokenReply::ok_token("rw_tok_blocked")]);
+                behavior
+            })
+            .await?,
+        );
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        store.save(
+            &parsed_origin,
+            &runewarp::cloud::StoredSession {
+                version: runewarp::cloud::SESSION_SCHEMA_VERSION,
+                origin: parsed_origin.authority(),
+                issuer: parsed_origin.https_origin(),
+                control: parsed_origin.expected_control_address().clone(),
+                access_token: runewarp::cloud::AccessToken::new("rw_tok_lock_prior".to_owned())?,
+                scope: None,
+                session_id: None,
+                user_id: None,
+                account_id: None,
+                created_at: None,
+            },
+        )?;
+
+        // Hold the origin lock in this process so the child login blocks waiting to commit.
+        let held_lock = store.lock_origin(&parsed_origin)?;
+
+        let bin = assert_cmd::cargo::cargo_bin("runewarp");
+        let ca_path = server.ca_path.clone();
+        let addr = server.addr.to_string();
+        let state_path = state_dir.path().to_path_buf();
+        let server_ref = Arc::clone(&server);
+
+        let (status, stderr) = tokio::task::spawn_blocking(
+            move || -> TestResult<(std::process::ExitStatus, String)> {
+                let mut child = std::process::Command::new(bin)
+                    .args(["cloud", "login", "--cloud", &origin_str])
+                    .env_remove("RUNEWARP_CLOUD")
+                    .env("XDG_STATE_HOME", &state_path)
+                    .env("RUNEWARP_TEST_CLOUD_CA_FILE", &ca_path)
+                    .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", &addr)
+                    .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+
+                // Wait until the child has completed the token poll and reached lock acquisition.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while server_ref.token_hits() == 0 {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        return Err("timed out waiting for token poll".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+
+                let pid = child.id().to_string();
+                let kill_status = std::process::Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .status()?;
+                assert!(kill_status.success(), "kill -TERM failed");
+
+                let output = child.wait_with_output()?;
+                let stderr = String::from_utf8(output.stderr)?;
+                Ok((output.status, stderr))
+            },
+        )
+        .await??;
+
+        drop(held_lock);
+
+        assert!(!status.success(), "cancelled login must exit non-zero");
+        assert!(
+            stderr.contains("cancelled"),
+            "expected cancellation message in stderr, got: {stderr:?}"
+        );
+        assert_eq!(
+            store
+                .load(&parsed_origin)?
+                .expect("prior session preserved")
+                .access_token
+                .expose_secret(),
+            "rw_tok_lock_prior"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_login_succeeds_even_if_stdout_pipe_closes_before_post_commit_confirmation()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let server = TestManagementServer::start(host, default_provider(), |port| {
+            let mut behavior = ServerBehavior::valid_for(host, "control.example.test", port);
+            let mut delayed_ok = TokenReply::ok_token("rw_tok_closed_stdout");
+            delayed_ok.delay = Some(Duration::from_millis(100));
+            behavior.token_replies = VecDeque::from([delayed_ok]);
+            behavior
+        })
+        .await?;
+        let origin_str = format!("{host}:{}", server.addr.port());
+        let state_dir = tempfile::tempdir()?;
+        let parsed_origin = ManagementOrigin::parse(&origin_str)?;
+
+        let bin = assert_cmd::cargo::cargo_bin("runewarp");
+        let ca_path = server.ca_path.clone();
+        let addr = server.addr.to_string();
+        let state_path = state_dir.path().to_path_buf();
+
+        let (status, stderr) = tokio::task::spawn_blocking(
+            move || -> TestResult<(std::process::ExitStatus, String)> {
+                let mut child = std::process::Command::new(bin)
+                    .args(["cloud", "login", "--cloud", &origin_str])
+                    .env_remove("RUNEWARP_CLOUD")
+                    .env("XDG_STATE_HOME", &state_path)
+                    .env("RUNEWARP_TEST_CLOUD_CA_FILE", &ca_path)
+                    .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", &addr)
+                    .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "5")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+
+                let stdout = child.stdout.take().expect("piped stdout");
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if line.contains("Waiting for authorization") {
+                        break;
+                    }
+                    line.clear();
+                }
+                // Close the stdout pipe before the token response arrives and session commits.
+                drop(reader);
+
+                let output = child.wait_with_output()?;
+                let stderr = String::from_utf8(output.stderr)?;
+                Ok((output.status, stderr))
+            },
+        )
+        .await??;
+
+        assert!(
+            status.success(),
+            "committed login must exit 0 even with closed stdout pipe: stderr={stderr:?}"
+        );
+        let store = SessionStore::new(state_dir.path().join("runewarp/management"));
+        assert_eq!(
+            store
+                .load(&parsed_origin)?
+                .expect("committed session")
+                .access_token
+                .expose_secret(),
+            "rw_tok_closed_stdout"
+        );
 
         Ok(())
     }

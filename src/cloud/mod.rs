@@ -22,7 +22,8 @@ pub use origin::{
     ManagementOriginResolveError, RUNEWARP_CLOUD_ENV,
 };
 pub use session::{
-    SESSION_SCHEMA_VERSION, SessionLockGuard, SessionStore, SessionStoreError, StoredSession,
+    MAX_SESSION_FILE_BYTES, SESSION_SCHEMA_VERSION, SessionLockGuard, SessionStore,
+    SessionStoreError, StoredSession,
 };
 pub use token::{
     AccessToken, DEVICE_CODE_GRANT_TYPE, DevicePollOptions, DeviceTokenPollOutcome,

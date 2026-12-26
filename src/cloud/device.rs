@@ -40,6 +40,44 @@ impl SensitiveBytes {
     }
 }
 
+impl std::io::Write for SensitiveBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `bytes::Buf` wrapper over [`SensitiveBytes`] so HTTP request bodies carrying secrets
+/// (such as `device_code`) are zeroed on drop once hyper finishes writing them.
+pub(crate) struct SensitiveBuf {
+    bytes: SensitiveBytes,
+    pos: usize,
+}
+
+impl SensitiveBuf {
+    pub(crate) fn new(bytes: SensitiveBytes) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl bytes::Buf for SensitiveBuf {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.bytes.as_slice()[self.pos..]
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.pos = self.pos.saturating_add(cnt).min(self.bytes.len());
+    }
+}
+
 impl fmt::Debug for SensitiveBytes {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("SensitiveBytes([redacted])")
@@ -126,6 +164,7 @@ pub enum DeviceAuthorizationValidationError {
         field: &'static str,
         reason: &'static str,
     },
+    SecretReflected(&'static str),
 }
 
 impl fmt::Display for DeviceAuthorizationValidationError {
@@ -148,6 +187,10 @@ impl fmt::Display for DeviceAuthorizationValidationError {
                 formatter,
                 "device authorization response `{field}` is invalid: {reason}"
             ),
+            Self::SecretReflected(field) => write!(
+                formatter,
+                "device authorization response `{field}` must not contain `device_code`"
+            ),
         }
     }
 }
@@ -156,10 +199,22 @@ impl std::error::Error for DeviceAuthorizationValidationError {}
 
 /// Encodes the flat `application/x-www-form-urlencoded` body for the RFC 8628 device
 /// authorization request. Sends only `client_id` (public client, no client secret).
-pub(crate) fn encode_device_authorization_request_body() -> String {
-    url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("client_id", CLI_OAUTH_CLIENT_ID)
-        .finish()
+pub(crate) fn encode_device_authorization_request_body() -> SensitiveBytes {
+    SensitiveBytes::from_vec(
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", CLI_OAUTH_CLIENT_ID)
+            .finish()
+            .into_bytes(),
+    )
+}
+
+fn contains_device_code_in_url(raw: &str, parsed: &Url, device_code: &str) -> bool {
+    if raw.contains(device_code) || parsed.as_str().contains(device_code) {
+        return true;
+    }
+    parsed
+        .query_pairs()
+        .any(|(key, value)| key.contains(device_code) || value.contains(device_code))
 }
 
 /// Parses and validates an RFC 8628 device authorization response against `origin`.
@@ -193,14 +248,32 @@ pub fn parse_and_verify_device_authorization(
         ));
     }
 
+    let device_code_str = raw.device_code.as_str();
+    if raw.user_code.contains(device_code_str) {
+        return Err(DeviceAuthorizationValidationError::SecretReflected(
+            "user_code",
+        ));
+    }
+
     let verification_uri =
         validate_origin_https_url("verification_uri", &raw.verification_uri, origin)
             .map_err(|error| map_url_error("verification_uri", error))?;
+    if contains_device_code_in_url(&raw.verification_uri, &verification_uri, device_code_str) {
+        return Err(DeviceAuthorizationValidationError::SecretReflected(
+            "verification_uri",
+        ));
+    }
     let verification_uri_complete = match raw.verification_uri_complete {
-        Some(uri) => Some(
-            validate_origin_https_url("verification_uri_complete", &uri, origin)
-                .map_err(|error| map_url_error("verification_uri_complete", error))?,
-        ),
+        Some(uri) => {
+            let parsed = validate_origin_https_url("verification_uri_complete", &uri, origin)
+                .map_err(|error| map_url_error("verification_uri_complete", error))?;
+            if contains_device_code_in_url(&uri, &parsed, device_code_str) {
+                return Err(DeviceAuthorizationValidationError::SecretReflected(
+                    "verification_uri_complete",
+                ));
+            }
+            Some(parsed)
+        }
         None => None,
     };
 
@@ -246,8 +319,58 @@ mod tests {
     #[test]
     fn encodes_public_client_form_body_without_secret() {
         let body = encode_device_authorization_request_body();
-        assert_eq!(body, format!("client_id={CLI_OAUTH_CLIENT_ID}"));
-        assert!(!body.contains("client_secret"));
+        let text = std::str::from_utf8(body.as_slice()).unwrap();
+        assert_eq!(text, format!("client_id={CLI_OAUTH_CLIENT_ID}"));
+        assert!(!text.contains("client_secret"));
+    }
+
+    #[test]
+    fn rejects_device_code_reflected_in_user_code_or_verification_urls() {
+        let origin = origin("cloud.example.test:8443");
+        let secret = "rw_secret_reflected_device_code";
+
+        let reflected_user_code = serde_json::to_vec(&json!({
+            "device_code": secret,
+            "user_code": format!("CODE-{secret}"),
+            "verification_uri": "https://cloud.example.test:8443/device",
+            "expires_in": 600
+        }))
+        .unwrap();
+        let err = parse_and_verify_device_authorization(&reflected_user_code, &origin).unwrap_err();
+        assert_eq!(
+            err,
+            DeviceAuthorizationValidationError::SecretReflected("user_code")
+        );
+        assert!(!err.to_string().contains(secret));
+
+        let reflected_uri = serde_json::to_vec(&json!({
+            "device_code": secret,
+            "user_code": "WDJB-MJHT",
+            "verification_uri": format!("https://cloud.example.test:8443/device?code={secret}"),
+            "expires_in": 600
+        }))
+        .unwrap();
+        let err = parse_and_verify_device_authorization(&reflected_uri, &origin).unwrap_err();
+        assert_eq!(
+            err,
+            DeviceAuthorizationValidationError::SecretReflected("verification_uri")
+        );
+        assert!(!err.to_string().contains(secret));
+
+        let reflected_complete = serde_json::to_vec(&json!({
+            "device_code": secret,
+            "user_code": "WDJB-MJHT",
+            "verification_uri": "https://cloud.example.test:8443/device",
+            "verification_uri_complete": format!("https://cloud.example.test:8443/device?user_code={secret}"),
+            "expires_in": 600
+        }))
+        .unwrap();
+        let err = parse_and_verify_device_authorization(&reflected_complete, &origin).unwrap_err();
+        assert_eq!(
+            err,
+            DeviceAuthorizationValidationError::SecretReflected("verification_uri_complete")
+        );
+        assert!(!err.to_string().contains(secret));
     }
 
     #[test]

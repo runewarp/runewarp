@@ -39,17 +39,23 @@ async fn run_login(args: CloudLoginArgs) -> CommandResult {
     }
 
     let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
     let token = client
-        .poll_device_token(&origin, &metadata, &device, poll_options, cancel)
+        .poll_device_token(&origin, &metadata, &device, poll_options, &mut cancel)
         .await?;
 
     let session = StoredSession::from_verified(&origin, &metadata, token);
     let store = SessionStore::open_default()?;
-    store.save(&origin, &session)?;
+    store
+        .save_with_cancel(&origin, &session, &mut cancel)
+        .await?;
 
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "Signed in to {} (paired Control: {}).",
-        metadata.issuer, metadata.runewarp_control
+        metadata.issuer,
+        metadata.runewarp_control
     );
     Ok(())
 }

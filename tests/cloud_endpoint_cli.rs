@@ -1132,6 +1132,10 @@ mod cli_endpoint_fixture_tests {
         tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
         let pid = Pid::from_raw(child.child.id() as i32).expect("valid child pid");
         kill_process(pid, Signal::INT)?;
+        child
+            .stderr
+            .wait_for("Endpoint retirement cancelled", Duration::from_secs(5))
+            .map_err(|e| format!("{e}\nstdout: {}", child.stdout.text()))?;
         release.notify_one();
 
         let (status, stdout, stderr) = child.wait()?;

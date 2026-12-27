@@ -97,15 +97,15 @@ Without `identity-key`, the Endpoint creates its own key on first start at `/var
 
 To run an enrolled Endpoint at boot before login with no human session on the host, pass both `/etc/runewarp/identity.key` and `/etc/runewarp/binding.json` as systemd credentials. Never rely on `/root` (`ProtectHome=yes`) and never pre-create `/var/lib/runewarp-endpoint` (`DynamicUser=yes` owns its private state directory).
 
-1. Create the identity key (mode `0600`, owned by `root`) and enroll it using a private temporary state directory so no files are written under `/root`:
+1. Create the identity key (mode `0600`, owned by `root`) and enroll it using a root-owned private temporary state directory so no files are written under `/root`:
 
    ```bash
    sudo runewarp identity init --identity-key /etc/runewarp/identity.key
-   stage="$(mktemp -d)"
-   chmod 0700 "$stage"
-   sudo XDG_STATE_HOME="$stage" runewarp cloud enroll --identity-key /etc/runewarp/identity.key
+   stage="$(sudo mktemp -d)"
+   sudo chmod 0700 "$stage"
+   sudo env XDG_STATE_HOME="$stage" runewarp cloud enroll --identity-key /etc/runewarp/identity.key
    sudo install -m 0600 -o root -g root "$stage/runewarp/installation/binding.json" /etc/runewarp/binding.json
-   rm -rf "$stage"
+   sudo rm -rf "$stage"
    ```
 
 2. Add the binding credential in an override (`sudo systemctl edit runewarp-endpoint`):
@@ -213,11 +213,21 @@ On the Relay, add `cert-file = "relay.crt"` and `key-file = "/run/credentials/ru
 
 ## Lifecycle
 
-- **Manual install, replace and upgrade.** The package replaces `/usr/bin/runewarp` and the units without restarting running services or touching `/etc/runewarp` or `/var/lib/private/runewarp-<role>`. To replace a tarball binary manually, stop the unit, replace `/usr/bin/runewarp`, reload systemd if the unit changed, restart, and verify in the journal:
+- **Upgrade and manual replace.** Package upgrades replace `/usr/bin/runewarp` and the units without restarting running services or touching `/etc/runewarp` or `/var/lib/private/runewarp-<role>`. Restart active units to run the new version:
 
   ```bash
   sudo systemctl daemon-reload
   sudo systemctl try-restart runewarp-endpoint runewarp-relay
+  journalctl -u runewarp-endpoint -n 30
+  ```
+
+  To replace a tarball binary manually, stop the unit, install the replacement binary, reload systemd if the unit changed, start the unit, and verify in the journal:
+
+  ```bash
+  sudo systemctl stop runewarp-endpoint
+  sudo install -m 0755 ./runewarp /usr/bin/runewarp
+  sudo systemctl daemon-reload
+  sudo systemctl start runewarp-endpoint
   journalctl -u runewarp-endpoint -n 30
   ```
 

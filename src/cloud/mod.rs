@@ -6,6 +6,7 @@ mod client;
 mod device;
 mod endpoints;
 mod enrollment;
+mod grants;
 mod installation;
 mod metadata;
 mod origin;
@@ -39,16 +40,27 @@ pub use device::{
 pub use enrollment::{
     ApprovedEnrollment, ENROLLMENT_CHALLENGES_PATH, ENROLLMENT_CONSENT_DOMAIN,
     ENROLLMENT_FINALIZE_PATH, ENROLLMENT_PROOF_DOMAIN, ENROLLMENT_PROOF_VERSION,
-    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
-    EnrollmentHandle, EnrollmentOwner, EnrollmentPollStatus, EnrollmentProofHeaders,
-    EnrollmentPurpose, EnrollmentStartResponse, HEADER_PROOF_BODY_SHA256,
-    HEADER_PROOF_CHALLENGE_ID, HEADER_PROOF_KEY_ID, HEADER_PROOF_NONCE, HEADER_PROOF_PURPOSE,
-    HEADER_PROOF_SIGNATURE, HEADER_PROOF_VERSION, MAX_ENROLLMENT_CHALLENGE_TTL_SECS,
-    MAX_FINALIZE_RECOVERY_ATTEMPTS, MAX_INSTALLATION_NAME_LEN, VerifiedEnrollmentResult,
-    build_final_consent_signature, build_request_proof, canonical_consent_message,
-    canonical_proof_message, check_challenge_handle_not_reflected, classify_enrollment_error,
-    parse_challenge_response, parse_finalize_response, parse_poll_response, parse_start_response,
-    validate_installation_name,
+    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentCallerCandidate, EnrollmentChallenge,
+    EnrollmentError, EnrollmentGrantedCaller, EnrollmentHandle, EnrollmentOwner,
+    EnrollmentPollStatus, EnrollmentProofHeaders, EnrollmentPurpose, EnrollmentStartResponse,
+    HEADER_PROOF_BODY_SHA256, HEADER_PROOF_CHALLENGE_ID, HEADER_PROOF_KEY_ID, HEADER_PROOF_NONCE,
+    HEADER_PROOF_PURPOSE, HEADER_PROOF_SIGNATURE, HEADER_PROOF_VERSION,
+    MAX_ENROLLMENT_CHALLENGE_TTL_SECS, MAX_FINALIZE_RECOVERY_ATTEMPTS, MAX_INSTALLATION_NAME_LEN,
+    VerifiedEnrollmentResult, build_final_consent_signature,
+    build_final_consent_signature_with_callers, build_request_proof, canonical_consent_message,
+    canonical_consent_message_with_callers, canonical_proof_message,
+    check_challenge_handle_not_reflected, classify_enrollment_error, parse_caller_selection,
+    parse_challenge_response, parse_finalize_response, parse_finalize_response_with_callers,
+    parse_poll_response, parse_start_response, validate_installation_name,
+};
+pub use grants::{
+    CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantCreateOutcome,
+    GrantEndpointRef, GrantEnforcement, GrantLifecycle, GrantTargetSpec, HEADER_IDEMPOTENCY_KEY,
+    MAX_GRANT_ID_LEN, MAX_GRANT_RECOVERY_ATTEMPTS, MAX_REQUEST_ID_LEN, RevokeGrantResult,
+    WILDCARD_SERVICE_WARNING, classify_grant_error, generate_request_id,
+    parse_create_grant_response_checked, parse_grant_response_checked,
+    parse_grants_list_response_checked, parse_revoke_grant_response_checked, validate_grant_id,
+    validate_request_id,
 };
 pub use installation::{
     INSTALLATION_BINDING_FILENAME, INSTALLATION_LOCK_FILENAME, INSTALLATION_SCHEMA_VERSION,

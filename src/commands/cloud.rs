@@ -12,22 +12,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
-    AccountIdentity, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError, ManagedEndpoint,
-    ManagementApiError, ManagementClient, ManagementClientConfig, ManagementClientError,
-    ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore, StoredSession,
-    validate_endpoint_id, validate_expected_version, validate_installation_name,
+    AccountIdentity, CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST,
+    DevicePollOptions, EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError,
+    GrantApiError, GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec,
+    ManagedEndpoint, ManagementApiError, ManagementClient, ManagementClientConfig,
+    ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
+    StoredSession, WILDCARD_SERVICE_WARNING, generate_request_id, validate_endpoint_id,
+    validate_expected_version, validate_grant_id, validate_installation_name, validate_request_id,
     validate_session_id,
 };
 #[cfg(unix)]
-use runewarp::cloud::{EnrollmentOwner, InstallationBinding, InstallationStore};
+use runewarp::cloud::{
+    EnrollmentCallerCandidate, EnrollmentOwner, InstallationBinding, InstallationStore,
+    parse_caller_selection,
+};
 use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
 use serde::Serialize;
 
 use super::CommandResult;
 use crate::cli::{
     CloudAccountSubcommand, CloudArgs, CloudEndpointRenameArgs, CloudEndpointRetireArgs,
-    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudJsonArgs, CloudLoginArgs,
+    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudGrantCreateArgs,
+    CloudGrantListArgs, CloudGrantRevokeArgs, CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs,
     CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
 };
 
@@ -37,7 +43,9 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
         ManagementOrigin::resolve_os(args.cloud.as_deref(), env::var_os(RUNEWARP_CLOUD_ENV))?;
     match args.command {
         CloudSubcommand::Login(login_args) => run_login(config_path, origin, login_args).await,
-        CloudSubcommand::Enroll(enroll_args) => run_enroll(config_path, origin, enroll_args).await,
+        CloudSubcommand::Enroll(enroll_args) => {
+            run_enroll(config_path, origin, enroll_args, None).await
+        }
         CloudSubcommand::Status(opts) => run_status(origin, explicit_cloud, opts).await,
         CloudSubcommand::Account(account) => match account.command {
             CloudAccountSubcommand::Show(opts) => {
@@ -56,6 +64,15 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
             }
             CloudEndpointSubcommand::Retire(opts) => {
                 run_endpoint_retire(origin, explicit_cloud, opts).await
+            }
+        },
+        CloudSubcommand::Grant(grant) => match grant.command {
+            CloudGrantSubcommand::List(opts) => run_grant_list(origin, explicit_cloud, opts).await,
+            CloudGrantSubcommand::Create(opts) => {
+                run_grant_create(origin, explicit_cloud, opts).await
+            }
+            CloudGrantSubcommand::Revoke(opts) => {
+                run_grant_revoke(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Session(session) => match session.command {
@@ -120,7 +137,14 @@ async fn run_login(
             name: args.name,
             json: false,
         };
-        if let Err(error) = run_enroll(config_path, origin.clone(), enroll_args).await {
+        if let Err(error) = run_enroll(
+            config_path,
+            origin.clone(),
+            enroll_args,
+            Some(&session.access_token),
+        )
+        .await
+        {
             return Err(format!(
                 "signed in to {} (login session preserved), but enrollment failed: {error}",
                 origin.authority()
@@ -356,10 +380,31 @@ fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn check_enrollment_token_not_reflected(
+    values: &[Option<&str>],
+    active_login_token: Option<&runewarp::cloud::AccessToken>,
+) -> Result<(), EnrollmentError> {
+    let Some(token) = active_login_token else {
+        return Ok(());
+    };
+    let secret = token.expose_secret();
+    if secret.is_empty() {
+        return Ok(());
+    }
+    for value in values.iter().flatten() {
+        if value.contains(secret) {
+            return Err(EnrollmentError::SecretReflected("active_session_token"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_enroll(
     config_path: Option<PathBuf>,
     origin: ManagementOrigin,
     args: CloudEnrollArgs,
+    active_login_token: Option<&runewarp::cloud::AccessToken>,
 ) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
     let key_path =
@@ -434,6 +479,20 @@ async fn run_enroll(
         result = client.start_enrollment(&origin, &key, &requested_name) => result?,
     };
 
+    check_enrollment_token_not_reflected(
+        &[
+            Some(started.enrollment_id.as_str()),
+            Some(started.installation_name.as_str()),
+            Some(started.user_code.as_str()),
+            Some(started.verification_uri.as_str()),
+            started
+                .verification_uri_complete
+                .as_ref()
+                .map(|u| u.as_str()),
+        ],
+        active_login_token,
+    )?;
+
     let mut prompt_block = String::new();
     {
         use std::fmt::Write as _;
@@ -486,6 +545,31 @@ async fn run_enroll(
     let (approved, deadline) = client
         .poll_enrollment_status(&origin, &key, &started, poll_options, &mut cancel)
         .await?;
+
+    // Under `login --enroll`, ensure the server never reflects the newly issued login bearer token
+    // in approval details or offered existing callers (the token is never sent to enrollment APIs).
+    check_enrollment_token_not_reflected(
+        &[
+            Some(approved.enrollment_id.as_str()),
+            Some(approved.installation_name.as_str()),
+            Some(approved.owner.account_id.as_str()),
+            approved.owner.account_name.as_deref(),
+            Some(approved.owner.user_id.as_str()),
+            approved.owner.user_email.as_deref(),
+            approved.owner.user_name.as_deref(),
+        ],
+        active_login_token,
+    )?;
+    for candidate in &approved.available_callers {
+        check_enrollment_token_not_reflected(
+            &[
+                Some(candidate.id.as_str()),
+                Some(candidate.name.as_str()),
+                Some(candidate.endpoint_identity.as_str()),
+            ],
+            active_login_token,
+        )?;
+    }
 
     let mut approval_block = String::new();
     {
@@ -560,18 +644,160 @@ async fn run_enroll(
         return Err(EnrollmentError::ConfirmationDeclined.into());
     }
 
+    let mut selected_callers: Vec<EnrollmentCallerCandidate> = Vec::new();
+    if !approved.available_callers.is_empty() {
+        let mut offer_block = String::new();
+        {
+            use std::fmt::Write as _;
+            let _ = writeln!(offer_block);
+            let _ = writeln!(
+                offer_block,
+                "Optional: existing enrolled Endpoints that may be granted directional Caller access TO this enrolling Endpoint ({}):",
+                approved.installation_name
+            );
+            let _ = writeln!(
+                offer_block,
+                "  None are selected by default. Selected callers can open links to this Endpoint only (never reverse)."
+            );
+            let _ = writeln!(offer_block, "  {WILDCARD_SERVICE_WARNING}");
+            for (idx, candidate) in approved.available_callers.iter().enumerate() {
+                let _ = writeln!(
+                    offer_block,
+                    "  [{}] {} (ID: {}, version: {}, fingerprint: {}, identity: {})",
+                    idx + 1,
+                    candidate.name,
+                    candidate.id,
+                    candidate.version,
+                    candidate.comparison_fingerprint,
+                    candidate.endpoint_identity
+                );
+            }
+        }
+        write_prompt(args.json, &offer_block)?;
+
+        if Instant::now() >= deadline {
+            return Err(EnrollmentError::Expired.into());
+        }
+        reject_pre_supplied_confirmation()?;
+
+        write_prompt(
+            args.json,
+            "Select existing callers by number (comma-separated, or press Enter for none) [none]: ",
+        )?;
+
+        let selection_line = match read_terminal_line(Some(deadline), &mut cancel).await? {
+            TerminalLineOutcome::Line(line) => line,
+            TerminalLineOutcome::Eof => return Err(EnrollmentError::TerminalInputClosed.into()),
+        };
+        let indices = parse_caller_selection(&selection_line, approved.available_callers.len())
+            .map_err(|reason| format!("invalid caller selection: {reason}"))?;
+        if !indices.is_empty() {
+            selected_callers = indices
+                .into_iter()
+                .map(|i| approved.available_callers[i].clone())
+                .collect();
+
+            let mut grant_consent_block = String::new();
+            {
+                use std::fmt::Write as _;
+                let _ = writeln!(grant_consent_block);
+                let _ = writeln!(
+                    grant_consent_block,
+                    "Separate consent required to grant directional Caller access:"
+                );
+                let _ = writeln!(
+                    grant_consent_block,
+                    "  Target host: {} ({identity})",
+                    approved.installation_name
+                );
+                for caller in &selected_callers {
+                    let _ = writeln!(
+                        grant_consent_block,
+                        "  Caller -> Host: {} (ID: {}, version: {}, fingerprint: {}, identity: {}) -> {}",
+                        caller.name,
+                        caller.id,
+                        caller.version,
+                        caller.comparison_fingerprint,
+                        caller.endpoint_identity,
+                        approved.installation_name
+                    );
+                }
+                let _ = writeln!(
+                    grant_consent_block,
+                    "  Directionality: Selected callers may initiate links to this Endpoint only. Reverse access is never inferred."
+                );
+                let _ = writeln!(grant_consent_block, "  {WILDCARD_SERVICE_WARNING}");
+            }
+            write_prompt(args.json, &grant_consent_block)?;
+
+            if Instant::now() >= deadline {
+                return Err(EnrollmentError::Expired.into());
+            }
+            reject_pre_supplied_confirmation()?;
+
+            write_prompt(
+                args.json,
+                "Confirm granting directional caller access to the selected caller(s) above? [y/N]: ",
+            )?;
+            let caller_confirm = read_terminal_line(Some(deadline), &mut cancel).await?;
+            let caller_confirmed = match caller_confirm {
+                TerminalLineOutcome::Line(line) => {
+                    let trimmed = line.trim();
+                    trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+                }
+                TerminalLineOutcome::Eof => false,
+            };
+            if !caller_confirmed {
+                return Err(EnrollmentError::ConfirmationDeclined.into());
+            }
+        }
+    }
+
+    let grant_request_id = if selected_callers.is_empty() {
+        None
+    } else {
+        Some(generate_request_id())
+    };
+
     let verified = client
-        .finalize_enrollment_with_recovery(
+        .finalize_enrollment_with_callers_and_recovery(
             &origin,
             &metadata,
             &key,
             &approved,
             &started.enrollment_handle,
+            &selected_callers,
+            grant_request_id.as_deref(),
             deadline,
             poll_options,
             &mut cancel,
         )
         .await?;
+
+    check_enrollment_token_not_reflected(
+        &[
+            Some(verified.installation_id.as_str()),
+            Some(verified.installation_name.as_str()),
+            Some(verified.owner.account_id.as_str()),
+            verified.owner.account_name.as_deref(),
+            Some(verified.owner.user_id.as_str()),
+            verified.owner.user_email.as_deref(),
+            verified.owner.user_name.as_deref(),
+            verified.enrolled_at.as_deref(),
+        ],
+        active_login_token,
+    )?;
+    for granted in &verified.initial_caller_grants {
+        check_enrollment_token_not_reflected(
+            &[
+                Some(granted.grant_id.as_str()),
+                Some(granted.caller_endpoint_id.as_str()),
+                Some(granted.caller_name.as_str()),
+                Some(granted.caller_identity.as_str()),
+            ],
+            active_login_token,
+        )?;
+    }
 
     let binding = InstallationBinding::from_verified(&verified)?;
     let binding_path = installation_store
@@ -624,6 +850,26 @@ async fn run_enroll(
             "  Binding saved:          {}",
             binding_path.display()
         )?;
+        if !verified.initial_caller_grants.is_empty() {
+            writeln!(stdout, "  Initial caller grants:")?;
+            for grant in &verified.initial_caller_grants {
+                let enforcement = match grant.enforcement {
+                    Some(GrantEnforcement::Pending) => "pending",
+                    Some(GrantEnforcement::Enforced) => "enforced",
+                    None => "unknown",
+                };
+                writeln!(
+                    stdout,
+                    "    {} (grant {}, version {}, {}, enforcement: {}) -> {}",
+                    grant.caller_name,
+                    grant.grant_id,
+                    grant.caller_version,
+                    grant.caller_identity,
+                    enforcement,
+                    verified.installation_name
+                )?;
+            }
+        }
         stdout.flush()?;
     }
 
@@ -635,6 +881,7 @@ async fn run_enroll(
     config_path: Option<PathBuf>,
     _origin: ManagementOrigin,
     args: CloudEnrollArgs,
+    _active_login_token: Option<&runewarp::cloud::AccessToken>,
 ) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
     let key_path =
@@ -689,6 +936,29 @@ struct EndpointListJson {
 struct EndpointShowJson {
     origin: String,
     endpoint: ManagedEndpoint,
+}
+
+#[derive(Serialize)]
+struct GrantListJson {
+    origin: String,
+    grants: Vec<CallerGrant>,
+}
+
+#[derive(Serialize)]
+struct GrantCreateJson {
+    origin: String,
+    request_id: String,
+    outcome: GrantCreateOutcome,
+    reverse_access_inferred: bool,
+    wildcard_service_warning: &'static str,
+    grant: CallerGrant,
+}
+
+#[derive(Serialize)]
+struct GrantRevokeJson {
+    origin: String,
+    request_id: String,
+    grant: CallerGrant,
 }
 
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
@@ -1565,6 +1835,840 @@ async fn run_endpoint_retire(
         validate_expected_version(expected_version)?;
     }
     Err(map_retire_terminal_error(
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+fn format_grant_lifecycle_label(grant: &CallerGrant) -> &'static str {
+    match (grant.lifecycle, grant.enforcement) {
+        (GrantLifecycle::Active, Some(GrantEnforcement::Pending)) => "active (enforcement pending)",
+        (GrantLifecycle::Active, Some(GrantEnforcement::Enforced)) => "active (enforced)",
+        (GrantLifecycle::Active, None) => "active",
+        (GrantLifecycle::Revoked, Some(GrantEnforcement::Pending)) => {
+            "revoked (enforcement pending)"
+        }
+        (GrantLifecycle::Revoked, Some(GrantEnforcement::Enforced)) => "revoked (enforced)",
+        (GrantLifecycle::Revoked, None) => "revoked",
+    }
+}
+
+fn format_grant_create_retry_command(
+    caller_id: &str,
+    host_id: &str,
+    caller_version: Option<u64>,
+    host_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud grant create", origin, explicit_cloud);
+    cmd.push_str(&format!(" --caller {caller_id} --host {host_id}"));
+    if let Some(ver) = caller_version {
+        cmd.push_str(&format!(" --caller-version {ver}"));
+    }
+    if let Some(ver) = host_version {
+        cmd.push_str(&format!(" --host-version {ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd
+}
+
+fn format_grant_revoke_retry_command(
+    grant_id: &str,
+    expected_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud grant revoke", origin, explicit_cloud);
+    if let Some(ver) = expected_version {
+        cmd.push_str(&format!(" --expected-version {ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd.push(' ');
+    cmd.push_str(&format_endpoint_id_arg(grant_id));
+    cmd
+}
+
+fn map_grant_client_error(
+    error: ManagementClientError,
+    action: &str,
+    retry_cmd: &str,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> Box<dyn std::error::Error> {
+    let login_hint = format_login_hint(origin, explicit_cloud);
+    match error {
+        ManagementClientError::GrantApi(GrantApiError::RecentVerificationRequired)
+        | ManagementClientError::EndpointApi(EndpointApiError::RecentVerificationRequired) => {
+            format!(
+                "{action} requires recent verification (expired proof); run `{login_hint}` and then explicitly retry `{retry_cmd}`"
+            )
+            .into()
+        }
+        ManagementClientError::GrantApi(GrantApiError::Unauthorized { status })
+        | ManagementClientError::EndpointApi(EndpointApiError::Unauthorized { status }) => format!(
+            "management session for {} is unauthorized or revoked (HTTP {status}); run `{login_hint}` to sign in again",
+            origin.authority()
+        )
+        .into(),
+        ManagementClientError::GrantApi(GrantApiError::UncertainReply { request_id }) => format!(
+            "{action} received an uncertain reply (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
+        )
+        .into(),
+        ManagementClientError::GrantApi(GrantApiError::CancelledUncertain { request_id }) => format!(
+            "{action} was cancelled after dispatch (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
+        )
+        .into(),
+        other => other.into(),
+    }
+}
+
+fn map_grant_terminal_error(action: &str, error: EnrollmentError) -> Box<dyn std::error::Error> {
+    match error {
+        EnrollmentError::InteractiveTerminalRequired => {
+            format!("{action} requires an interactive terminal for confirmation").into()
+        }
+        EnrollmentError::PreSuppliedConfirmation => format!(
+            "{action} aborted: pre-supplied terminal input is not allowed before the confirmation prompt is displayed"
+        )
+        .into(),
+        EnrollmentError::ConfirmationDeclined => format!("{action} cancelled").into(),
+        EnrollmentError::TerminalInputClosed => {
+            format!("{action} cancelled: terminal input closed").into()
+        }
+        EnrollmentError::TerminalInputTooLong => {
+            format!("{action} cancelled: terminal input exceeded the maximum line length").into()
+        }
+        EnrollmentError::TerminalReadFailed => {
+            format!("{action} cancelled: failed to read confirmation from terminal").into()
+        }
+        EnrollmentError::Cancelled => format!("{action} cancelled").into(),
+        other => other.into(),
+    }
+}
+
+async fn run_grant_list(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGrantListArgs,
+) -> CommandResult {
+    if let Some(ref caller_id) = args.caller {
+        validate_endpoint_id(caller_id)?;
+    }
+    if let Some(ref host_id) = args.host {
+        validate_endpoint_id(host_id)?;
+    }
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_cloud_command("runewarp cloud grant list", &origin, explicit_cloud);
+    let grants = client
+        .list_grants(
+            &origin,
+            &session.access_token,
+            args.caller.as_deref(),
+            args.host.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            map_grant_client_error(
+                error,
+                "listing Caller grants",
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GrantListJson {
+            origin: session.origin,
+            grants,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    if grants.is_empty() {
+        writeln!(
+            stdout,
+            "No directional Caller grants for {}.",
+            session.origin
+        )?;
+        writeln!(
+            stdout,
+            "Note: Caller grants are strictly directional (caller -> host); reverse access is never inferred."
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        stdout,
+        "ID  VER  STATUS  CALLER (ID, VER, FINGERPRINT)  ->  HOST (ID, VER, FINGERPRINT)"
+    )?;
+    for grant in &grants {
+        writeln!(
+            stdout,
+            "{}  {}  {}  {} ({}, v{}, {})  ->  {} ({}, v{}, {})",
+            grant.id,
+            grant.version,
+            format_grant_lifecycle_label(grant),
+            grant.caller.name,
+            grant.caller.id,
+            grant.caller.version,
+            grant.caller.endpoint_identity,
+            grant.host.name,
+            grant.host.id,
+            grant.host.version,
+            grant.host.endpoint_identity,
+        )?;
+    }
+    writeln!(stdout)?;
+    writeln!(
+        stdout,
+        "Note: Grants are strictly directional (caller -> host only; reverse access is never inferred)."
+    )?;
+    writeln!(stdout, "Note: {WILDCARD_SERVICE_WARNING}")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_grant_create(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGrantCreateArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.caller)?;
+    validate_endpoint_id(&args.host)?;
+    if args.caller == args.host {
+        return Err(GrantApiError::SelfGrantNotAllowed.into());
+    }
+    if let Some(ver) = args.caller_version {
+        validate_expected_version(ver)?;
+    }
+    if let Some(ver) = args.host_version {
+        validate_expected_version(ver)?;
+    }
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)?.to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Caller grant creation", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_grant_create_retry_command(
+        &args.caller,
+        &args.host,
+        args.caller_version,
+        args.host_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let caller_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant creation", EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &args.caller) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("inspecting caller Endpoint `{}`", args.caller),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+    let host_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant creation", EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &args.host) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("inspecting host Endpoint `{}`", args.host),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if caller_ep.lifecycle == EndpointLifecycle::Retired
+        || host_ep.lifecycle == EndpointLifecycle::Retired
+    {
+        return Err(GrantApiError::EndpointRetired.into());
+    }
+    if let Some(expected_ver) = args.caller_version
+        && caller_ep.version != expected_ver
+    {
+        return Err(GrantApiError::VersionConflict.into());
+    }
+    if let Some(expected_ver) = args.host_version
+        && host_ep.version != expected_ver
+    {
+        return Err(GrantApiError::VersionConflict.into());
+    }
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to create a directional Caller grant:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Direction:              {} ({}, v{})  -->  {} ({}, v{})",
+            caller_ep.name,
+            caller_ep.id,
+            caller_ep.version,
+            host_ep.name,
+            host_ep.id,
+            host_ep.version
+        );
+        let _ = writeln!(prompt_block, "  Caller:");
+        let _ = writeln!(prompt_block, "    Endpoint ID:          {}", caller_ep.id);
+        let _ = writeln!(prompt_block, "    Name:                 {}", caller_ep.name);
+        let _ = writeln!(
+            prompt_block,
+            "    Version:              {}",
+            caller_ep.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Connection:           {}",
+            caller_ep.connection.state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Comparison fp:        {}",
+            caller_ep.comparison_fingerprint
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Endpoint identity:    {}",
+            caller_ep.endpoint_identity
+        );
+        let _ = writeln!(prompt_block, "  Host:");
+        let _ = writeln!(prompt_block, "    Endpoint ID:          {}", host_ep.id);
+        let _ = writeln!(prompt_block, "    Name:                 {}", host_ep.name);
+        let _ = writeln!(
+            prompt_block,
+            "    Version:              {}",
+            host_ep.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Connection:           {}",
+            host_ep.connection.state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Comparison fp:        {}",
+            host_ep.comparison_fingerprint
+        );
+        let _ = writeln!(
+            prompt_block,
+            "    Endpoint identity:    {}",
+            host_ep.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Directionality:         This allows ONLY {} to initiate Endpoint links to {}. Reverse access ({} -> {}) is NEVER inferred.",
+            caller_ep.name, host_ep.name, host_ep.name, caller_ep.name
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Wildcard Services:      {WILDCARD_SERVICE_WARNING}"
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Local pins:             Runewarp never edits local config.toml or [peers] pins automatically."
+        );
+    }
+    write_prompt(args.json, &prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Caller grant creation", e))?;
+
+    write_prompt(
+        args.json,
+        &format!(
+            "Confirm directional Caller grant ({} -> {})? [y/N]: ",
+            caller_ep.name, host_ep.name
+        ),
+    )?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Caller grant creation", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Caller grant creation",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Recheck both Endpoints before committing to guard against concurrent rename/version/identity
+    // drift while the operator was confirming.
+    let rechecked_caller = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant creation", EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &caller_ep.id) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("rechecking caller Endpoint `{}`", caller_ep.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+    let rechecked_host = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant creation", EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &host_ep.id) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("rechecking host Endpoint `{}`", host_ep.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if rechecked_caller.lifecycle == EndpointLifecycle::Retired
+        || rechecked_host.lifecycle == EndpointLifecycle::Retired
+    {
+        return Err(GrantApiError::EndpointRetired.into());
+    }
+    if rechecked_caller.id != caller_ep.id
+        || rechecked_caller.version != caller_ep.version
+        || rechecked_caller.name != caller_ep.name
+        || rechecked_caller.endpoint_identity != caller_ep.endpoint_identity
+        || rechecked_host.id != host_ep.id
+        || rechecked_host.version != host_ep.version
+        || rechecked_host.name != host_ep.name
+        || rechecked_host.endpoint_identity != host_ep.endpoint_identity
+    {
+        return Err(
+            "Caller grant creation aborted: caller or host Endpoint changed while confirming (ID, version, name, or identity no longer matches); inspect both Endpoints before retrying"
+                .into(),
+        );
+    }
+
+    let spec = GrantTargetSpec {
+        caller_id: &rechecked_caller.id,
+        caller_expected_version: rechecked_caller.version,
+        caller_expected_identity: &rechecked_caller.endpoint_identity,
+        host_id: &rechecked_host.id,
+        host_expected_version: rechecked_host.version,
+        host_expected_identity: &rechecked_host.endpoint_identity,
+    };
+
+    let created = client
+        .create_grant_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!(
+                    "creating Caller grant ({} -> {})",
+                    rechecked_caller.id, rechecked_host.id
+                ),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GrantCreateJson {
+            origin: session.origin,
+            request_id: created.request_id,
+            outcome: created.outcome,
+            reverse_access_inferred: false,
+            wildcard_service_warning: WILDCARD_SERVICE_WARNING,
+            grant: created.grant,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout)?;
+    match created.outcome {
+        GrantCreateOutcome::Created => writeln!(
+            stdout,
+            "Created directional Caller grant {} (version {}, request ID: {}).",
+            created.grant.id, created.grant.version, created.request_id
+        )?,
+        GrantCreateOutcome::Unchanged => writeln!(
+            stdout,
+            "Caller grant {} already exists (identical regrant, version {}, request ID: {}).",
+            created.grant.id, created.grant.version, created.request_id
+        )?,
+    }
+    writeln!(
+        stdout,
+        "  Direction:   {} ({}, v{}, {}) -> {} ({}, v{}, {})",
+        created.grant.caller.name,
+        created.grant.caller.id,
+        created.grant.caller.version,
+        created.grant.caller.endpoint_identity,
+        created.grant.host.name,
+        created.grant.host.id,
+        created.grant.host.version,
+        created.grant.host.endpoint_identity
+    )?;
+    match created.grant.enforcement {
+        Some(GrantEnforcement::Pending) => writeln!(
+            stdout,
+            "  Enforcement: pending (server is applying this grant to Relays)."
+        )?,
+        Some(GrantEnforcement::Enforced) => {
+            writeln!(stdout, "  Enforcement: enforced.")?;
+        }
+        None => {}
+    }
+    writeln!(
+        stdout,
+        "  Note:        This grant allows only {} -> {} and does not grant or infer reverse access ({} -> {}).",
+        created.grant.caller.name,
+        created.grant.host.name,
+        created.grant.host.name,
+        created.grant.caller.name
+    )?;
+    writeln!(stdout, "  Note:        {WILDCARD_SERVICE_WARNING}")?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_grant_create(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGrantCreateArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.caller)?;
+    validate_endpoint_id(&args.host)?;
+    if args.caller == args.host {
+        return Err(GrantApiError::SelfGrantNotAllowed.into());
+    }
+    if let Some(ver) = args.caller_version {
+        validate_expected_version(ver)?;
+    }
+    if let Some(ver) = args.host_version {
+        validate_expected_version(ver)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id)?;
+    }
+    Err(map_grant_terminal_error(
+        "Caller grant creation",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_grant_revoke(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGrantRevokeArgs,
+) -> CommandResult {
+    validate_grant_id(&args.id)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver)?;
+    }
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)?.to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin()
+        .map_err(|e| map_grant_terminal_error("Caller grant revocation", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_grant_revoke_retry_command(
+        &args.id,
+        args.expected_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let fetched = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant revocation", EnrollmentError::Cancelled)),
+        result = client.get_grant(&origin, &session.access_token, &args.id) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("inspecting Caller grant `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if fetched.lifecycle == GrantLifecycle::Revoked {
+        return Err(GrantApiError::AlreadyRevoked.into());
+    }
+    if let Some(expected_ver) = args.expected_version
+        && fetched.version != expected_ver
+    {
+        return Err(GrantApiError::VersionConflict.into());
+    }
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to revoke this directional Caller grant:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(prompt_block, "  Grant ID:               {}", fetched.id);
+        let _ = writeln!(
+            prompt_block,
+            "  Grant version:          {}",
+            fetched.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Direction:              {} ({}, v{})  -->  {} ({}, v{})",
+            fetched.caller.name,
+            fetched.caller.id,
+            fetched.caller.version,
+            fetched.host.name,
+            fetched.host.id,
+            fetched.host.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Caller fingerprint:     {} ({})",
+            fetched.caller.comparison_fingerprint, fetched.caller.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Host fingerprint:       {} ({})",
+            fetched.host.comparison_fingerprint, fetched.host.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Note:                   Revoking this grant affects only {} -> {}; any separate reverse grant is independent.",
+            fetched.caller.name, fetched.host.name
+        );
+    }
+    write_prompt(args.json, &prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Caller grant revocation", e))?;
+
+    write_prompt(
+        args.json,
+        &format!(
+            "Confirm revoking directional Caller grant {} ({} -> {})? [y/N]: ",
+            fetched.id, fetched.caller.name, fetched.host.name
+        ),
+    )?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Caller grant revocation", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Caller grant revocation",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    let rechecked = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_grant_terminal_error("Caller grant revocation", EnrollmentError::Cancelled)),
+        result = client.get_grant(&origin, &session.access_token, &fetched.id) => result.map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("rechecking Caller grant `{}`", fetched.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if rechecked.lifecycle == GrantLifecycle::Revoked {
+        return Err(GrantApiError::AlreadyRevoked.into());
+    }
+    if rechecked.id != fetched.id
+        || rechecked.version != fetched.version
+        || rechecked.caller.id != fetched.caller.id
+        || rechecked.caller.name != fetched.caller.name
+        || rechecked.caller.version != fetched.caller.version
+        || rechecked.caller.endpoint_identity != fetched.caller.endpoint_identity
+        || rechecked.host.id != fetched.host.id
+        || rechecked.host.name != fetched.host.name
+        || rechecked.host.version != fetched.host.version
+        || rechecked.host.endpoint_identity != fetched.host.endpoint_identity
+    {
+        return Err(
+            "Caller grant revocation aborted: grant changed while confirming (ID, version, names, or Endpoint identities no longer match); inspect the grant before retrying"
+                .into(),
+        );
+    }
+
+    let spec = GrantTargetSpec {
+        caller_id: &rechecked.caller.id,
+        caller_expected_version: rechecked.caller.version,
+        caller_expected_identity: &rechecked.caller.endpoint_identity,
+        host_id: &rechecked.host.id,
+        host_expected_version: rechecked.host.version,
+        host_expected_identity: &rechecked.host.endpoint_identity,
+    };
+
+    let revoked = client
+        .revoke_grant_with_recovery(
+            &origin,
+            &session.access_token,
+            &rechecked.id,
+            &request_id,
+            rechecked.version,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_grant_client_error(
+                error,
+                &format!("revoking Caller grant `{}`", rechecked.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GrantRevokeJson {
+            origin: session.origin,
+            request_id: revoked.request_id,
+            grant: revoked.grant,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout)?;
+    writeln!(
+        stdout,
+        "Revoked directional Caller grant {} (version {}, request ID: {}).",
+        revoked.grant.id, revoked.grant.version, revoked.request_id
+    )?;
+    writeln!(
+        stdout,
+        "  Direction:   {} ({}, v{}, {}) -> {} ({}, v{}, {})",
+        revoked.grant.caller.name,
+        revoked.grant.caller.id,
+        revoked.grant.caller.version,
+        revoked.grant.caller.endpoint_identity,
+        revoked.grant.host.name,
+        revoked.grant.host.id,
+        revoked.grant.host.version,
+        revoked.grant.host.endpoint_identity
+    )?;
+    match revoked.grant.enforcement {
+        Some(GrantEnforcement::Pending) => writeln!(
+            stdout,
+            "  Enforcement: pending (server is removing this grant from live Relays)."
+        )?,
+        Some(GrantEnforcement::Enforced) => {
+            writeln!(stdout, "  Enforcement: enforced.")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_grant_revoke(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGrantRevokeArgs,
+) -> CommandResult {
+    validate_grant_id(&args.id)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id)?;
+    }
+    Err(map_grant_terminal_error(
+        "Caller grant revocation",
         EnrollmentError::InteractiveTerminalRequired,
     ))
 }

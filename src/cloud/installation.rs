@@ -712,6 +712,7 @@ mod tests {
                 user_name: Some("Ops".to_owned()),
             },
             enrolled_at: Some("2026-12-27T00:00:00Z".to_owned()),
+            initial_caller_grants: Vec::new(),
         }
     }
 

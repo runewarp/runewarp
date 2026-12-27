@@ -12,6 +12,10 @@ use url::Url;
 use super::api::sanitize_display_text;
 use super::client::ManagementClientError;
 use super::device::{DEFAULT_DEVICE_POLL_INTERVAL_SECS, SensitiveBytes};
+use super::endpoints::{validate_endpoint_id, validate_expected_version};
+use super::grants::{
+    GrantEnforcement, parse_grant_enforcement, validate_grant_id, validate_request_id,
+};
 use super::metadata::{MetadataValidationError, validate_origin_https_url};
 use super::origin::ManagementOrigin;
 use super::token::{DevicePollOptions, MAX_TRANSIENT_BACKOFF_SECS, SLOW_DOWN_INCREMENT_SECS};
@@ -166,12 +170,37 @@ impl EnrollmentStartResponse {
     }
 }
 
+/// Existing enrolled Endpoint offered as an optional directional Caller during enrollment
+/// approval. None are selected unless the operator explicitly chooses and confirms them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EnrollmentCallerCandidate {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub endpoint_identity: String,
+    pub comparison_fingerprint: String,
+}
+
+/// Verified directional Caller grant created as part of enrollment finalization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EnrollmentGrantedCaller {
+    pub grant_id: String,
+    pub caller_endpoint_id: String,
+    pub caller_name: String,
+    pub caller_version: u64,
+    pub caller_identity: String,
+    pub comparison_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<GrantEnforcement>,
+}
+
 /// Remote approval details awaiting explicit confirmation on the originating terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedEnrollment {
     pub enrollment_id: String,
     pub installation_name: String,
     pub owner: EnrollmentOwner,
+    pub available_callers: Vec<EnrollmentCallerCandidate>,
 }
 
 /// Outcome of one enrollment status poll.
@@ -196,6 +225,8 @@ pub struct VerifiedEnrollmentResult {
     pub owner: EnrollmentOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enrolled_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_caller_grants: Vec<EnrollmentGrantedCaller>,
 }
 
 /// Signed request proof headers for one enrollment HTTP request.
@@ -250,6 +281,7 @@ pub enum EnrollmentError {
     TerminalReadFailed,
     TerminalInputTooLong,
     ConfirmationDeclined,
+    StaleCallerSelection,
     OwnerMismatch,
     IdentityRetired,
     EnrollmentMismatch(&'static str),
@@ -345,6 +377,9 @@ impl fmt::Display for EnrollmentError {
             }
             Self::ConfirmationDeclined => formatter.write_str(
                 "enrollment aborted: approving identity was not confirmed on the originating terminal",
+            ),
+            Self::StaleCallerSelection => formatter.write_str(
+                "enrollment rejected as a whole: one or more selected existing callers changed or were retired (stale selection); restart enrollment to review current callers",
             ),
             Self::OwnerMismatch => formatter.write_str(
                 "enrollment rejected: approving owner did not match the confirmed owner",
@@ -476,6 +511,34 @@ pub fn canonical_proof_message(
     .into_bytes()
 }
 
+/// Parses a comma-separated 1-based caller selection entered by the operator during optional
+/// enrollment caller approval. Empty input selects none (the safe default).
+pub fn parse_caller_selection(input: &str, count: usize) -> Result<Vec<usize>, &'static str> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut selected = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("empty entry in caller selection");
+        }
+        let number: usize = token
+            .parse()
+            .map_err(|_| "caller selection must be comma-separated numbers or empty for none")?;
+        if number == 0 || number > count {
+            return Err("caller selection number is out of range");
+        }
+        let index = number - 1;
+        if selected.contains(&index) {
+            return Err("duplicate caller selection number");
+        }
+        selected.push(index);
+    }
+    Ok(selected)
+}
+
 /// Canonical domain-separated final consent message signed by the Endpoint P-256 key after
 /// explicit operator confirmation on the originating terminal.
 ///
@@ -491,14 +554,51 @@ pub fn canonical_consent_message(
     endpoint_identity: &EndpointIdentity,
     public_key_spki_b64: &str,
 ) -> Vec<u8> {
-    format!(
+    canonical_consent_message_with_callers(
+        origin,
+        control,
+        enrollment_id,
+        owner,
+        installation_name,
+        endpoint_identity,
+        public_key_spki_b64,
+        &[],
+    )
+}
+
+/// Canonical domain-separated final consent message that additionally binds any explicitly
+/// selected existing callers (`id`, `version`, and full `rw1...` identity). When
+/// `selected_callers` is empty, the output is byte-identical to [`canonical_consent_message`].
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_consent_message_with_callers(
+    origin: &ManagementOrigin,
+    control: &ControlAddress,
+    enrollment_id: &str,
+    owner: &EnrollmentOwner,
+    installation_name: &str,
+    endpoint_identity: &EndpointIdentity,
+    public_key_spki_b64: &str,
+    selected_callers: &[EnrollmentCallerCandidate],
+) -> Vec<u8> {
+    let mut message = format!(
         "{ENROLLMENT_CONSENT_DOMAIN}\norigin={}\ncontrol={control}\nenrollment_id={enrollment_id}\nowner_account_id={}\nowner_user_id={}\ninstallation_name={}:{installation_name}\nendpoint_identity={endpoint_identity}\npublic_key_spki_b64={public_key_spki_b64}\n",
         origin.https_origin(),
         owner.account_id,
         owner.user_id,
         installation_name.len(),
-    )
-    .into_bytes()
+    );
+    if !selected_callers.is_empty() {
+        use std::fmt::Write as _;
+        let _ = writeln!(message, "selected_caller_count={}", selected_callers.len());
+        for caller in selected_callers {
+            let _ = writeln!(
+                message,
+                "selected_caller={}:{}:{}",
+                caller.id, caller.version, caller.endpoint_identity
+            );
+        }
+    }
+    message.into_bytes()
 }
 
 /// Builds signed proof-of-possession HTTP headers for one enrollment request after verifying that
@@ -561,10 +661,33 @@ pub fn build_final_consent_signature(
     owner: &EnrollmentOwner,
     installation_name: &str,
 ) -> Result<String, EnrollmentError> {
+    build_final_consent_signature_with_callers(
+        key,
+        origin,
+        control,
+        enrollment_id,
+        owner,
+        installation_name,
+        &[],
+    )
+}
+
+/// Signs the final consent commitment, additionally binding any explicitly selected existing
+/// callers when non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_final_consent_signature_with_callers(
+    key: &IdentityKey,
+    origin: &ManagementOrigin,
+    control: &ControlAddress,
+    enrollment_id: &str,
+    owner: &EnrollmentOwner,
+    installation_name: &str,
+    selected_callers: &[EnrollmentCallerCandidate],
+) -> Result<String, EnrollmentError> {
     let validated_name = validate_installation_name(installation_name)?;
     let endpoint_identity = key.endpoint_identity();
     let public_key_spki_b64 = encode_spki_b64(key);
-    let message = canonical_consent_message(
+    let message = canonical_consent_message_with_callers(
         origin,
         control,
         enrollment_id,
@@ -572,6 +695,7 @@ pub fn build_final_consent_signature(
         &validated_name,
         &endpoint_identity,
         &public_key_spki_b64,
+        selected_callers,
     );
     let signature = key
         .sign_p256_sha256(&message)
@@ -625,17 +749,26 @@ pub(crate) fn encode_status_request_body(
     Ok(out)
 }
 
-pub(crate) fn encode_finalize_request_body(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_finalize_request_body_with_callers(
     control: &ControlAddress,
     key: &IdentityKey,
     approved: &ApprovedEnrollment,
     handle: &EnrollmentHandle,
     consent_signature: &str,
+    selected_callers: &[EnrollmentCallerCandidate],
+    grant_request_id: Option<&str>,
 ) -> Result<SensitiveBytes, EnrollmentError> {
     #[derive(Serialize)]
     struct FinalizeOwner<'a> {
         account_id: &'a str,
         user_id: &'a str,
+    }
+    #[derive(Serialize)]
+    struct SelectedCallerPayload<'a> {
+        endpoint_id: &'a str,
+        expected_version: u64,
+        expected_endpoint_identity: &'a str,
     }
     #[derive(Serialize)]
     struct FinalizeBody<'a> {
@@ -647,7 +780,27 @@ pub(crate) fn encode_finalize_request_body(
         public_key_spki_b64: String,
         control: String,
         consent_signature: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        grant_request_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        selected_callers: Vec<SelectedCallerPayload<'a>>,
     }
+    let validated_grant_req_id = match grant_request_id {
+        Some(id) if !selected_callers.is_empty() => {
+            Some(validate_request_id(id).map_err(|_| {
+                EnrollmentError::InvalidFinalizeResponse("invalid grant_request_id")
+            })?)
+        }
+        _ => None,
+    };
+    let caller_payloads: Vec<SelectedCallerPayload<'_>> = selected_callers
+        .iter()
+        .map(|caller| SelectedCallerPayload {
+            endpoint_id: &caller.id,
+            expected_version: caller.version,
+            expected_endpoint_identity: &caller.endpoint_identity,
+        })
+        .collect();
     let mut out = SensitiveBytes::empty();
     serde_json::to_writer(
         &mut out,
@@ -663,6 +816,8 @@ pub(crate) fn encode_finalize_request_body(
             public_key_spki_b64: encode_spki_b64(key),
             control: control.to_string(),
             consent_signature,
+            grant_request_id: validated_grant_req_id,
+            selected_callers: caller_payloads,
         },
     )
     .map_err(|_| EnrollmentError::InvalidResponseJson)?;
@@ -943,12 +1098,24 @@ fn parse_owner(
 }
 
 #[derive(Deserialize)]
+struct RawEnrollmentCallerCandidate {
+    #[serde(alias = "endpoint_id", alias = "installation_id")]
+    id: String,
+    #[serde(alias = "installation_name")]
+    name: String,
+    version: u64,
+    endpoint_identity: String,
+}
+
+#[derive(Deserialize)]
 struct RawPollResponse {
     status: String,
     enrollment_id: Option<String>,
     installation_name: Option<String>,
     #[serde(alias = "owner")]
     approving_identity: Option<RawOwner>,
+    #[serde(default, alias = "existing_callers")]
+    available_callers: Vec<RawEnrollmentCallerCandidate>,
 }
 
 /// Parses and validates an HTTP 200 response from `POST /v1/enrollments/status`.
@@ -995,16 +1162,73 @@ pub fn parse_poll_response(
                 ))?;
             let owner = parse_owner(raw_owner, handle, EnrollmentError::InvalidPollResponse)?;
 
+            let mut available_callers = Vec::with_capacity(raw.available_callers.len());
+            for raw_caller in raw.available_callers {
+                check_handle_not_reflected("available_callers.id", Some(&raw_caller.id), handle)?;
+                check_handle_not_reflected(
+                    "available_callers.name",
+                    Some(&raw_caller.name),
+                    handle,
+                )?;
+                check_handle_not_reflected(
+                    "available_callers.endpoint_identity",
+                    Some(&raw_caller.endpoint_identity),
+                    handle,
+                )?;
+                let id = validate_endpoint_id(raw_caller.id.trim())
+                    .map_err(|_| {
+                        EnrollmentError::InvalidPollResponse("invalid available caller Endpoint ID")
+                    })?
+                    .to_owned();
+                if available_callers
+                    .iter()
+                    .any(|existing: &EnrollmentCallerCandidate| existing.id == id)
+                {
+                    return Err(EnrollmentError::InvalidPollResponse(
+                        "duplicate available caller Endpoint ID",
+                    ));
+                }
+                let name = validate_installation_name(&raw_caller.name).map_err(|_| {
+                    EnrollmentError::InvalidPollResponse("invalid available caller name")
+                })?;
+                let version = validate_expected_version(raw_caller.version).map_err(|_| {
+                    EnrollmentError::InvalidPollResponse("invalid available caller version")
+                })?;
+                let identity: EndpointIdentity =
+                    raw_caller.endpoint_identity.trim().parse().map_err(|_| {
+                        EnrollmentError::InvalidPollResponse("invalid available caller identity")
+                    })?;
+                available_callers.push(EnrollmentCallerCandidate {
+                    id,
+                    name,
+                    version,
+                    comparison_fingerprint: identity.comparison_fingerprint(),
+                    endpoint_identity: identity.to_string(),
+                });
+            }
+
             Ok(EnrollmentPollStatus::Approved(ApprovedEnrollment {
                 enrollment_id,
                 installation_name,
                 owner,
+                available_callers,
             }))
         }
         _ => Err(EnrollmentError::InvalidPollResponse(
             "unsupported enrollment status",
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct RawEnrollmentGrantedCaller {
+    grant_id: String,
+    caller_endpoint_id: String,
+    caller_name: String,
+    caller_version: u64,
+    caller_identity: String,
+    #[serde(default)]
+    enforcement: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1019,6 +1243,8 @@ struct RawFinalizeResponse {
     owner: RawOwner,
     #[serde(default)]
     enrolled_at: Option<String>,
+    #[serde(default)]
+    initial_caller_grants: Vec<RawEnrollmentGrantedCaller>,
 }
 
 /// Parses and strictly verifies the response from `POST /v1/enrollments/finalize` against the
@@ -1034,6 +1260,33 @@ pub fn parse_finalize_response(
     expected_name: &str,
     expected_identity: &EndpointIdentity,
     handle: &EnrollmentHandle,
+) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
+    parse_finalize_response_with_callers(
+        body,
+        origin,
+        expected_control,
+        expected_enrollment_id,
+        expected_owner,
+        expected_name,
+        expected_identity,
+        handle,
+        &[],
+    )
+}
+
+/// Parses and strictly verifies the response from `POST /v1/enrollments/finalize`, also checking
+/// that any returned `initial_caller_grants` match the exact explicitly selected callers.
+#[allow(clippy::too_many_arguments)]
+pub fn parse_finalize_response_with_callers(
+    body: &[u8],
+    origin: &ManagementOrigin,
+    expected_control: &ControlAddress,
+    expected_enrollment_id: &str,
+    expected_owner: &EnrollmentOwner,
+    expected_name: &str,
+    expected_identity: &EndpointIdentity,
+    handle: &EnrollmentHandle,
+    selected_callers: &[EnrollmentCallerCandidate],
 ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
     let raw: RawFinalizeResponse =
         serde_json::from_slice(body).map_err(|_| EnrollmentError::InvalidResponseJson)?;
@@ -1091,6 +1344,81 @@ pub fn parse_finalize_response(
 
     let enrolled_at = raw.enrolled_at.as_deref().and_then(sanitize_display_text);
 
+    let mut initial_caller_grants = Vec::with_capacity(raw.initial_caller_grants.len());
+    for raw_grant in raw.initial_caller_grants {
+        check_handle_not_reflected(
+            "initial_caller_grants.grant_id",
+            Some(&raw_grant.grant_id),
+            handle,
+        )?;
+        check_handle_not_reflected(
+            "initial_caller_grants.caller_endpoint_id",
+            Some(&raw_grant.caller_endpoint_id),
+            handle,
+        )?;
+        check_handle_not_reflected(
+            "initial_caller_grants.caller_name",
+            Some(&raw_grant.caller_name),
+            handle,
+        )?;
+        check_handle_not_reflected(
+            "initial_caller_grants.caller_identity",
+            Some(&raw_grant.caller_identity),
+            handle,
+        )?;
+        check_handle_not_reflected(
+            "initial_caller_grants.enforcement",
+            raw_grant.enforcement.as_deref(),
+            handle,
+        )?;
+        let grant_id = validate_grant_id(raw_grant.grant_id.trim())
+            .map_err(|_| EnrollmentError::InvalidFinalizeResponse("invalid initial grant_id"))?
+            .to_owned();
+        let caller_endpoint_id = validate_endpoint_id(raw_grant.caller_endpoint_id.trim())
+            .map_err(|_| {
+                EnrollmentError::InvalidFinalizeResponse("invalid initial caller_endpoint_id")
+            })?
+            .to_owned();
+        let caller_name = validate_installation_name(&raw_grant.caller_name)
+            .map_err(|_| EnrollmentError::InvalidFinalizeResponse("invalid initial caller_name"))?;
+        let caller_version = validate_expected_version(raw_grant.caller_version).map_err(|_| {
+            EnrollmentError::InvalidFinalizeResponse("invalid initial caller_version")
+        })?;
+        let parsed_caller_id: EndpointIdentity =
+            raw_grant.caller_identity.trim().parse().map_err(|_| {
+                EnrollmentError::InvalidFinalizeResponse("invalid initial caller_identity")
+            })?;
+        let enforcement = match raw_grant.enforcement.as_deref() {
+            Some(value) => Some(parse_grant_enforcement(value).map_err(|_| {
+                EnrollmentError::InvalidFinalizeResponse("invalid initial grant enforcement")
+            })?),
+            None => None,
+        };
+        initial_caller_grants.push(EnrollmentGrantedCaller {
+            grant_id,
+            caller_endpoint_id,
+            caller_name,
+            caller_version,
+            comparison_fingerprint: parsed_caller_id.comparison_fingerprint(),
+            caller_identity: parsed_caller_id.to_string(),
+            enforcement,
+        });
+    }
+
+    if initial_caller_grants.len() != selected_callers.len() {
+        return Err(EnrollmentError::EnrollmentMismatch("initial_caller_grants"));
+    }
+    for selected in selected_callers {
+        let matched = initial_caller_grants.iter().any(|granted| {
+            granted.caller_endpoint_id == selected.id
+                && granted.caller_version == selected.version
+                && granted.caller_identity == selected.endpoint_identity
+        });
+        if !matched {
+            return Err(EnrollmentError::EnrollmentMismatch("initial_caller_grants"));
+        }
+    }
+
     Ok(VerifiedEnrollmentResult {
         origin: origin.authority(),
         issuer: origin.https_origin(),
@@ -1102,6 +1430,7 @@ pub fn parse_finalize_response(
         comparison_fingerprint: expected_identity.comparison_fingerprint(),
         owner,
         enrolled_at,
+        initial_caller_grants,
     })
 }
 
@@ -1133,6 +1462,9 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
                 | "retired_identity"
                 | "identity_revoked"
                 | "installation_retired" => return EnrollmentError::IdentityRetired,
+                "stale_caller_selection" | "caller_selection_stale" => {
+                    return EnrollmentError::StaleCallerSelection;
+                }
                 _ => {}
             }
         }
@@ -1145,6 +1477,39 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
             EnrollmentError::Transport(Box::new(ManagementClientError::UnexpectedStatus { status }))
         }
     }
+}
+
+/// Classifies a non-2xx `POST /v1/enrollments/finalize` response, preserving all explicitly
+/// recognized enrollment errors (such as `proof_replayed` or `owner_mismatch`) before mapping
+/// generic optimistic-concurrency conflicts (`409`/`412` or `version_conflict`/`stale_version`/
+/// `precondition_failed`) to [`EnrollmentError::StaleCallerSelection`] when callers were selected.
+pub(crate) fn classify_finalize_enrollment_error(
+    status: StatusCode,
+    body: &[u8],
+    has_selected_callers: bool,
+) -> EnrollmentError {
+    let base = classify_enrollment_error(status, body);
+    if !matches!(base, EnrollmentError::Transport(_)) {
+        return base;
+    }
+    if has_selected_callers {
+        if let Ok(parsed) = serde_json::from_slice::<RawEnrollmentErrorBody>(body) {
+            let code = parsed.error.as_deref().or(parsed.code.as_deref());
+            if matches!(
+                code,
+                Some("version_conflict" | "stale_version" | "precondition_failed")
+            ) {
+                return EnrollmentError::StaleCallerSelection;
+            }
+        }
+        if matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+        ) {
+            return EnrollmentError::StaleCallerSelection;
+        }
+    }
+    base
 }
 
 /// Polls enrollment status until remote approval arrives, a terminal error occurs, `deadline`
@@ -1725,5 +2090,61 @@ mod tests {
         let err = check_challenge_handle_not_reflected(&nonce_reflected, &handle).unwrap_err();
         assert!(matches!(err, EnrollmentError::SecretReflected("nonce")));
         assert!(!err.to_string().contains(handle.expose_secret()));
+    }
+
+    #[test]
+    fn parses_optional_enrollment_caller_candidates_selection_consent_and_stale_rejection() {
+        let handle = EnrollmentHandle::from_test_str("rw_enr_caller_opt_handle");
+        let caller_key = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
+        let poll_body = serde_json::to_vec(&json!({
+            "status": "approved",
+            "enrollment_id": "enr_callers_1",
+            "installation_name": "home-server",
+            "owner": { "account_id": "acct_1", "user_id": "usr_1" },
+            "available_callers": [
+                {
+                    "id": "inst_laptop",
+                    "name": "laptop",
+                    "version": 2,
+                    "endpoint_identity": caller_key,
+                }
+            ]
+        }))
+        .unwrap();
+        let status = parse_poll_response(&poll_body, "enr_callers_1", &handle).unwrap();
+        let EnrollmentPollStatus::Approved(approved) = status else {
+            panic!("expected approved");
+        };
+        assert_eq!(approved.available_callers.len(), 1);
+        assert_eq!(approved.available_callers[0].id, "inst_laptop");
+        assert_eq!(approved.available_callers[0].version, 2);
+
+        // Selection defaults to none on empty or "none" and rejects duplicates/out-of-range.
+        assert_eq!(
+            super::parse_caller_selection("", 2).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            super::parse_caller_selection("none", 2).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(super::parse_caller_selection("1", 2).unwrap(), vec![0]);
+        assert!(super::parse_caller_selection("1,1", 2).is_err());
+        assert!(super::parse_caller_selection("0", 2).is_err());
+        assert!(super::parse_caller_selection("3", 2).is_err());
+
+        // Stale caller selection classifies to StaleCallerSelection (rejected as a whole).
+        assert!(matches!(
+            classify_enrollment_error(
+                StatusCode::CONFLICT,
+                br#"{"error":"stale_caller_selection"}"#
+            ),
+            EnrollmentError::StaleCallerSelection
+        ));
+        // Generic 409 without selected callers must NOT be misclassified as StaleCallerSelection.
+        assert!(!matches!(
+            classify_enrollment_error(StatusCode::CONFLICT, br#"{"error":"already_exists"}"#),
+            EnrollmentError::StaleCallerSelection
+        ));
     }
 }

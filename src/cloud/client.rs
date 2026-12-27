@@ -32,14 +32,24 @@ use super::endpoints::{
 };
 use super::enrollment::{
     ApprovedEnrollment, ENROLLMENT_CHALLENGES_PATH, ENROLLMENT_FINALIZE_PATH,
-    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
-    EnrollmentHandle, EnrollmentPollStatus, EnrollmentPurpose, EnrollmentStartResponse,
-    MAX_FINALIZE_RECOVERY_ATTEMPTS, VerifiedEnrollmentResult, build_final_consent_signature,
-    build_request_proof, check_challenge_handle_not_reflected, classify_enrollment_error,
-    encode_challenge_request_body, encode_finalize_request_body, encode_start_request_body,
+    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentCallerCandidate, EnrollmentChallenge,
+    EnrollmentError, EnrollmentHandle, EnrollmentPollStatus, EnrollmentPurpose,
+    EnrollmentStartResponse, MAX_FINALIZE_RECOVERY_ATTEMPTS, VerifiedEnrollmentResult,
+    build_final_consent_signature_with_callers, build_request_proof,
+    check_challenge_handle_not_reflected, classify_enrollment_error,
+    classify_finalize_enrollment_error, encode_challenge_request_body,
+    encode_finalize_request_body_with_callers, encode_start_request_body,
     encode_status_request_body, finalize_enrollment_with_recovery_with, parse_challenge_response,
-    parse_finalize_response, parse_poll_response, parse_start_response,
+    parse_finalize_response_with_callers, parse_poll_response, parse_start_response,
     poll_enrollment_status_with,
+};
+use super::grants::{
+    CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantTargetSpec,
+    HEADER_IDEMPOTENCY_KEY, MAX_GRANT_RECOVERY_ATTEMPTS, RevokeGrantResult, classify_grant_error,
+    encode_create_grant_request_body, encode_revoke_grant_request_body,
+    parse_create_grant_response_checked, parse_grant_response_checked,
+    parse_grants_list_response_checked, parse_revoke_grant_response_checked,
+    retry_grant_mutation_with, validate_grant_id, validate_request_id,
 };
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
@@ -463,6 +473,270 @@ impl ManagementClient {
         }
     }
 
+    /// Queries `GET /v1/grants` with bearer auth to list directional Caller grants, optionally
+    /// filtered by stable caller and/or host Endpoint ID.
+    pub async fn list_grants(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        caller_endpoint_id: Option<&str>,
+        host_endpoint_id: Option<&str>,
+    ) -> Result<Vec<CallerGrant>, ManagementClientError> {
+        let mut query_parts = Vec::new();
+        if let Some(caller_id) = caller_endpoint_id {
+            let valid = validate_endpoint_id(caller_id)
+                .map_err(|_| ManagementClientError::GrantApi(GrantApiError::InvalidEndpointId))?;
+            query_parts.push(format!("caller_endpoint_id={valid}"));
+        }
+        if let Some(host_id) = host_endpoint_id {
+            let valid = validate_endpoint_id(host_id)
+                .map_err(|_| ManagementClientError::GrantApi(GrantApiError::InvalidEndpointId))?;
+            query_parts.push(format!("host_endpoint_id={valid}"));
+        }
+        let path = if query_parts.is_empty() {
+            GRANTS_PATH.to_owned()
+        } else {
+            format!("{GRANTS_PATH}?{}", query_parts.join("&"))
+        };
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                let grants = parse_grants_list_response_checked(body.as_slice(), Some(token))
+                    .map_err(ManagementClientError::GrantApi)?;
+                for grant in &grants {
+                    if caller_endpoint_id.is_some_and(|expected| grant.caller.id != expected)
+                        || host_endpoint_id.is_some_and(|expected| grant.host.id != expected)
+                    {
+                        return Err(ManagementClientError::GrantApi(
+                            GrantApiError::InvalidGrantResponse(
+                                "returned grant does not match requested caller/host filter",
+                            ),
+                        ));
+                    }
+                }
+                Ok(grants)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND => Err(ManagementClientError::GrantApi(classify_grant_error(
+                status,
+                body.as_slice(),
+            ))),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/grants/<id>` with bearer auth to inspect one directional Caller grant by
+    /// immutable ID.
+    pub async fn get_grant(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        grant_id: &str,
+    ) -> Result<CallerGrant, ManagementClientError> {
+        let valid_id = validate_grant_id(grant_id).map_err(ManagementClientError::GrantApi)?;
+        let path = format!("{GRANTS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_grant_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                    .map_err(ManagementClientError::GrantApi)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(
+                ManagementClientError::GrantApi(classify_grant_error(status, body.as_slice())),
+            ),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends one `POST /v1/grants` request bound to `request_id` (`Idempotency-Key`) and the
+    /// confirmed caller/host IDs, versions, and full `rw1...` identities.
+    async fn create_grant_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &GrantTargetSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<CreateGrantResult, ManagementClientError> {
+        let valid_request_id =
+            validate_request_id(request_id).map_err(ManagementClientError::GrantApi)?;
+        let req_body = encode_create_grant_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GrantApi)?;
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                GRANTS_PATH,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED => {
+                parse_create_grant_response_checked(
+                    body.as_slice(),
+                    status,
+                    valid_request_id,
+                    spec,
+                    Some(token),
+                )
+                .map_err(ManagementClientError::GrantApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::GrantApi(
+                classify_grant_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Creates (or idempotently regrants) a directional Caller grant, retrying uncertain replies
+    /// (transport error, timeout, or 5xx) while preserving the exact original `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_grant_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &GrantTargetSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<CreateGrantResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let valid_request_id =
+            validate_request_id(request_id).map_err(ManagementClientError::GrantApi)?;
+        let dispatched = AtomicBool::new(false);
+        retry_grant_mutation_with(
+            valid_request_id,
+            MAX_GRANT_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.create_grant_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    /// Sends one `POST /v1/grants/<id>/revoke` request bound to `request_id`, `expected_version`,
+    /// and the confirmed caller/host IDs, versions, and full `rw1...` identities.
+    #[allow(clippy::too_many_arguments)]
+    async fn revoke_grant_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        grant_id: &str,
+        request_id: &str,
+        expected_version: u64,
+        spec: &GrantTargetSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<RevokeGrantResult, ManagementClientError> {
+        let valid_id = validate_grant_id(grant_id).map_err(ManagementClientError::GrantApi)?;
+        let valid_request_id =
+            validate_request_id(request_id).map_err(ManagementClientError::GrantApi)?;
+        let req_body = encode_revoke_grant_request_body(valid_request_id, expected_version, spec)
+            .map_err(ManagementClientError::GrantApi)?;
+        let path = format!("{GRANTS_PATH}/{valid_id}/revoke");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_revoke_grant_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                valid_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GrantApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::GrantApi(
+                classify_grant_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Revokes a directional Caller grant, retrying uncertain replies (transport error, timeout,
+    /// or 5xx) while preserving the exact original `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn revoke_grant_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        grant_id: &str,
+        request_id: &str,
+        expected_version: u64,
+        spec: &GrantTargetSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<RevokeGrantResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let valid_id = validate_grant_id(grant_id).map_err(ManagementClientError::GrantApi)?;
+        let valid_request_id =
+            validate_request_id(request_id).map_err(ManagementClientError::GrantApi)?;
+        let dispatched = AtomicBool::new(false);
+        retry_grant_mutation_with(
+            valid_request_id,
+            MAX_GRANT_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.revoke_grant_once_tracked(
+                    origin,
+                    token,
+                    valid_id,
+                    valid_request_id,
+                    expected_version,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
     /// Requests a short-lived one-use enrollment challenge for `purpose` from the verified origin.
     ///
     /// Uses no human bearer token.
@@ -622,10 +896,20 @@ impl ManagementClient {
         approved: &ApprovedEnrollment,
         handle: &EnrollmentHandle,
     ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
-        self.finalize_enrollment_once_tracked(origin, metadata, key, approved, handle, None)
-            .await
+        self.finalize_enrollment_once_tracked(
+            origin,
+            metadata,
+            key,
+            approved,
+            handle,
+            &[],
+            None,
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_enrollment_once_tracked(
         &self,
         origin: &ManagementOrigin,
@@ -633,26 +917,31 @@ impl ManagementClient {
         key: &IdentityKey,
         approved: &ApprovedEnrollment,
         handle: &EnrollmentHandle,
+        selected_callers: &[EnrollmentCallerCandidate],
+        grant_request_id: Option<&str>,
         finalize_dispatched: Option<&AtomicBool>,
     ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
         let challenge = self
             .request_enrollment_challenge(origin, EnrollmentPurpose::Finalize, key)
             .await?;
         check_challenge_handle_not_reflected(&challenge, handle)?;
-        let consent_sig = build_final_consent_signature(
+        let consent_sig = build_final_consent_signature_with_callers(
             key,
             origin,
             &metadata.runewarp_control,
             &approved.enrollment_id,
             &approved.owner,
             &approved.installation_name,
+            selected_callers,
         )?;
-        let req_body = encode_finalize_request_body(
+        let req_body = encode_finalize_request_body_with_callers(
             &metadata.runewarp_control,
             key,
             approved,
             handle,
             &consent_sig,
+            selected_callers,
+            grant_request_id,
         )?;
         let proof = build_request_proof(
             key,
@@ -678,7 +967,7 @@ impl ManagementClient {
             .await
             .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
         match status {
-            StatusCode::OK | StatusCode::CREATED => parse_finalize_response(
+            StatusCode::OK | StatusCode::CREATED => parse_finalize_response_with_callers(
                 body.as_slice(),
                 origin,
                 &metadata.runewarp_control,
@@ -687,8 +976,13 @@ impl ManagementClient {
                 &approved.installation_name,
                 &key.endpoint_identity(),
                 handle,
+                selected_callers,
             ),
-            _ => Err(classify_enrollment_error(status, body.as_slice())),
+            _ => Err(classify_finalize_enrollment_error(
+                status,
+                body.as_slice(),
+                !selected_callers.is_empty(),
+            )),
         }
     }
 
@@ -709,6 +1003,40 @@ impl ManagementClient {
     where
         CancelFut: Future<Output = ()>,
     {
+        self.finalize_enrollment_with_callers_and_recovery(
+            origin,
+            metadata,
+            key,
+            approved,
+            handle,
+            &[],
+            None,
+            deadline,
+            options,
+            cancel,
+        )
+        .await
+    }
+
+    /// Finalizes an approved enrollment with optional explicitly selected existing callers,
+    /// preserving the original `grant_request_id` and private handle across recovery retries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_enrollment_with_callers_and_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        key: &IdentityKey,
+        approved: &ApprovedEnrollment,
+        handle: &EnrollmentHandle,
+        selected_callers: &[EnrollmentCallerCandidate],
+        grant_request_id: Option<&str>,
+        deadline: Instant,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<VerifiedEnrollmentResult, EnrollmentError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
         let dispatched = AtomicBool::new(false);
         finalize_enrollment_with_recovery_with(
             deadline,
@@ -721,6 +1049,8 @@ impl ManagementClient {
                     key,
                     approved,
                     handle,
+                    selected_callers,
+                    grant_request_id,
                     Some(&dispatched),
                 )
             },
@@ -1049,6 +1379,7 @@ pub enum ManagementClientError {
     TokenPoll(TokenPollError),
     Api(ManagementApiError),
     EndpointApi(EndpointApiError),
+    GrantApi(GrantApiError),
 }
 
 impl fmt::Display for ManagementClientError {
@@ -1091,6 +1422,7 @@ impl fmt::Display for ManagementClientError {
             Self::TokenPoll(error) => write!(formatter, "{error}"),
             Self::Api(error) => write!(formatter, "{error}"),
             Self::EndpointApi(error) => write!(formatter, "{error}"),
+            Self::GrantApi(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -1105,6 +1437,7 @@ impl std::error::Error for ManagementClientError {
             Self::TokenPoll(error) => Some(error),
             Self::Api(error) => Some(error),
             Self::EndpointApi(error) => Some(error),
+            Self::GrantApi(error) => Some(error),
             Self::Trust(_)
             | Self::ServerName(_)
             | Self::InvalidRequestUri(_)

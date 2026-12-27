@@ -145,11 +145,17 @@ enum TerminalLineOutcome {
     Eof,
 }
 
+#[cfg(unix)]
 fn ensure_interactive_stdin() -> Result<(), EnrollmentError> {
     if !io::stdin().is_terminal() {
         return Err(EnrollmentError::InteractiveTerminalRequired);
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_interactive_stdin() -> Result<(), EnrollmentError> {
+    Err(EnrollmentError::InteractiveTerminalRequired)
 }
 
 #[cfg(unix)]
@@ -171,7 +177,8 @@ fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
         let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
         match poll(&mut fds, Some(&zero)) {
             Ok(0) => {
-                let _ = tcflush(&stdin, QueueSelector::IFlush);
+                tcflush(&stdin, QueueSelector::IFlush)
+                    .map_err(|_| EnrollmentError::TerminalReadFailed)?;
                 return Ok(());
             }
             Ok(_) => {
@@ -190,10 +197,11 @@ fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
                 if revents.contains(PollFlags::HUP) {
                     return Err(EnrollmentError::ConfirmationDeclined);
                 }
-                if revents.contains(PollFlags::ERR | PollFlags::NVAL) {
+                if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
                     return Err(EnrollmentError::TerminalReadFailed);
                 }
-                let _ = tcflush(&stdin, QueueSelector::IFlush);
+                tcflush(&stdin, QueueSelector::IFlush)
+                    .map_err(|_| EnrollmentError::TerminalReadFailed)?;
                 return Ok(());
             }
             Err(Errno::INTR) => continue,
@@ -204,14 +212,15 @@ fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
 
 #[cfg(not(unix))]
 fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
-    ensure_interactive_stdin()
+    Err(EnrollmentError::InteractiveTerminalRequired)
 }
 
+#[cfg(unix)]
 fn finish_terminal_bytes(
     mut buf: Vec<u8>,
     eof: bool,
 ) -> Result<TerminalLineOutcome, EnrollmentError> {
-    if eof && buf.is_empty() {
+    if eof {
         return Ok(TerminalLineOutcome::Eof);
     }
     if buf.last() == Some(&b'\r') {
@@ -280,7 +289,7 @@ fn read_terminal_line_unix_blocking(
                     }
                 } else if revents.contains(PollFlags::HUP) {
                     return finish_terminal_bytes(buf, true);
-                } else if revents.contains(PollFlags::ERR | PollFlags::NVAL) {
+                } else if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
                     return Err(EnrollmentError::TerminalReadFailed);
                 }
             }
@@ -316,63 +325,13 @@ where
 
 #[cfg(not(unix))]
 async fn read_terminal_line<CancelFut>(
-    deadline: Option<Instant>,
-    cancel: &mut std::pin::Pin<&mut CancelFut>,
+    _deadline: Option<Instant>,
+    _cancel: &mut std::pin::Pin<&mut CancelFut>,
 ) -> Result<TerminalLineOutcome, EnrollmentError>
 where
     CancelFut: Future<Output = ()>,
 {
-    use std::io::Read as _;
-
-    let handle = tokio::task::spawn_blocking(|| {
-        let mut stdin = io::stdin().lock();
-        let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            match stdin.read(&mut byte) {
-                Ok(0) => return finish_terminal_bytes(buf, true),
-                Ok(_) => {
-                    if byte[0] == b'\n' {
-                        return finish_terminal_bytes(buf, false);
-                    }
-                    if buf.len() >= MAX_TERMINAL_LINE_BYTES {
-                        return Err(EnrollmentError::TerminalInputTooLong);
-                    }
-                    buf.push(byte[0]);
-                }
-                Err(_) => return Err(EnrollmentError::TerminalReadFailed),
-            }
-        }
-    });
-
-    match deadline {
-        Some(limit) => {
-            let now = Instant::now();
-            if now >= limit {
-                return Err(EnrollmentError::Expired);
-            }
-            let expiry = tokio::time::sleep(limit.saturating_duration_since(now));
-            tokio::select! {
-                biased;
-                _ = cancel.as_mut() => Err(EnrollmentError::Cancelled),
-                res = handle => match res {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(EnrollmentError::TerminalReadFailed),
-                },
-                _ = expiry => Err(EnrollmentError::Expired),
-            }
-        }
-        None => {
-            tokio::select! {
-                biased;
-                _ = cancel.as_mut() => Err(EnrollmentError::Cancelled),
-                res = handle => match res {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(EnrollmentError::TerminalReadFailed),
-                },
-            }
-        }
-    }
+    Err(EnrollmentError::InteractiveTerminalRequired)
 }
 
 fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
@@ -483,65 +442,66 @@ async fn run_enroll(
         .poll_enrollment_status(&origin, &key, &started, poll_options, &mut cancel)
         .await?;
 
-    if Instant::now() >= deadline {
-        return Err(EnrollmentError::Expired.into());
-    }
-    reject_pre_supplied_confirmation()?;
-
-    let mut confirm_block = String::new();
+    let mut approval_block = String::new();
     {
         use std::fmt::Write as _;
-        let _ = writeln!(confirm_block);
+        let _ = writeln!(approval_block);
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "Approval received. Verify these details before completing enrollment:"
         );
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "  Environment:            {}",
             metadata.issuer
         );
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "  Control:                {}",
             metadata.runewarp_control
         );
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "  Approving account:      {}",
             format_owner_account(&approved.owner)
         );
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "  Approving user:         {}",
             format_owner_user(&approved.owner)
         );
         if approved.installation_name != started.installation_name {
             let _ = writeln!(
-                confirm_block,
+                approval_block,
                 "  Installation name:      {} (edited remotely from {})",
                 approved.installation_name, started.installation_name
             );
         } else {
             let _ = writeln!(
-                confirm_block,
+                approval_block,
                 "  Installation name:      {}",
                 approved.installation_name
             );
         }
         let _ = writeln!(
-            confirm_block,
+            approval_block,
             "  User code:              {}",
             started.user_code
         );
-        let _ = writeln!(confirm_block, "  Comparison fingerprint: {comparison_fp}");
-        let _ = writeln!(confirm_block, "  Endpoint identity:      {identity}");
-        let _ = write!(
-            confirm_block,
-            "Confirm approving identity and complete enrollment? [y/N]: "
-        );
+        let _ = writeln!(approval_block, "  Comparison fingerprint: {comparison_fp}");
+        let _ = writeln!(approval_block, "  Endpoint identity:      {identity}");
     }
-    write_prompt(args.json, &confirm_block)?;
+    write_prompt(args.json, &approval_block)?;
+
+    if Instant::now() >= deadline {
+        return Err(EnrollmentError::Expired.into());
+    }
+    reject_pre_supplied_confirmation()?;
+
+    write_prompt(
+        args.json,
+        "Confirm approving identity and complete enrollment? [y/N]: ",
+    )?;
 
     let confirmation = read_terminal_line(Some(deadline), &mut cancel).await?;
     let confirmed = match confirmation {

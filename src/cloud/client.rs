@@ -321,6 +321,7 @@ impl ManagementClient {
                 RequestBody::Json(req_body),
                 None,
                 &[],
+                None,
             )
             .await
             .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
@@ -364,6 +365,7 @@ impl ManagementClient {
                 RequestBody::Json(req_body),
                 None,
                 &extra_headers,
+                None,
             )
             .await
             .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
@@ -406,6 +408,7 @@ impl ManagementClient {
                 RequestBody::Json(req_body),
                 None,
                 &extra_headers,
+                None,
             )
             .await
             .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
@@ -502,9 +505,6 @@ impl ManagementClient {
             Instant::now(),
         )?;
         let extra_headers = proof.to_header_pairs();
-        if let Some(flag) = finalize_dispatched {
-            flag.store(true, Ordering::SeqCst);
-        }
         let (status, body) = self
             .send_https_request_full(
                 origin,
@@ -513,6 +513,7 @@ impl ManagementClient {
                 RequestBody::Json(req_body),
                 None,
                 &extra_headers,
+                finalize_dispatched,
             )
             .await
             .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
@@ -600,10 +601,19 @@ impl ManagementClient {
             Some(bytes) => RequestBody::Form(bytes),
             None => RequestBody::Empty,
         };
-        self.send_https_request_full(origin, method, path_and_query, body, bearer_token, &[])
-            .await
+        self.send_https_request_full(
+            origin,
+            method,
+            path_and_query,
+            body,
+            bearer_token,
+            &[],
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_https_request_full(
         &self,
         origin: &ManagementOrigin,
@@ -612,6 +622,7 @@ impl ManagementClient {
         request_body: RequestBody,
         bearer_token: Option<&AccessToken>,
         extra_headers: &[(&'static str, String)],
+        on_before_send: Option<&AtomicBool>,
     ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
@@ -671,6 +682,9 @@ impl ManagementClient {
                     extra_headers,
                     true,
                 )?;
+                if let Some(flag) = on_before_send {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let response = sender
                     .send_request(request)
                     .await
@@ -692,6 +706,9 @@ impl ManagementClient {
                     extra_headers,
                     false,
                 )?;
+                if let Some(flag) = on_before_send {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let response = sender
                     .send_request(request)
                     .await

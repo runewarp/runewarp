@@ -254,6 +254,7 @@ pub enum EnrollmentError {
     EnrollmentMismatch(&'static str),
     UncertainReply,
     Cancelled,
+    CancelledUncertain,
     SigningFailed,
     Transport(Box<ManagementClientError>),
 }
@@ -355,6 +356,9 @@ impl fmt::Display for EnrollmentError {
                 "enrollment finalization received an uncertain reply and could not be verified; the server may have already completed enrollment",
             ),
             Self::Cancelled => formatter.write_str("enrollment cancelled"),
+            Self::CancelledUncertain => formatter.write_str(
+                "enrollment cancelled after finalization was dispatched; the server may have already completed enrollment",
+            ),
             Self::SigningFailed => {
                 formatter.write_str("failed to sign enrollment proof with the selected P-256 key")
             }
@@ -1284,7 +1288,13 @@ where
             let req_fut = attempt_once();
             tokio::select! {
                 biased;
-                _ = &mut cancel => return Err(EnrollmentError::Cancelled),
+                _ = &mut cancel => {
+                    return Err(if finalize_dispatched() {
+                        EnrollmentError::CancelledUncertain
+                    } else {
+                        EnrollmentError::Cancelled
+                    });
+                }
                 result = req_fut => result,
                 _ = expiry_fut => {
                     return Err(if finalize_dispatched() {
@@ -1317,7 +1327,13 @@ where
                 let sleep_fut = sleep(wait);
                 tokio::select! {
                     biased;
-                    _ = &mut cancel => return Err(EnrollmentError::Cancelled),
+                    _ = &mut cancel => {
+                        return Err(if finalize_dispatched() {
+                            EnrollmentError::CancelledUncertain
+                        } else {
+                            EnrollmentError::Cancelled
+                        });
+                    }
                     _ = sleep_fut => {}
                 }
             }

@@ -26,6 +26,7 @@ mod cli_enroll_fixture_tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use runewarp::IdentityKey;
+    use rustix::fs::{OFlags, fcntl_setfl};
     use rustix::io::{FdFlags, fcntl_setfd};
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -106,10 +107,12 @@ mod cli_enroll_fixture_tests {
             })
         }
 
-        fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> Arc<Self> {
+        fn spawn_reader<R: Read + Send + 'static>(
+            mut reader: R,
+        ) -> (Arc<Self>, std::thread::JoinHandle<()>) {
             let capture = Self::new();
             let clone = Arc::clone(&capture);
-            std::thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 let mut chunk = [0u8; 1024];
                 loop {
                     match reader.read(&mut chunk) {
@@ -123,7 +126,7 @@ mod cli_enroll_fixture_tests {
                     }
                 }
             });
-            capture
+            (capture, handle)
         }
 
         fn wait_for(&self, needle: &str, timeout: Duration) -> Result<(), String> {
@@ -158,6 +161,8 @@ mod cli_enroll_fixture_tests {
         master: Option<File>,
         stdout: Arc<StreamCapture>,
         stderr: Arc<StreamCapture>,
+        stdout_thread: Option<std::thread::JoinHandle<()>>,
+        stderr_thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl PtyProcess {
@@ -206,14 +211,16 @@ mod cli_enroll_fixture_tests {
             }
 
             let mut child = cmd.spawn()?;
-            let stdout = StreamCapture::spawn_reader(child.stdout.take().unwrap());
-            let stderr = StreamCapture::spawn_reader(child.stderr.take().unwrap());
+            let (stdout, stdout_thread) = StreamCapture::spawn_reader(child.stdout.take().unwrap());
+            let (stderr, stderr_thread) = StreamCapture::spawn_reader(child.stderr.take().unwrap());
 
             Ok(Self {
                 child,
                 master: Some(master_file),
                 stdout,
                 stderr,
+                stdout_thread: Some(stdout_thread),
+                stderr_thread: Some(stderr_thread),
             })
         }
 
@@ -261,8 +268,12 @@ mod cli_enroll_fixture_tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            // Let reader threads drain remaining buffered output after exit.
-            std::thread::sleep(Duration::from_millis(25));
+            if let Some(handle) = self.stdout_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
             Ok((status, self.stdout.snapshot(), self.stderr.snapshot()))
         }
     }
@@ -353,6 +364,7 @@ mod cli_enroll_fixture_tests {
         reflect_handle_in_challenge: Option<(String, ChallengeReflection)>,
         discovery_delay: Option<Duration>,
         start_delay: Option<Duration>,
+        stall_tls_after_finalize_challenge: Option<Duration>,
     }
 
     impl FixtureConfig {
@@ -389,6 +401,7 @@ mod cli_enroll_fixture_tests {
                 reflect_handle_in_challenge: None,
                 discovery_delay: None,
                 start_delay: None,
+                stall_tls_after_finalize_challenge: None,
             }
         }
     }
@@ -413,6 +426,7 @@ mod cli_enroll_fixture_tests {
         requests: Vec<RecordedRequest>,
         verified_proof_count: usize,
         verified_consent_count: usize,
+        finalize_challenge_issued: bool,
     }
 
     struct EnrollmentFixtureServer {
@@ -472,6 +486,7 @@ mod cli_enroll_fixture_tests {
                 requests: Vec::new(),
                 verified_proof_count: 0,
                 verified_consent_count: 0,
+                finalize_challenge_issued: false,
             }));
             let state_clone = Arc::clone(&state);
 
@@ -483,6 +498,17 @@ mod cli_enroll_fixture_tests {
                     let acceptor = acceptor.clone();
                     let state = Arc::clone(&state_clone);
                     tokio::spawn(async move {
+                        let tls_stall = {
+                            let st = state.lock().unwrap();
+                            if st.finalize_challenge_issued {
+                                st.config.stall_tls_after_finalize_challenge
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(delay) = tls_stall {
+                            tokio::time::sleep(delay).await;
+                        }
                         let Ok(tls) = acceptor.accept(stream).await else {
                             return;
                         };
@@ -824,6 +850,9 @@ mod cli_enroll_fixture_tests {
                                 nonce = SECRET_ENROLLMENT_HANDLE.to_owned();
                             }
                         }
+                    }
+                    if purpose == "enrollment.finalize" {
+                        st.finalize_challenge_issued = true;
                     }
                     let ttl = st.config.challenge_ttl_secs;
                     st.challenges.insert(
@@ -1498,6 +1527,174 @@ mod cli_enroll_fixture_tests {
             "type-ahead during polling must send zero finalize requests"
         );
 
+        // Case 4: Blocked stdout pipe during approval display + `y\n` typed while blocked must
+        // still be rejected after approval details flush and before confirmation prompt.
+        let blocked_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([
+                ScriptedPollReply::Delayed(Duration::from_millis(150)),
+                ScriptedPollReply::Approved {
+                    installation_name: None,
+                    owner: cfg.default_owner.clone(),
+                },
+            ]);
+            cfg
+        })
+        .await?;
+        let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        fcntl_setfd(&master_fd, FdFlags::CLOEXEC)?;
+        grantpt(&master_fd)?;
+        unlockpt(&master_fd)?;
+        let slave_path = ptsname(&master_fd, Vec::new())?;
+        let slave_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(slave_path.to_str()?)?;
+        if let Ok(mut termios) = tcgetattr(slave_file.as_fd()) {
+            termios.local_modes.remove(LocalModes::ECHO);
+            let _ = tcsetattr(slave_file.as_fd(), OptionalActions::Now, &termios);
+        }
+        let mut master_file = File::from(master_fd);
+
+        let (mut pipe_reader, mut pipe_writer) = std::io::pipe()?;
+        let child_stdout_writer = pipe_writer.try_clone()?;
+        let bin = assert_cmd::cargo::cargo_bin("runewarp");
+        let mut cmd = StdCommand::new(bin);
+        cmd.current_dir(tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("HOME", tempdir.path())
+            .env_remove("RUNEWARP_CLOUD")
+            .env_remove("RUNEWARP_CONTROL")
+            .env_remove("RUNEWARP_IDENTITY_KEY")
+            .env("RUNEWARP_TEST_CLOUD_CA_FILE", &blocked_server.ca_path)
+            .env(
+                "RUNEWARP_TEST_CLOUD_CONNECT_ADDR",
+                blocked_server.addr.to_string(),
+            )
+            .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "10")
+            .stdin(Stdio::from(slave_file))
+            .stdout(Stdio::from(child_stdout_writer))
+            .stderr(Stdio::piped())
+            .args([
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", blocked_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-blocked-out",
+            ]);
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let (stderr_cap, stderr_thread) = StreamCapture::spawn_reader(child.stderr.take().unwrap());
+
+        // Read initial prompt up to "Waiting for approval" without blocking forever if child exits,
+        // then fill the stdout pipe completely so the child blocks while writing approval details.
+        fcntl_setfl(&pipe_reader, OFlags::NONBLOCK)?;
+        let mut initial_out = String::new();
+        let mut buf = [0u8; 256];
+        let wait_init_deadline = Instant::now() + Duration::from_secs(5);
+        while !initial_out.contains("Waiting for approval") {
+            assert!(
+                Instant::now() < wait_init_deadline,
+                "initial prompt never arrived; stdout={initial_out:?} stderr={:?}",
+                stderr_cap.snapshot()
+            );
+            match pipe_reader.read(&mut buf) {
+                Ok(0) => {
+                    return Err(format!(
+                        "stdout closed before initial prompt; stderr={:?}",
+                        stderr_cap.snapshot()
+                    )
+                    .into());
+                }
+                Ok(n) => initial_out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        fcntl_setfl(&pipe_reader, OFlags::empty())?;
+
+        fcntl_setfl(&pipe_writer, OFlags::NONBLOCK)?;
+        let filler_big = [b' '; 4096];
+        loop {
+            match pipe_writer.write(&filler_big) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let filler_one = [b' '; 1];
+        loop {
+            match pipe_writer.write(&filler_one) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        fcntl_setfl(&pipe_writer, OFlags::empty())?;
+        drop(pipe_writer);
+
+        // Wait until the server delivers approval so the child blocks writing approval details.
+        let wait_approved = Instant::now() + Duration::from_secs(5);
+        while blocked_server
+            .state
+            .lock()
+            .unwrap()
+            .enrollment
+            .as_ref()
+            .and_then(|e| e.approved_owner.as_ref())
+            .is_none()
+        {
+            assert!(Instant::now() < wait_approved, "approval never delivered");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Send `y\n` while stdout is blocked writing approval details, then drain stdout.
+        master_file.write_all(b"y\n")?;
+        master_file.flush()?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let drain_thread = std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = pipe_reader.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let wait_exit = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            assert!(Instant::now() < wait_exit, "blocked-output child timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let _ = drain_thread.join();
+        let _ = stderr_thread.join();
+        let blocked_stderr = stderr_cap.snapshot();
+        assert!(!status.success());
+        assert!(blocked_stderr.contains("pre-supplied"), "{blocked_stderr}");
+        assert!(
+            !blocked_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "input entered during blocked approval output must send zero finalize requests"
+        );
+
         Ok(())
     }
 
@@ -1535,6 +1732,41 @@ mod cli_enroll_fixture_tests {
         assert!(
             eof_server.state.lock().unwrap().requests.is_empty(),
             "EOF at name prompt must make zero network requests"
+        );
+
+        // Case 1b: Partial name followed by Ctrl-D / EOF without newline must NOT start enrollment.
+        let partial_name_server = EnrollmentFixtureServer::start(host, |port| {
+            FixtureConfig::valid_for(host, control_host, port)
+        })
+        .await?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &partial_name_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", partial_name_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout("Installation name [", Duration::from_secs(5))?;
+        // Send partial text + Ctrl-D twice (flushes partial text, then EOF) and close PTY.
+        proc.write_tty("partial-edge\x04\x04")?;
+        proc.close_tty();
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("terminal input closed"), "{stderr}");
+        assert!(
+            partial_name_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .is_empty(),
+            "partial name followed by EOF must make zero network requests"
         );
 
         // Case 2: Explicit blank line (`\n`) chooses default hostname and succeeds after confirm.
@@ -1723,6 +1955,57 @@ mod cli_enroll_fixture_tests {
                 "must send zero finalize requests"
             );
         }
+
+        // Partial affirmative input ("y" + Ctrl-D / EOF without newline) must never confirm.
+        let partial_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &partial_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", partial_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-partial-confirm",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\x04\x04")?;
+        proc.close_tty();
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(
+            stderr.contains("not confirmed on the originating terminal"),
+            "{stderr}"
+        );
+        assert!(
+            !partial_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "partial `y` followed by EOF without newline must send zero finalize requests"
+        );
+
         Ok(())
     }
 
@@ -2772,6 +3055,215 @@ mod cli_enroll_fixture_tests {
         assert!(
             matches!(err, runewarp::cloud::EnrollmentError::UncertainReply),
             "expected UncertainReply when retry backoff exceeds deadline after 503, got {err:?}"
+        );
+
+        // Case 4: Connection stalls during TLS handshake after finalize challenge acquisition
+        // until deadline expires -> Expired (no finalize HTTP request was dispatched).
+        let tls_stall_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg.stall_tls_after_finalize_challenge = Some(Duration::from_millis(600));
+            cfg
+        })
+        .await?;
+        let origin = runewarp::cloud::ManagementOrigin::parse(&format!(
+            "{host}:{}",
+            tls_stall_server.port()
+        ))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(tls_stall_server.ca_path.clone()),
+                connect_addr: Some(tls_stall_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client
+            .start_enrollment(&origin, &key, "edge-tls-stall")
+            .await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() + Duration::from_millis(200),
+                poll_options,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, runewarp::cloud::EnrollmentError::Expired),
+            "expected Expired when TLS handshake stalled before finalize HTTP dispatch, got {err:?}"
+        );
+        assert!(
+            !tls_stall_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "no finalize HTTP request should have reached the server"
+        );
+
+        // Case 5a: Cancellation while a dispatched finalize request is stalled after server commit
+        // preserves uncertainty (`CancelledUncertain`).
+        let cancel_stall_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg.finalize_replies = VecDeque::from([ScriptedFinalizeReply::StallAfterCommit(
+                Duration::from_secs(5),
+            )]);
+            cfg
+        })
+        .await?;
+        let origin = runewarp::cloud::ManagementOrigin::parse(&format!(
+            "{host}:{}",
+            cancel_stall_server.port()
+        ))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(cancel_stall_server.ca_path.clone()),
+                connect_addr: Some(cancel_stall_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client
+            .start_enrollment(&origin, &key, "edge-cancel-stall")
+            .await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_ref = Arc::clone(&cancel_stall_server.state);
+        tokio::spawn(async move {
+            while state_ref
+                .lock()
+                .unwrap()
+                .enrollment
+                .as_ref()
+                .and_then(|e| e.committed_installation_id.as_ref())
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = cancel_tx.send(());
+        });
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() + Duration::from_secs(10),
+                poll_options,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, runewarp::cloud::EnrollmentError::CancelledUncertain),
+            "expected CancelledUncertain when cancelled during committed finalize stall, got {err:?}"
+        );
+
+        // Case 5b: Cancellation during retry backoff after a 503 following commit also preserves
+        // uncertainty (`CancelledUncertain`).
+        let cancel_backoff_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg.finalize_replies = VecDeque::from([ScriptedFinalizeReply::UncertainHttp503]);
+            cfg
+        })
+        .await?;
+        let origin = runewarp::cloud::ManagementOrigin::parse(&format!(
+            "{host}:{}",
+            cancel_backoff_server.port()
+        ))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(cancel_backoff_server.ca_path.clone()),
+                connect_addr: Some(cancel_backoff_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client
+            .start_enrollment(&origin, &key, "edge-cancel-backoff")
+            .await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_ref = Arc::clone(&cancel_backoff_server.state);
+        tokio::spawn(async move {
+            while state_ref
+                .lock()
+                .unwrap()
+                .enrollment
+                .as_ref()
+                .and_then(|e| e.committed_installation_id.as_ref())
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = cancel_tx.send(());
+        });
+        let long_backoff = runewarp::cloud::DevicePollOptions {
+            second_unit: Duration::from_secs(5),
+        };
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() + Duration::from_secs(20),
+                long_backoff,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, runewarp::cloud::EnrollmentError::CancelledUncertain),
+            "expected CancelledUncertain when cancelled during retry backoff after 503, got {err:?}"
         );
 
         Ok(())

@@ -43,7 +43,9 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
         ManagementOrigin::resolve_os(args.cloud.as_deref(), env::var_os(RUNEWARP_CLOUD_ENV))?;
     match args.command {
         CloudSubcommand::Login(login_args) => run_login(config_path, origin, login_args).await,
-        CloudSubcommand::Enroll(enroll_args) => run_enroll(config_path, origin, enroll_args).await,
+        CloudSubcommand::Enroll(enroll_args) => {
+            run_enroll(config_path, origin, enroll_args, None).await
+        }
         CloudSubcommand::Status(opts) => run_status(origin, explicit_cloud, opts).await,
         CloudSubcommand::Account(account) => match account.command {
             CloudAccountSubcommand::Show(opts) => {
@@ -135,7 +137,14 @@ async fn run_login(
             name: args.name,
             json: false,
         };
-        if let Err(error) = run_enroll(config_path, origin.clone(), enroll_args).await {
+        if let Err(error) = run_enroll(
+            config_path,
+            origin.clone(),
+            enroll_args,
+            Some(&session.access_token),
+        )
+        .await
+        {
             return Err(format!(
                 "signed in to {} (login session preserved), but enrollment failed: {error}",
                 origin.authority()
@@ -371,10 +380,31 @@ fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn check_enrollment_token_not_reflected(
+    values: &[Option<&str>],
+    active_login_token: Option<&runewarp::cloud::AccessToken>,
+) -> Result<(), EnrollmentError> {
+    let Some(token) = active_login_token else {
+        return Ok(());
+    };
+    let secret = token.expose_secret();
+    if secret.is_empty() {
+        return Ok(());
+    }
+    for value in values.iter().flatten() {
+        if value.contains(secret) {
+            return Err(EnrollmentError::SecretReflected("active_session_token"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn run_enroll(
     config_path: Option<PathBuf>,
     origin: ManagementOrigin,
     args: CloudEnrollArgs,
+    active_login_token: Option<&runewarp::cloud::AccessToken>,
 ) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
     let key_path =
@@ -501,6 +531,31 @@ async fn run_enroll(
     let (approved, deadline) = client
         .poll_enrollment_status(&origin, &key, &started, poll_options, &mut cancel)
         .await?;
+
+    // Under `login --enroll`, ensure the server never reflects the newly issued login bearer token
+    // in approval details or offered existing callers (the token is never sent to enrollment APIs).
+    check_enrollment_token_not_reflected(
+        &[
+            Some(approved.enrollment_id.as_str()),
+            Some(approved.installation_name.as_str()),
+            Some(approved.owner.account_id.as_str()),
+            approved.owner.account_name.as_deref(),
+            Some(approved.owner.user_id.as_str()),
+            approved.owner.user_email.as_deref(),
+            approved.owner.user_name.as_deref(),
+        ],
+        active_login_token,
+    )?;
+    for candidate in &approved.available_callers {
+        check_enrollment_token_not_reflected(
+            &[
+                Some(candidate.id.as_str()),
+                Some(candidate.name.as_str()),
+                Some(candidate.endpoint_identity.as_str()),
+            ],
+            active_login_token,
+        )?;
+    }
 
     let mut approval_block = String::new();
     {
@@ -705,6 +760,26 @@ async fn run_enroll(
         )
         .await?;
 
+    check_enrollment_token_not_reflected(
+        &[
+            Some(verified.installation_id.as_str()),
+            Some(verified.installation_name.as_str()),
+            verified.enrolled_at.as_deref(),
+        ],
+        active_login_token,
+    )?;
+    for granted in &verified.initial_caller_grants {
+        check_enrollment_token_not_reflected(
+            &[
+                Some(granted.grant_id.as_str()),
+                Some(granted.caller_endpoint_id.as_str()),
+                Some(granted.caller_name.as_str()),
+                Some(granted.caller_identity.as_str()),
+            ],
+            active_login_token,
+        )?;
+    }
+
     let binding = InstallationBinding::from_verified(&verified)?;
     let binding_path = installation_store
         .save_if_unchanged_with_cancel(None, &binding, &mut cancel)
@@ -787,6 +862,7 @@ async fn run_enroll(
     config_path: Option<PathBuf>,
     _origin: ManagementOrigin,
     args: CloudEnrollArgs,
+    _active_login_token: Option<&runewarp::cloud::AccessToken>,
 ) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
     let key_path =
@@ -2283,8 +2359,11 @@ async fn run_grant_create(
     }
     writeln!(
         stdout,
-        "  Note:        Reverse access ({} -> {}) is NOT granted.",
-        created.grant.host.name, created.grant.caller.name
+        "  Note:        This grant allows only {} -> {} and does not grant or infer reverse access ({} -> {}).",
+        created.grant.caller.name,
+        created.grant.host.name,
+        created.grant.host.name,
+        created.grant.caller.name
     )?;
     writeln!(stdout, "  Note:        {WILDCARD_SERVICE_WARNING}")?;
     Ok(())
@@ -2470,14 +2549,16 @@ async fn run_grant_revoke(
     if rechecked.id != fetched.id
         || rechecked.version != fetched.version
         || rechecked.caller.id != fetched.caller.id
+        || rechecked.caller.name != fetched.caller.name
         || rechecked.caller.version != fetched.caller.version
         || rechecked.caller.endpoint_identity != fetched.caller.endpoint_identity
         || rechecked.host.id != fetched.host.id
+        || rechecked.host.name != fetched.host.name
         || rechecked.host.version != fetched.host.version
         || rechecked.host.endpoint_identity != fetched.host.endpoint_identity
     {
         return Err(
-            "Caller grant revocation aborted: grant changed while confirming (ID, version, or Endpoint identities no longer match); inspect the grant before retrying"
+            "Caller grant revocation aborted: grant changed while confirming (ID, version, names, or Endpoint identities no longer match); inspect the grant before retrying"
                 .into(),
         );
     }

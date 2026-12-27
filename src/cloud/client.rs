@@ -36,7 +36,8 @@ use super::enrollment::{
     EnrollmentError, EnrollmentHandle, EnrollmentPollStatus, EnrollmentPurpose,
     EnrollmentStartResponse, MAX_FINALIZE_RECOVERY_ATTEMPTS, VerifiedEnrollmentResult,
     build_final_consent_signature_with_callers, build_request_proof,
-    check_challenge_handle_not_reflected, classify_enrollment_error, encode_challenge_request_body,
+    check_challenge_handle_not_reflected, classify_enrollment_error,
+    classify_finalize_enrollment_error, encode_challenge_request_body,
     encode_finalize_request_body_with_callers, encode_start_request_body,
     encode_status_request_body, finalize_enrollment_with_recovery_with, parse_challenge_response,
     parse_finalize_response_with_callers, parse_poll_response, parse_start_response,
@@ -501,8 +502,22 @@ impl ManagementClient {
             .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
             .await?;
         match status {
-            StatusCode::OK => parse_grants_list_response_checked(body.as_slice(), Some(token))
-                .map_err(ManagementClientError::GrantApi),
+            StatusCode::OK => {
+                let grants = parse_grants_list_response_checked(body.as_slice(), Some(token))
+                    .map_err(ManagementClientError::GrantApi)?;
+                for grant in &grants {
+                    if caller_endpoint_id.is_some_and(|expected| grant.caller.id != expected)
+                        || host_endpoint_id.is_some_and(|expected| grant.host.id != expected)
+                    {
+                        return Err(ManagementClientError::GrantApi(
+                            GrantApiError::InvalidGrantResponse(
+                                "returned grant does not match requested caller/host filter",
+                            ),
+                        ));
+                    }
+                }
+                Ok(grants)
+            }
             StatusCode::BAD_REQUEST
             | StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
@@ -963,7 +978,11 @@ impl ManagementClient {
                 handle,
                 selected_callers,
             ),
-            _ => Err(classify_enrollment_error(status, body.as_slice())),
+            _ => Err(classify_finalize_enrollment_error(
+                status,
+                body.as_slice(),
+                !selected_callers.is_empty(),
+            )),
         }
     }
 

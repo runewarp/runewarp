@@ -14,6 +14,8 @@ mod cli_grant_fixture_tests {
     use std::time::{Duration, Instant};
 
     use assert_cmd::Command;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    use base64::Engine as _;
     use bytes::Bytes;
     use http::{Request, Response, StatusCode, header};
     use http_body_util::{BodyExt as _, Full};
@@ -154,10 +156,20 @@ mod cli_grant_fixture_tests {
         deny_pair: Option<(String, String)>,
         /// Reflect secret token in `GET /v1/grants` response when true.
         reflect_secret_in_list: bool,
+        /// Ignore caller/host query filters on `GET /v1/grants` when true (tests client-side filter enforcement).
+        ignore_list_filters: bool,
+        /// Fail next `POST /v1/grants` with 403 after `fail_create_with_503` finishes.
+        fail_create_with_403_after_503: bool,
+        /// Return malformed 201 JSON on `POST /v1/grants` when true.
+        malformed_create_201: bool,
         /// Optional enrollment available callers offered in `POST /v1/enrollments/status`.
         enroll_available_callers: Vec<FixtureEndpoint>,
         /// When true, `POST /v1/enrollments/finalize` with selected callers fails with 409 stale.
         enroll_stale_callers: bool,
+        /// Number of `POST /v1/enrollments/finalize` calls to fail with 503 before succeeding.
+        fail_enroll_finalize_with_503: usize,
+        /// Count of cryptographically verified consent signatures with selected callers.
+        verified_caller_consent_count: usize,
         /// Counter for enrollment challenge IDs.
         challenge_seq: u64,
         /// Active enrollment state.
@@ -219,8 +231,13 @@ mod cli_grant_fixture_tests {
                 regrant_enforcement: "pending".to_owned(),
                 deny_pair: None,
                 reflect_secret_in_list: false,
+                ignore_list_filters: false,
+                fail_create_with_403_after_503: false,
+                malformed_create_201: false,
                 enroll_available_callers: Vec::new(),
                 enroll_stale_callers: false,
+                fail_enroll_finalize_with_503: 0,
+                verified_caller_consent_count: 0,
                 challenge_seq: 1,
                 enroll_id: "enr_grant_01".to_owned(),
                 enroll_handle: "rw_enr_handle_secret_998877".to_owned(),
@@ -483,11 +500,77 @@ mod cli_grant_fixture_tests {
         }
 
         if method == "POST" && path == "/v1/enrollments/finalize" {
+            if guard.fail_enroll_finalize_with_503 > 0 {
+                guard.fail_enroll_finalize_with_503 -= 1;
+                return Ok(json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": "temporarily_unavailable" }),
+                ));
+            }
             let parsed: Value = serde_json::from_str(&body_text).unwrap_or_default();
             let selected = parsed["selected_callers"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+
+            // Independently verify the P-256 consent_signature covers selected callers when present.
+            let control = guard.control_addr();
+            let origin = guard.origin_https();
+            let spki_b64 = parsed["public_key_spki_b64"].as_str().unwrap_or_default();
+            let consent_sig_b64 = parsed["consent_signature"].as_str().unwrap_or_default();
+            let mut canonical_consent = format!(
+                "runewarp-enrollment-consent-v1\norigin={origin}\ncontrol={control}\nenrollment_id={}\nowner_account_id=acct_01\nowner_user_id=usr_01\ninstallation_name={}:{}\nendpoint_identity={}\npublic_key_spki_b64={spki_b64}\n",
+                guard.enroll_id,
+                guard.enroll_name.len(),
+                guard.enroll_name,
+                guard.enroll_identity,
+            );
+            if !selected.is_empty() {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    canonical_consent,
+                    "selected_caller_count={}",
+                    selected.len()
+                );
+                for item in &selected {
+                    let _ = writeln!(
+                        canonical_consent,
+                        "selected_caller={}:{}:{}",
+                        item["endpoint_id"].as_str().unwrap_or_default(),
+                        item["expected_version"].as_u64().unwrap_or(0),
+                        item["expected_endpoint_identity"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+            let spki_der = base64::engine::general_purpose::STANDARD
+                .decode(spki_b64)
+                .unwrap_or_default();
+            let consent_sig = base64::engine::general_purpose::STANDARD
+                .decode(consent_sig_b64)
+                .unwrap_or_default();
+            if spki_der.len() < 65 {
+                return Ok(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "invalid_consent" }),
+                ));
+            }
+            let pub_point = &spki_der[spki_der.len() - 65..];
+            let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pub_point);
+            if verifier
+                .verify(canonical_consent.as_bytes(), &consent_sig)
+                .is_err()
+            {
+                return Ok(json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": "invalid_consent" }),
+                ));
+            }
+            if !selected.is_empty() {
+                guard.verified_caller_consent_count += 1;
+            }
+
             if !selected.is_empty() && guard.enroll_stale_callers {
                 return Ok(json_response(
                     StatusCode::CONFLICT,
@@ -597,8 +680,12 @@ mod cli_grant_fixture_tests {
                 .grants
                 .iter()
                 .filter(|g| {
-                    filter_caller.as_deref().is_none_or(|c| g.caller.id == c)
-                        && filter_host.as_deref().is_none_or(|h| g.host.id == h)
+                    if guard.ignore_list_filters {
+                        true
+                    } else {
+                        filter_caller.as_deref().is_none_or(|c| g.caller.id == c)
+                            && filter_host.as_deref().is_none_or(|h| g.host.id == h)
+                    }
                 })
                 .map(FixtureGrant::to_json)
                 .collect();
@@ -612,6 +699,21 @@ mod cli_grant_fixture_tests {
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({ "error": "temporarily_unavailable" }),
                 ));
+            }
+            if guard.fail_create_with_403_after_503 {
+                guard.fail_create_with_403_after_503 = false;
+                return Ok(json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "access_denied" }),
+                ));
+            }
+            if guard.malformed_create_201 {
+                guard.malformed_create_201 = false;
+                return Ok(Response::builder()
+                    .status(StatusCode::CREATED)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from("{not-valid-json")))
+                    .unwrap());
             }
             let parsed: Value = serde_json::from_str(&body_text).unwrap_or_default();
             let req_id = parsed["request_id"].as_str().unwrap_or_default().to_owned();
@@ -1141,6 +1243,29 @@ mod cli_grant_fixture_tests {
             );
         }
 
+        // 5b. If server ignores query filters and returns reverse grant A -> B for --caller B --host A, fail closed!
+        server.state.lock().unwrap().ignore_list_filters = true;
+        let bad_filter_out = env
+            .cli_cmd(&server, origin_arg)
+            .args([
+                "grant",
+                "list",
+                "--caller",
+                "inst_home_old",
+                "--host",
+                "inst_laptop",
+                "--json",
+            ])
+            .output()?;
+        assert!(!bad_filter_out.status.success());
+        assert!(bad_filter_out.stdout.is_empty());
+        let bad_filter_err = String::from_utf8(bad_filter_out.stderr)?;
+        assert!(
+            bad_filter_err.contains("does not match requested caller/host filter"),
+            "{bad_filter_err}"
+        );
+        server.state.lock().unwrap().ignore_list_filters = false;
+
         // 6. Denied reverse grant create exits non-zero, keeps stdout empty, and never creates reverse grant.
         let mut deny_rev = PtyChild::spawn(
             &env,
@@ -1206,12 +1331,58 @@ mod cli_grant_fixture_tests {
         assert!(refl_err.contains("reflected"), "{refl_err}");
         server.state.lock().unwrap().reflect_secret_in_list = false;
 
-        // 9. Revoke directional grant with interactive confirmation and pending enforcement reporting.
-        let mut revoke = PtyChild::spawn(
+        // 8b. Name-only change during revoke confirmation aborts at pre-commit recheck before POST /revoke.
+        let mut revoke_name_drift = PtyChild::spawn(
             &env,
             &server,
             origin_arg,
             &["grant", "revoke", &grant_id, "--json"],
+            None,
+        )?;
+        revoke_name_drift.stderr.wait_for(
+            "Confirm revoking directional Caller grant",
+            Duration::from_secs(5),
+        )?;
+        {
+            let mut guard = server.state.lock().unwrap();
+            guard
+                .grants
+                .iter_mut()
+                .find(|g| g.id == grant_id)
+                .unwrap()
+                .host
+                .name = "home-renamed".to_owned();
+        }
+        revoke_name_drift.write_line("y")?;
+        let (status, stdout, stderr) = revoke_name_drift.wait()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("changed while confirming"), "{stderr}");
+        {
+            let guard = server.state.lock().unwrap();
+            assert!(
+                !guard
+                    .requests
+                    .iter()
+                    .any(|r| r.method == "POST" && r.path.ends_with("/revoke")),
+                "name-only change during revoke confirmation must abort before POST /revoke"
+            );
+        }
+
+        // 9. Revoke directional grant with interactive confirmation, uncertain 503 recovery preserving request_id, and pending enforcement reporting.
+        server.state.lock().unwrap().fail_revoke_with_503 = 1;
+        let mut revoke = PtyChild::spawn(
+            &env,
+            &server,
+            origin_arg,
+            &[
+                "grant",
+                "revoke",
+                &grant_id,
+                "--request-id",
+                "req_revoke_keep_01",
+                "--json",
+            ],
             None,
         )?;
         revoke.stderr.wait_for(
@@ -1222,8 +1393,34 @@ mod cli_grant_fixture_tests {
         let (status, stdout, stderr) = revoke.wait()?;
         assert!(status.success(), "stderr: {stderr}");
         let rev_val: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(rev_val["request_id"], "req_revoke_keep_01");
         assert_eq!(rev_val["grant"]["lifecycle"], "revoked");
         assert_eq!(rev_val["grant"]["enforcement"], "pending");
+        {
+            let guard = server.state.lock().unwrap();
+            let revoke_posts: Vec<&RecordedRequest> = guard
+                .requests
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == format!("/v1/grants/{grant_id}/revoke"))
+                .collect();
+            assert_eq!(
+                revoke_posts.len(),
+                2,
+                "expected 1 failed 503 + 1 recovered revoke POST"
+            );
+            for req in revoke_posts {
+                assert_eq!(req.idempotency_key.as_deref(), Some("req_revoke_keep_01"));
+                let body: Value = serde_json::from_str(&req.body)?;
+                assert_eq!(body["request_id"], "req_revoke_keep_01");
+                assert_eq!(body["expected_version"], 1);
+                assert_eq!(body["expected_caller_endpoint_id"], "inst_laptop");
+                assert_eq!(body["expected_caller_version"], 2);
+                assert_eq!(body["expected_caller_identity"], KEY_LAPTOP);
+                assert_eq!(body["expected_host_endpoint_id"], "inst_home_old");
+                assert_eq!(body["expected_host_version"], 2);
+                assert_eq!(body["expected_host_identity"], KEY_HOME_OLD);
+            }
+        }
 
         // Never touches local config.toml or identity.key.
         assert!(!env.config_dir.join("runewarp").join("config.toml").exists());
@@ -1377,6 +1574,73 @@ mod cli_grant_fixture_tests {
             "{stderr}"
         );
 
+        // 5. 503 followed by 403 Forbidden after dispatch still preserves uncertainty and original request_id.
+        {
+            let mut guard = server.state.lock().unwrap();
+            guard.fail_create_with_503 = 1;
+            guard.fail_create_with_403_after_503 = true;
+        }
+        let mut uncertain_403 = PtyChild::spawn(
+            &env,
+            &server,
+            origin_arg,
+            &[
+                "grant",
+                "create",
+                "--caller",
+                "inst_laptop",
+                "--host",
+                "inst_home_new",
+                "--request-id",
+                "req_503_then_403",
+                "--json",
+            ],
+            None,
+        )?;
+        uncertain_403
+            .stderr
+            .wait_for("Confirm directional Caller grant", Duration::from_secs(5))?;
+        uncertain_403.write_line("y")?;
+        let (status, stdout, stderr) = uncertain_403.wait()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("--request-id req_503_then_403"), "{stderr}");
+
+        // 6. Dispatched POST returning malformed 201 JSON preserves uncertainty and original request_id.
+        {
+            let mut guard = server.state.lock().unwrap();
+            guard.fail_create_with_503 = 0;
+            guard.malformed_create_201 = true;
+        }
+        let mut malformed_201 = PtyChild::spawn(
+            &env,
+            &server,
+            origin_arg,
+            &[
+                "grant",
+                "create",
+                "--caller",
+                "inst_laptop",
+                "--host",
+                "inst_home_new",
+                "--request-id",
+                "req_malformed_201",
+                "--json",
+            ],
+            None,
+        )?;
+        malformed_201
+            .stderr
+            .wait_for("Confirm directional Caller grant", Duration::from_secs(5))?;
+        malformed_201.write_line("y")?;
+        let (status, stdout, stderr) = malformed_201.wait()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(
+            stderr.contains("--request-id req_malformed_201"),
+            "{stderr}"
+        );
+
         Ok(())
     }
 
@@ -1451,8 +1715,10 @@ mod cli_grant_fixture_tests {
             );
         }
 
-        // Case 2: Select caller 1 with separate consent -> granted, no human credentials sent.
+        // Case 2: Select caller 1 with separate consent + uncertain 503 finalize recovery ->
+        // verifies P-256 consent signature over selected callers AND stable grant_request_id across retries!
         {
+            server.state.lock().unwrap().fail_enroll_finalize_with_503 = 1;
             let env = CleanMachineEnv::new_signed_out()?;
             let key_path = env.create_identity_key()?;
             let mut enroll = PtyChild::spawn(
@@ -1500,6 +1766,23 @@ mod cli_grant_fixture_tests {
             assert_eq!(grants[0]["enforcement"], "pending");
             assert!(env.installation_store().load()?.is_some());
             assert!(env.session_store().load(&origin)?.is_none());
+
+            let guard = server.state.lock().unwrap();
+            assert_eq!(guard.verified_caller_consent_count, 1);
+            let finalize_reqs: Vec<&RecordedRequest> = guard
+                .requests
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/v1/enrollments/finalize")
+                .collect();
+            let last_two = &finalize_reqs[finalize_reqs.len() - 2..];
+            let body0: Value = serde_json::from_str(&last_two[0].body)?;
+            let body1: Value = serde_json::from_str(&last_two[1].body)?;
+            assert!(
+                body0["grant_request_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert_eq!(body0["grant_request_id"], body1["grant_request_id"]);
         }
 
         // Case 3: Stale selection is rejected as a whole -> non-zero exit, NO binding.json saved.
@@ -1587,6 +1870,44 @@ mod cli_grant_fixture_tests {
                 env.session_store().load(&origin)?.is_some(),
                 "management login session must be preserved on declined enrollment"
             );
+        }
+
+        // Case 5: `cloud login --enroll` when server reflects the newly issued login bearer token
+        // in an offered caller name -> fails closed, keeps token off stdout AND stderr, preserves login!
+        {
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.enroll_available_callers[0].name = format!("laptop {SECRET_ACCESS_TOKEN}");
+            }
+            let env = CleanMachineEnv::new_signed_out()?;
+            let key_path = env.create_identity_key()?;
+            let login_enroll = PtyChild::spawn(
+                &env,
+                &server,
+                origin_arg,
+                &[
+                    "login",
+                    "--enroll",
+                    "--identity-key",
+                    key_path.to_str().unwrap(),
+                    "--name",
+                    "edge-reflect",
+                ],
+                None,
+            )?;
+            let (status, stdout, stderr) = login_enroll.wait()?;
+            assert!(!status.success());
+            assert!(
+                !stdout.contains(SECRET_ACCESS_TOKEN),
+                "bearer token leaked to stdout: {stdout}"
+            );
+            assert!(
+                !stderr.contains(SECRET_ACCESS_TOKEN),
+                "bearer token leaked to stderr: {stderr}"
+            );
+            assert!(stderr.contains("login session preserved"), "{stderr}");
+            assert!(env.session_store().load(&origin)?.is_some());
+            assert!(env.installation_store().load()?.is_none());
         }
 
         // Verify ZERO Authorization headers were ever sent to any /v1/enrollments* endpoint across all 4 cases.

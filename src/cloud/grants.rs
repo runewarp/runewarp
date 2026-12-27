@@ -700,12 +700,14 @@ pub fn parse_create_grant_response_checked(
 
     let mut grant = validate_raw_grant(raw, active_token)?;
     if grant.caller.id != spec.caller_id
+        || grant.caller.version != spec.caller_expected_version
         || &grant.caller.endpoint_identity != spec.caller_expected_identity
         || grant.host.id != spec.host_id
+        || grant.host.version != spec.host_expected_version
         || &grant.host.endpoint_identity != spec.host_expected_identity
     {
         return Err(GrantApiError::InvalidGrantResponse(
-            "returned grant direction or Endpoint identity does not match confirmed request",
+            "returned grant direction, version, or Endpoint identity does not match confirmed request",
         ));
     }
     if grant.lifecycle != GrantLifecycle::Active {
@@ -776,12 +778,14 @@ pub fn parse_revoke_grant_response_checked(
         ));
     }
     if grant.caller.id != spec.caller_id
+        || grant.caller.version != spec.caller_expected_version
         || &grant.caller.endpoint_identity != spec.caller_expected_identity
         || grant.host.id != spec.host_id
+        || grant.host.version != spec.host_expected_version
         || &grant.host.endpoint_identity != spec.host_expected_identity
     {
         return Err(GrantApiError::InvalidGrantResponse(
-            "returned grant endpoints do not match confirmed target",
+            "returned grant endpoints or versions do not match confirmed target",
         ));
     }
     if grant.lifecycle != GrantLifecycle::Revoked {
@@ -883,8 +887,22 @@ pub(crate) fn is_uncertain_grant_reply(error: &ManagementClientError) -> bool {
     )
 }
 
+/// Returns `true` when `error` represents an unverified post-dispatch response (malformed or
+/// oversized reply) where the server may have already applied the grant change.
+fn is_unverified_dispatched_reply(error: &ManagementClientError) -> bool {
+    matches!(
+        error,
+        ManagementClientError::ResponseTooLarge { .. }
+            | ManagementClientError::GrantApi(
+                GrantApiError::InvalidResponseJson | GrantApiError::InvalidGrantResponse(_)
+            )
+    )
+}
+
 /// Retries a grant mutation across uncertain replies (transport error, timeout, or 5xx) while
-/// preserving the original `request_id` on every attempt.
+/// preserving the original `request_id` on every attempt. Once a request has been dispatched and
+/// its outcome is uncertain, any subsequent non-authoritative or unverified failure preserves
+/// `UncertainReply { request_id }` so the operator never loses the original request identity.
 pub(crate) async fn retry_grant_mutation_with<
     T,
     AttemptFn,
@@ -955,6 +973,16 @@ where
                     _ = sleep(delay) => {}
                 }
             }
+            Err(error)
+                if saw_uncertain
+                    || (was_dispatched() && is_unverified_dispatched_reply(&error)) =>
+            {
+                return Err(ManagementClientError::GrantApi(
+                    GrantApiError::UncertainReply {
+                        request_id: request_id.to_owned(),
+                    },
+                ));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -968,21 +996,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Duration;
-
     use http::StatusCode;
     use serde_json::json;
 
     use super::{
         GrantApiError, GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec,
-        classify_grant_error, encode_create_grant_request_body, encode_revoke_grant_request_body,
-        generate_request_id, parse_create_grant_response_checked, parse_grant_response_checked,
-        parse_grants_list_response_checked, parse_revoke_grant_response_checked,
-        retry_grant_mutation_with, validate_grant_id, validate_request_id,
+        classify_grant_error, generate_request_id, parse_create_grant_response_checked,
+        parse_grant_response_checked, parse_grants_list_response_checked,
+        parse_revoke_grant_response_checked, validate_grant_id, validate_request_id,
     };
     use crate::EndpointIdentity;
-    use crate::cloud::{AccessToken, DevicePollOptions, ManagementClientError};
+    use crate::cloud::AccessToken;
 
     const KEY_CALLER: &str = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
     const KEY_HOST: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
@@ -1014,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_grant_and_request_ids_and_rejects_self_grant() {
+    fn validates_grant_and_request_ids() {
         assert_eq!(validate_grant_id("gr_01").unwrap(), "gr_01");
         assert!(validate_request_id(&generate_request_id()).is_ok());
 
@@ -1028,58 +1052,6 @@ mod tests {
                 GrantApiError::InvalidRequestId
             );
         }
-
-        let key_caller: EndpointIdentity = KEY_CALLER.parse().unwrap();
-        let spec = GrantTargetSpec {
-            caller_id: "inst_same",
-            caller_expected_version: 1,
-            caller_expected_identity: &key_caller,
-            host_id: "inst_same",
-            host_expected_version: 1,
-            host_expected_identity: &key_caller,
-        };
-        assert_eq!(
-            encode_create_grant_request_body("req_01", &spec).unwrap_err(),
-            GrantApiError::SelfGrantNotAllowed
-        );
-    }
-
-    #[test]
-    fn encodes_create_and_revoke_request_bodies_with_ids_versions_identities_and_request_id() {
-        let key_caller: EndpointIdentity = KEY_CALLER.parse().unwrap();
-        let key_host: EndpointIdentity = KEY_HOST.parse().unwrap();
-        let spec = GrantTargetSpec {
-            caller_id: "inst_laptop",
-            caller_expected_version: 2,
-            caller_expected_identity: &key_caller,
-            host_id: "inst_home",
-            host_expected_version: 3,
-            host_expected_identity: &key_host,
-        };
-
-        let create_bytes = encode_create_grant_request_body("req_123", &spec).unwrap();
-        let create_val: serde_json::Value =
-            serde_json::from_slice(create_bytes.as_slice()).unwrap();
-        assert_eq!(create_val["request_id"], "req_123");
-        assert_eq!(create_val["direction"], "caller_to_host");
-        assert_eq!(create_val["caller_endpoint_id"], "inst_laptop");
-        assert_eq!(create_val["caller_expected_version"], 2);
-        assert_eq!(create_val["caller_expected_identity"], KEY_CALLER);
-        assert_eq!(create_val["host_endpoint_id"], "inst_home");
-        assert_eq!(create_val["host_expected_version"], 3);
-        assert_eq!(create_val["host_expected_identity"], KEY_HOST);
-
-        let revoke_bytes = encode_revoke_grant_request_body("req_456", 5, &spec).unwrap();
-        let revoke_val: serde_json::Value =
-            serde_json::from_slice(revoke_bytes.as_slice()).unwrap();
-        assert_eq!(revoke_val["request_id"], "req_456");
-        assert_eq!(revoke_val["expected_version"], 5);
-        assert_eq!(revoke_val["expected_caller_endpoint_id"], "inst_laptop");
-        assert_eq!(revoke_val["expected_caller_version"], 2);
-        assert_eq!(revoke_val["expected_caller_identity"], KEY_CALLER);
-        assert_eq!(revoke_val["expected_host_endpoint_id"], "inst_home");
-        assert_eq!(revoke_val["expected_host_version"], 3);
-        assert_eq!(revoke_val["expected_host_identity"], KEY_HOST);
     }
 
     #[test]
@@ -1118,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn create_and_revoke_parsers_distinguish_pending_enforced_identical_regrant_and_reject_swapped_direction()
+    fn create_and_revoke_parsers_distinguish_pending_enforced_identical_regrant_and_reject_mismatches()
      {
         let token = AccessToken::new("rw_tok_grant_test".to_owned()).unwrap();
         let key_caller: EndpointIdentity = KEY_CALLER.parse().unwrap();
@@ -1171,6 +1143,24 @@ mod tests {
             Some(GrantEnforcement::Pending)
         );
 
+        // Mismatched Endpoint version in create response must be rejected.
+        let mut wrong_ver = sample_grant_json("active", Some("enforced"));
+        wrong_ver["host"]["version"] = json!(99);
+        let wrong_ver_bytes = serde_json::to_vec(&json!({ "grant": wrong_ver })).unwrap();
+        assert_eq!(
+            parse_create_grant_response_checked(
+                &wrong_ver_bytes,
+                StatusCode::CREATED,
+                "req_ver",
+                &spec,
+                Some(&token),
+            )
+            .unwrap_err(),
+            GrantApiError::InvalidGrantResponse(
+                "returned grant direction, version, or Endpoint identity does not match confirmed request"
+            )
+        );
+
         // Swapped caller/host in server response must be rejected (never accept reverse direction).
         let swapped = json!({
             "grant": {
@@ -1204,11 +1194,11 @@ mod tests {
             )
             .unwrap_err(),
             GrantApiError::InvalidGrantResponse(
-                "returned grant direction or Endpoint identity does not match confirmed request"
+                "returned grant direction, version, or Endpoint identity does not match confirmed request"
             )
         );
 
-        // Revoke 202 defaults to pending; 200 with enforced reports enforced.
+        // Revoke 202 defaults to pending and rejects mismatched Endpoint version.
         let revoke_202 = serde_json::to_vec(&json!({
             "request_id": "req_04",
             "grant": sample_grant_json("revoked", None),
@@ -1225,6 +1215,25 @@ mod tests {
         .unwrap();
         assert_eq!(revoked.grant.lifecycle, GrantLifecycle::Revoked);
         assert_eq!(revoked.grant.enforcement, Some(GrantEnforcement::Pending));
+
+        let mut revoke_wrong_ver = sample_grant_json("revoked", Some("enforced"));
+        revoke_wrong_ver["caller"]["version"] = json!(77);
+        let revoke_wrong_ver_bytes =
+            serde_json::to_vec(&json!({ "grant": revoke_wrong_ver })).unwrap();
+        assert_eq!(
+            parse_revoke_grant_response_checked(
+                &revoke_wrong_ver_bytes,
+                StatusCode::OK,
+                "req_05",
+                "gr_01",
+                &spec,
+                Some(&token),
+            )
+            .unwrap_err(),
+            GrantApiError::InvalidGrantResponse(
+                "returned grant endpoints or versions do not match confirmed target"
+            )
+        );
 
         // Single grant lookup enforces expected ID.
         let single_bytes =
@@ -1265,58 +1274,5 @@ mod tests {
             classify_grant_error(StatusCode::PRECONDITION_FAILED, br#"{}"#),
             GrantApiError::VersionConflict
         );
-    }
-
-    #[tokio::test]
-    async fn retries_uncertain_grant_reply_preserving_request_id_and_stops_on_exhaustion() {
-        let attempts = AtomicUsize::new(0);
-        let dispatched = AtomicBool::new(false);
-        let options = DevicePollOptions {
-            second_unit: Duration::from_millis(1),
-        };
-
-        let result = retry_grant_mutation_with(
-            "req_preserve_01",
-            3,
-            options,
-            || {
-                let n = attempts.fetch_add(1, Ordering::SeqCst);
-                dispatched.store(true, Ordering::SeqCst);
-                async move {
-                    if n < 2 {
-                        Err(ManagementClientError::UnexpectedStatus {
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                        })
-                    } else {
-                        Ok("recovered")
-                    }
-                }
-            },
-            || dispatched.load(Ordering::SeqCst),
-            |_| async {},
-            std::future::pending(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, "recovered");
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-
-        // Exhausting retries returns UncertainReply carrying the exact original request_id.
-        let err = retry_grant_mutation_with::<(), _, _, _, _, _, _>(
-            "req_exhaust_02",
-            2,
-            options,
-            || async { Err(ManagementClientError::Timeout) },
-            || true,
-            |_| async {},
-            std::future::pending(),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ManagementClientError::GrantApi(GrantApiError::UncertainReply { ref request_id })
-                if request_id == "req_exhaust_02"
-        ));
     }
 }

@@ -1462,11 +1462,9 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
                 | "retired_identity"
                 | "identity_revoked"
                 | "installation_retired" => return EnrollmentError::IdentityRetired,
-                "stale_caller_selection"
-                | "caller_selection_stale"
-                | "version_conflict"
-                | "stale_version"
-                | "precondition_failed" => return EnrollmentError::StaleCallerSelection,
+                "stale_caller_selection" | "caller_selection_stale" => {
+                    return EnrollmentError::StaleCallerSelection;
+                }
                 _ => {}
             }
         }
@@ -1475,13 +1473,39 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
     match status {
         StatusCode::GONE => EnrollmentError::Expired,
         StatusCode::FORBIDDEN => EnrollmentError::Denied,
-        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
-            EnrollmentError::StaleCallerSelection
-        }
         _ => {
             EnrollmentError::Transport(Box::new(ManagementClientError::UnexpectedStatus { status }))
         }
     }
+}
+
+/// Classifies a non-2xx `POST /v1/enrollments/finalize` response, additionally mapping generic
+/// optimistic-concurrency conflicts (`409`/`412` or `version_conflict`/`stale_version`/
+/// `precondition_failed`) to [`EnrollmentError::StaleCallerSelection`] only when callers were
+/// selected.
+pub(crate) fn classify_finalize_enrollment_error(
+    status: StatusCode,
+    body: &[u8],
+    has_selected_callers: bool,
+) -> EnrollmentError {
+    if has_selected_callers {
+        if let Ok(parsed) = serde_json::from_slice::<RawEnrollmentErrorBody>(body) {
+            let code = parsed.error.as_deref().or(parsed.code.as_deref());
+            if matches!(
+                code,
+                Some("version_conflict" | "stale_version" | "precondition_failed")
+            ) {
+                return EnrollmentError::StaleCallerSelection;
+            }
+        }
+        if matches!(
+            status,
+            StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+        ) {
+            return EnrollmentError::StaleCallerSelection;
+        }
+    }
+    classify_enrollment_error(status, body)
 }
 
 /// Polls enrollment status until remote approval arrives, a terminal error occurs, `deadline`
@@ -2111,6 +2135,11 @@ mod tests {
                 StatusCode::CONFLICT,
                 br#"{"error":"stale_caller_selection"}"#
             ),
+            EnrollmentError::StaleCallerSelection
+        ));
+        // Generic 409 without selected callers must NOT be misclassified as StaleCallerSelection.
+        assert!(!matches!(
+            classify_enrollment_error(StatusCode::CONFLICT, br#"{"error":"already_exists"}"#),
             EnrollmentError::StaleCallerSelection
         ));
     }

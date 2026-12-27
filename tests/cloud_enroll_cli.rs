@@ -4359,14 +4359,15 @@ mod cli_enroll_fixture_tests {
             .spawn()?;
         let (static_stderr_cap, static_stderr_reader) =
             StreamCapture::spawn_reader(static_child.stderr.take().expect("piped stderr"));
-        static_stderr_cap.wait_for(
+        let wait_result = static_stderr_cap.wait_for(
             "relay-address=127.0.0.1.invalid:443",
             Duration::from_secs(5),
-        )?;
+        );
         let static_pid = Pid::from_raw(static_child.id() as i32).expect("valid child pid");
         let _ = kill_process(static_pid, Signal::TERM);
         let _ = static_child.wait()?;
         let _ = static_stderr_reader.join();
+        wait_result?;
         let static_stderr = static_stderr_cap.snapshot();
         assert!(
             !static_stderr.contains("installation binding")

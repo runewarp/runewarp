@@ -96,6 +96,8 @@ const RELAY_CERT_HEADER: &str = "Runewarp Relay Certificate";
 const CLOUD_EXAMPLES: &str = "\
 Examples:
   runewarp cloud login
+  runewarp cloud login --enroll
+  runewarp cloud enroll --identity-key ~/.local/share/runewarp/identity.key
   runewarp cloud status
   runewarp cloud account show --json
   runewarp cloud session list
@@ -334,7 +336,9 @@ pub struct CloudArgs {
 #[derive(Debug, Subcommand)]
 pub enum CloudSubcommand {
     /// Sign in to managed Runewarp using OAuth device authorization.
-    Login,
+    Login(CloudLoginArgs),
+    /// Enroll an existing Endpoint identity key using proof of possession without storing a human token.
+    Enroll(CloudEnrollArgs),
     /// Check local and live sign-in status for the management origin.
     Status(CloudJsonArgs),
     /// Inspect the signed-in account and user identity.
@@ -343,6 +347,36 @@ pub enum CloudSubcommand {
     Session(CloudSessionArgs),
     /// Sign out of the current management session, or all sessions with --all.
     Logout(CloudLogoutArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudLoginArgs {
+    /// Run a separate Endpoint enrollment step after login succeeds (login stays intact if enrollment fails).
+    #[arg(long)]
+    pub enroll: bool,
+    /// Existing Endpoint identity key path to enroll when --enroll is set.
+    #[arg(long = "identity-key", value_name = "PATH", requires = "enroll")]
+    pub identity_key: Option<PathBuf>,
+    /// Installation name to request when --enroll is set.
+    #[arg(long, value_name = "NAME", requires = "enroll")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudEnrollArgs {
+    /// Existing Endpoint identity key path to enroll. Beats RUNEWARP_IDENTITY_KEY and identity-key
+    /// in config.toml. Never creates or rotates a key.
+    #[arg(long = "identity-key", value_name = "PATH")]
+    pub identity_key: Option<PathBuf>,
+    /// Installation name to request (prompted interactively with an editable default when omitted).
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Emit the verified enrollment result as a single secret-free JSON object on stdout (prompts go
+    /// to stderr).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -430,7 +464,7 @@ pub enum EndpointIdentitySubcommand {
     /// Initialize Endpoint identity.
     Init(EndpointIdentityKeyArgs),
     /// Show the Endpoint identity fingerprint.
-    Show(EndpointIdentityKeyArgs),
+    Show(EndpointIdentityShowArgs),
     /// Rotate Endpoint identity.
     Rotate(EndpointIdentityKeyArgs),
 }
@@ -442,6 +476,18 @@ pub struct EndpointIdentityKeyArgs {
     /// identity-key in config.toml.
     #[arg(long = "identity-key", value_name = "PATH")]
     pub identity_key: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = IDENTITY_HEADER, after_help = IDENTITY_LEAF_EXAMPLES)]
+pub struct EndpointIdentityShowArgs {
+    /// Read the Endpoint identity key at this path. Beats RUNEWARP_IDENTITY_KEY and identity-key
+    /// in config.toml.
+    #[arg(long = "identity-key", value_name = "PATH")]
+    pub identity_key: Option<PathBuf>,
+    /// Emit offline full identity details as one secret-free JSON object on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

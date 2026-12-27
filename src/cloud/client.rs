@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -23,6 +24,17 @@ use super::device::{
     VerifiedDeviceAuthorization, encode_device_authorization_request_body,
     parse_and_verify_device_authorization,
 };
+use super::enrollment::{
+    ApprovedEnrollment, ENROLLMENT_CHALLENGES_PATH, ENROLLMENT_FINALIZE_PATH,
+    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
+    EnrollmentHandle, EnrollmentPollStatus, EnrollmentPurpose, EnrollmentStartResponse,
+    MAX_FINALIZE_RECOVERY_ATTEMPTS, VerifiedEnrollmentResult, build_final_consent_signature,
+    build_request_proof, check_challenge_handle_not_reflected, classify_enrollment_error,
+    encode_challenge_request_body, encode_finalize_request_body, encode_start_request_body,
+    encode_status_request_body, finalize_enrollment_with_recovery_with, parse_challenge_response,
+    parse_finalize_response, parse_poll_response, parse_start_response,
+    poll_enrollment_status_with,
+};
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
 use super::token::{
@@ -30,8 +42,8 @@ use super::token::{
     encode_device_token_request_body, parse_token_error_response, parse_token_response,
     poll_device_token_with,
 };
-use crate::ControlTrust;
 use crate::tls_material::load_certificate_chain;
+use crate::{ControlTrust, IdentityKey};
 
 /// Maximum response body accepted from management discovery and device endpoints (64 KiB).
 pub const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 64 * 1024;
@@ -291,6 +303,275 @@ impl ManagementClient {
         }
     }
 
+    /// Requests a short-lived one-use enrollment challenge for `purpose` from the verified origin.
+    ///
+    /// Uses no human bearer token.
+    pub async fn request_enrollment_challenge(
+        &self,
+        origin: &ManagementOrigin,
+        purpose: EnrollmentPurpose,
+        key: &IdentityKey,
+    ) -> Result<EnrollmentChallenge, EnrollmentError> {
+        let req_body = encode_challenge_request_body(purpose, key)?;
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                ENROLLMENT_CHALLENGES_PATH,
+                RequestBody::Json(req_body),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED => {
+                parse_challenge_response(body.as_slice(), purpose, Instant::now())
+            }
+            _ => Err(classify_enrollment_error(status, body.as_slice())),
+        }
+    }
+
+    /// Starts headless enrollment for `key` with `installation_name` using a fresh one-use proof.
+    ///
+    /// Uses no human bearer token.
+    pub async fn start_enrollment(
+        &self,
+        origin: &ManagementOrigin,
+        key: &IdentityKey,
+        installation_name: &str,
+    ) -> Result<EnrollmentStartResponse, EnrollmentError> {
+        let challenge = self
+            .request_enrollment_challenge(origin, EnrollmentPurpose::Start, key)
+            .await?;
+        let req_body = encode_start_request_body(key, installation_name)?;
+        let proof = build_request_proof(
+            key,
+            EnrollmentPurpose::Start,
+            origin,
+            &Method::POST,
+            ENROLLMENT_START_PATH,
+            &challenge,
+            req_body.as_slice(),
+            Instant::now(),
+        )?;
+        let extra_headers = proof.to_header_pairs();
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                ENROLLMENT_START_PATH,
+                RequestBody::Json(req_body),
+                None,
+                &extra_headers,
+                None,
+            )
+            .await
+            .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED => parse_start_response(body.as_slice(), origin),
+            _ => Err(classify_enrollment_error(status, body.as_slice())),
+        }
+    }
+
+    /// Sends one enrollment status poll using a fresh one-use proof and the private handle in the
+    /// POST body (never in URLs or headers).
+    pub async fn poll_enrollment_status_once(
+        &self,
+        origin: &ManagementOrigin,
+        key: &IdentityKey,
+        enrollment_id: &str,
+        handle: &EnrollmentHandle,
+    ) -> Result<EnrollmentPollStatus, EnrollmentError> {
+        let challenge = self
+            .request_enrollment_challenge(origin, EnrollmentPurpose::Poll, key)
+            .await?;
+        check_challenge_handle_not_reflected(&challenge, handle)?;
+        let req_body = encode_status_request_body(handle)?;
+        let proof = build_request_proof(
+            key,
+            EnrollmentPurpose::Poll,
+            origin,
+            &Method::POST,
+            ENROLLMENT_STATUS_PATH,
+            &challenge,
+            req_body.as_slice(),
+            Instant::now(),
+        )?;
+        let extra_headers = proof.to_header_pairs();
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                ENROLLMENT_STATUS_PATH,
+                RequestBody::Json(req_body),
+                None,
+                &extra_headers,
+                None,
+            )
+            .await
+            .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
+        match status {
+            StatusCode::OK => parse_poll_response(body.as_slice(), enrollment_id, handle),
+            _ => Err(classify_enrollment_error(status, body.as_slice())),
+        }
+    }
+
+    /// Polls enrollment status until remote approval arrives, a terminal error occurs, the
+    /// start-anchored deadline elapses, or `cancel` resolves.
+    pub async fn poll_enrollment_status<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        key: &IdentityKey,
+        started: &EnrollmentStartResponse,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<(ApprovedEnrollment, Instant), EnrollmentError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let deadline = started.deadline(options);
+        let approved = poll_enrollment_status_with(
+            started.interval,
+            deadline,
+            options,
+            || {
+                self.poll_enrollment_status_once(
+                    origin,
+                    key,
+                    &started.enrollment_id,
+                    &started.enrollment_handle,
+                )
+            },
+            Instant::now,
+            tokio::time::sleep,
+            cancel,
+        )
+        .await?;
+        Ok((approved, deadline))
+    }
+
+    /// Sends one finalize request with a fresh one-use proof, bound final consent signature, and
+    /// the original private enrollment handle in the POST body.
+    pub async fn finalize_enrollment_once(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        key: &IdentityKey,
+        approved: &ApprovedEnrollment,
+        handle: &EnrollmentHandle,
+    ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
+        self.finalize_enrollment_once_tracked(origin, metadata, key, approved, handle, None)
+            .await
+    }
+
+    async fn finalize_enrollment_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        key: &IdentityKey,
+        approved: &ApprovedEnrollment,
+        handle: &EnrollmentHandle,
+        finalize_dispatched: Option<&AtomicBool>,
+    ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
+        let challenge = self
+            .request_enrollment_challenge(origin, EnrollmentPurpose::Finalize, key)
+            .await?;
+        check_challenge_handle_not_reflected(&challenge, handle)?;
+        let consent_sig = build_final_consent_signature(
+            key,
+            origin,
+            &metadata.runewarp_control,
+            &approved.enrollment_id,
+            &approved.owner,
+            &approved.installation_name,
+        )?;
+        let req_body = encode_finalize_request_body(
+            &metadata.runewarp_control,
+            key,
+            approved,
+            handle,
+            &consent_sig,
+        )?;
+        let proof = build_request_proof(
+            key,
+            EnrollmentPurpose::Finalize,
+            origin,
+            &Method::POST,
+            ENROLLMENT_FINALIZE_PATH,
+            &challenge,
+            req_body.as_slice(),
+            Instant::now(),
+        )?;
+        let extra_headers = proof.to_header_pairs();
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                ENROLLMENT_FINALIZE_PATH,
+                RequestBody::Json(req_body),
+                None,
+                &extra_headers,
+                finalize_dispatched,
+            )
+            .await
+            .map_err(|error| EnrollmentError::Transport(Box::new(error)))?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED => parse_finalize_response(
+                body.as_slice(),
+                origin,
+                &metadata.runewarp_control,
+                &approved.enrollment_id,
+                &approved.owner,
+                &approved.installation_name,
+                &key.endpoint_identity(),
+                handle,
+            ),
+            _ => Err(classify_enrollment_error(status, body.as_slice())),
+        }
+    }
+
+    /// Finalizes an approved enrollment, retrying uncertain replies (transport error, timeout, or
+    /// 5xx) using the original private handle and a fresh challenge/proof on every retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_enrollment_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        key: &IdentityKey,
+        approved: &ApprovedEnrollment,
+        handle: &EnrollmentHandle,
+        deadline: Instant,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<VerifiedEnrollmentResult, EnrollmentError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let dispatched = AtomicBool::new(false);
+        finalize_enrollment_with_recovery_with(
+            deadline,
+            MAX_FINALIZE_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.finalize_enrollment_once_tracked(
+                    origin,
+                    metadata,
+                    key,
+                    approved,
+                    handle,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            Instant::now,
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
     async fn send_https_request(
         &self,
         origin: &ManagementOrigin,
@@ -315,6 +596,33 @@ impl ManagementClient {
         path_and_query: &str,
         form_body: Option<SensitiveBytes>,
         bearer_token: Option<&AccessToken>,
+    ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
+        let body = match form_body {
+            Some(bytes) => RequestBody::Form(bytes),
+            None => RequestBody::Empty,
+        };
+        self.send_https_request_full(
+            origin,
+            method,
+            path_and_query,
+            body,
+            bearer_token,
+            &[],
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_https_request_full(
+        &self,
+        origin: &ManagementOrigin,
+        method: Method,
+        path_and_query: &str,
+        request_body: RequestBody,
+        bearer_token: Option<&AccessToken>,
+        extra_headers: &[(&'static str, String)],
+        on_before_send: Option<&AtomicBool>,
     ) -> Result<(StatusCode, SensitiveBytes), ManagementClientError> {
         let client_config = build_management_tls_config(&self.config.trust)?;
         let timeout_duration = self.config.request_timeout;
@@ -369,10 +677,14 @@ impl ManagementClient {
                     method,
                     &authority,
                     path_and_query,
-                    form_body,
+                    request_body,
                     bearer_token,
+                    extra_headers,
                     true,
                 )?;
+                if let Some(flag) = on_before_send {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let response = sender
                     .send_request(request)
                     .await
@@ -389,10 +701,14 @@ impl ManagementClient {
                     method,
                     &authority,
                     path_and_query,
-                    form_body,
+                    request_body,
                     bearer_token,
+                    extra_headers,
                     false,
                 )?;
+                if let Some(flag) = on_before_send {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let response = sender
                     .send_request(request)
                     .await
@@ -407,12 +723,19 @@ impl ManagementClient {
     }
 }
 
+enum RequestBody {
+    Empty,
+    Form(SensitiveBytes),
+    Json(SensitiveBytes),
+}
+
 fn build_request(
     method: Method,
     authority: &str,
     path_and_query: &str,
-    form_body: Option<SensitiveBytes>,
+    request_body: RequestBody,
     bearer_token: Option<&AccessToken>,
+    extra_headers: &[(&'static str, String)],
     use_h2: bool,
 ) -> Result<Request<Full<SensitiveBuf>>, ManagementClientError> {
     let uri = if use_h2 {
@@ -445,16 +768,24 @@ fn build_request(
         builder = builder.header(header::AUTHORIZATION, header_value);
     }
 
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value.as_str());
+    }
+
     if !use_h2 {
         builder = builder.header(header::HOST, authority);
     }
 
-    let body = match form_body {
-        Some(encoded) => {
+    let body = match request_body {
+        RequestBody::Form(encoded) => {
             builder = builder.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
             Full::new(SensitiveBuf::new(encoded))
         }
-        None => Full::new(SensitiveBuf::new(SensitiveBytes::empty())),
+        RequestBody::Json(encoded) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Full::new(SensitiveBuf::new(encoded))
+        }
+        RequestBody::Empty => Full::new(SensitiveBuf::new(SensitiveBytes::empty())),
     };
 
     builder

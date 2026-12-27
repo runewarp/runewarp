@@ -105,4 +105,7 @@ debug = 0
 
 [target."cfg(unix)".dependencies]
 rlimit = "0.11.0"
-rustix = { version = "1.1.6", features = ["fs", "stdio"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "stdio", "termios"] }
+
+[target."cfg(unix)".dev-dependencies]
+rustix = { version = "1.1.6", features = ["process", "pty"] }

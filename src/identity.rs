@@ -51,6 +51,13 @@ impl EndpointIdentity {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Short unambiguous comparison fingerprint showing the `rw1` prefix, first 8 Bech32m data
+    /// characters, and last 8 characters (including the 6-character checksum) of the full identity.
+    pub fn comparison_fingerprint(&self) -> String {
+        let full = self.to_string();
+        format!("{}...{}", &full[..11], &full[full.len() - 8..])
+    }
 }
 
 impl fmt::Display for EndpointIdentity {
@@ -232,6 +239,31 @@ impl IdentityKey {
         crate::RelayIdentity::from_subject_public_key_info(&self.subject_public_key_info)
     }
 
+    /// Sign `message` with ECDSA P-256 SHA-256, returning the 64-byte fixed `(r || s)` signature.
+    pub fn sign_p256_sha256(&self, message: &[u8]) -> Result<Vec<u8>, IdentityKeyError> {
+        use std::sync::atomic::{Ordering, compiler_fence};
+
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+
+        struct ZeroizingDer(Vec<u8>);
+        impl Drop for ZeroizingDer {
+            fn drop(&mut self) {
+                self.0.fill(0);
+                compiler_fence(Ordering::SeqCst);
+            }
+        }
+
+        let pkcs8_der = ZeroizingDer(self.key_pair.serialize_der());
+        let signing_key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der.0)
+            .map_err(|_| IdentityKeyError::Sign)?;
+        let rng = SystemRandom::new();
+        let signature = signing_key
+            .sign(&rng, message)
+            .map_err(|_| IdentityKeyError::Sign)?;
+        Ok(signature.as_ref().to_vec())
+    }
+
     /// Build an in-memory self-signed certificate for `role` and pair it with the private key.
     ///
     /// The certificate's serial is unspecified and its signature and bytes change on every build.
@@ -327,6 +359,7 @@ pub enum IdentityKeyError {
     UnsupportedAlgorithm,
     Generate(rcgen::Error),
     Certificate(rcgen::Error),
+    Sign,
 }
 
 impl fmt::Display for IdentityKeyError {
@@ -361,6 +394,7 @@ impl fmt::Display for IdentityKeyError {
             Self::Certificate(_) => {
                 formatter.write_str("failed to build an identity certificate from the key")
             }
+            Self::Sign => formatter.write_str("failed to sign payload with identity key"),
         }
     }
 }
@@ -872,6 +906,35 @@ mod tests {
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         IdentityKey::read(&path).unwrap();
+    }
+
+    #[test]
+    fn comparison_fingerprint_matches_prefix_and_checksum_suffix_of_full_identity() {
+        let identity = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"
+            .parse::<EndpointIdentity>()
+            .unwrap();
+        assert_eq!(identity.comparison_fingerprint(), "rw1qqgjyv6y...lsct38md");
+    }
+
+    #[test]
+    fn identity_key_signs_p256_sha256_verified_independently_from_spki() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+        use x509_parser::asn1_rs::FromDer;
+        use x509_parser::x509::SubjectPublicKeyInfo;
+
+        let key = IdentityKey::generate().unwrap();
+        let message = b"runewarp-enrollment-proof-v1\ntest-payload";
+        let signature = key.sign_p256_sha256(message).unwrap();
+        assert_eq!(signature.len(), 64);
+
+        let (rem, spki) = SubjectPublicKeyInfo::from_der(key.subject_public_key_info()).unwrap();
+        assert!(rem.is_empty());
+        let public_key = UnparsedPublicKey::new(
+            &ECDSA_P256_SHA256_FIXED,
+            spki.subject_public_key.data.as_ref(),
+        );
+        public_key.verify(message, &signature).unwrap();
+        assert!(public_key.verify(b"tampered", &signature).is_err());
     }
 
     proptest! {

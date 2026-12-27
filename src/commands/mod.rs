@@ -32,9 +32,9 @@ pub(crate) async fn run(args: impl Iterator<Item = String>) -> Result<(), RunErr
         cli::TopLevelCommand::Run(command) => endpoint::run(cli.config, command)
             .await
             .map_err(classify_runtime_error),
-        cli::TopLevelCommand::Cloud(command) => {
-            cloud::run(command).await.map_err(classify_runtime_error)
-        }
+        cli::TopLevelCommand::Cloud(command) => cloud::run(cli.config, command)
+            .await
+            .map_err(classify_runtime_error),
         cli::TopLevelCommand::Identity(command) => {
             endpoint::identity::run(cli.config, command).map_err(classify_runtime_error)
         }

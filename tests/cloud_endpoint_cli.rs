@@ -26,6 +26,7 @@ mod cli_endpoint_fixture_tests {
     };
     use rustix::fs::{OFlags, fcntl_setfl};
     use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::process::{Pid, Signal, kill_process};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     use rustls::crypto::CryptoProvider;
@@ -120,13 +121,18 @@ mod cli_endpoint_fixture_tests {
         ExpiredProof,
         DeniedWithReflectedSecret,
         ReflectedSecretIn200,
+        ReflectedSecretViaDerivedAlias,
+        IgnoreRenameName,
     }
 
     struct FixtureState {
         endpoints: HashMap<String, FixtureEndpoint>,
         order: Vec<String>,
         override_mode: OverrideMode,
+        expected_token: String,
         retire_returns_pending: bool,
+        hold_get_after_count: Option<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+        get_endpoint_count: usize,
         requests: Vec<RecordedRequest>,
     }
 
@@ -223,7 +229,10 @@ mod cli_endpoint_fixture_tests {
                 endpoints,
                 order,
                 override_mode: OverrideMode::Normal,
+                expected_token: SECRET_ACCESS_TOKEN.to_owned(),
                 retire_returns_pending: true,
+                hold_get_after_count: None,
+                get_endpoint_count: 0,
                 requests: Vec::new(),
             }
         }
@@ -340,6 +349,27 @@ mod cli_endpoint_fixture_tests {
             .unwrap_or_default();
         let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
+        let hold_get = {
+            let mut guard = state.lock().unwrap();
+            if method == "GET"
+                && let Some(rest) = path.strip_prefix("/v1/endpoints/")
+                && !rest.ends_with("/retire")
+            {
+                guard.get_endpoint_count += 1;
+                guard
+                    .hold_get_after_count
+                    .as_ref()
+                    .filter(|(target, _, _)| guard.get_endpoint_count == *target)
+                    .map(|(_, entered, release)| (Arc::clone(entered), Arc::clone(release)))
+            } else {
+                None
+            }
+        };
+        if let Some((entered, release)) = hold_get {
+            entered.notify_one();
+            release.notified().await;
+        }
+
         let mut guard = state.lock().unwrap();
         guard.requests.push(RecordedRequest {
             method: method.clone(),
@@ -348,7 +378,7 @@ mod cli_endpoint_fixture_tests {
             body: body_text.clone(),
         });
 
-        let expected_auth = format!("Bearer {SECRET_ACCESS_TOKEN}");
+        let expected_auth = format!("Bearer {}", guard.expected_token);
         if authorization.as_deref() != Some(expected_auth.as_str()) {
             return Ok(json_response(
                 StatusCode::UNAUTHORIZED,
@@ -366,7 +396,7 @@ mod cli_endpoint_fixture_tests {
             OverrideMode::DeniedWithReflectedSecret => {
                 return Ok(json_response(
                     StatusCode::FORBIDDEN,
-                    json!({ "error": "access_denied", "detail": SECRET_ACCESS_TOKEN }),
+                    json!({ "error": "access_denied", "detail": guard.expected_token }),
                 ));
             }
             OverrideMode::ReflectedSecretIn200 => {
@@ -381,13 +411,40 @@ mod cli_endpoint_fixture_tests {
                             "lifecycle": "active",
                             "connection": {
                                 "state": "connected",
-                                "detail": format!("leaked:\x1b{SECRET_ACCESS_TOKEN}")
+                                "detail": format!("leaked:\x1b{}", guard.expected_token)
                             }
                         }
                     }),
                 ));
             }
-            OverrideMode::Normal => {}
+            OverrideMode::ReflectedSecretViaDerivedAlias => {
+                let transformed = guard.expected_token.to_ascii_uppercase().replace('-', " ");
+                return Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "endpoint": {
+                            "id": "inst_home_old",
+                            "name": transformed,
+                            "version": 2,
+                            "endpoint_identity": KEY_A,
+                            "lifecycle": "active",
+                            "connection": { "state": "connected" }
+                        }
+                    }),
+                ));
+            }
+            OverrideMode::IgnoreRenameName if method == "PATCH" => {
+                if let Some(ep) = guard
+                    .endpoints
+                    .get(path.trim_start_matches("/v1/endpoints/"))
+                {
+                    return Ok(json_response(
+                        StatusCode::OK,
+                        json!({ "endpoint": ep.to_json() }),
+                    ));
+                }
+            }
+            OverrideMode::IgnoreRenameName | OverrideMode::Normal => {}
         }
 
         if method == "GET" && path == "/v1/endpoints" {
@@ -523,6 +580,10 @@ mod cli_endpoint_fixture_tests {
 
     impl CleanMachineEnv {
         fn new(origin: &ManagementOrigin) -> TestResult<Self> {
+            Self::new_with_token(origin, SECRET_ACCESS_TOKEN)
+        }
+
+        fn new_with_token(origin: &ManagementOrigin, token: &str) -> TestResult<Self> {
             let home = tempfile::tempdir()?;
             let config_dir = home.path().join("config");
             let data_dir = home.path().join("data");
@@ -534,7 +595,7 @@ mod cli_endpoint_fixture_tests {
                 origin: origin.authority(),
                 issuer: origin.https_origin(),
                 control: origin.expected_control_address().clone(),
-                access_token: AccessToken::new(SECRET_ACCESS_TOKEN.to_owned())?,
+                access_token: AccessToken::new(token.to_owned())?,
                 scope: Some("management:read management:write".to_owned()),
                 session_id: Some("sess_clean_01".to_owned()),
                 user_id: Some("usr_clean_01".to_owned()),
@@ -913,7 +974,7 @@ mod cli_endpoint_fixture_tests {
         let origin = ManagementOrigin::parse(&origin_arg)?;
         let env = CleanMachineEnv::new(&origin)?;
 
-        // 1. Non-TTY stdin is refused before sending any retire request.
+        // 1. Non-TTY stdin is refused with retirement-specific diagnostic before sending any retire request.
         let non_tty = env
             .cli_cmd(&server, &origin_arg)
             .args(["endpoint", "retire", "inst_home_old"])
@@ -921,8 +982,11 @@ mod cli_endpoint_fixture_tests {
             .output()?;
         assert!(!non_tty.status.success());
         assert!(non_tty.stdout.is_empty());
+        let non_tty_stderr = String::from_utf8(non_tty.stderr)?;
+        assert!(non_tty_stderr.contains("Endpoint retirement requires an interactive terminal"));
+        assert!(!non_tty_stderr.contains("enrollment"));
 
-        // 2. Pre-supplied input on PTY is refused without calling retire.
+        // 2. Pre-supplied input on PTY is refused with retirement-specific diagnostic without calling retire.
         let pre = PtyChild::spawn(
             &env,
             &server,
@@ -933,6 +997,8 @@ mod cli_endpoint_fixture_tests {
         let (status, stdout, stderr) = pre.wait()?;
         assert!(!status.success());
         assert!(stdout.is_empty());
+        assert!(stderr.contains("Endpoint retirement aborted"));
+        assert!(!stderr.contains("enrollment"));
         assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
 
         // 3. Wrong typed name cancels without calling retire.
@@ -1011,7 +1077,9 @@ mod cli_endpoint_fixture_tests {
         assert_eq!(retired_json["endpoint"]["endpoint_identity"], KEY_A);
         assert!(retired_json["endpoint"].get("local_peer").is_none());
 
-        // Replacement Endpoint with reused alias "home" and KEY_B is completely untouched.
+        // Replacement Endpoint with reused alias "home" and KEY_B is completely untouched,
+        // and the dispatched POST .../retire request carried expected_version, expected_name,
+        // and expected_endpoint_identity.
         {
             let guard = server.state.lock().unwrap();
             let replacement = guard.endpoints.get("inst_home_new").unwrap();
@@ -1019,6 +1087,70 @@ mod cli_endpoint_fixture_tests {
             assert_eq!(replacement.name, "home");
             assert_eq!(replacement.version, 1);
             assert_eq!(replacement.endpoint_identity, KEY_B);
+
+            let retire_req = guard
+                .requests
+                .iter()
+                .find(|r| r.method == "POST" && r.path == "/v1/endpoints/inst_home_old/retire")
+                .expect("expected POST /v1/endpoints/inst_home_old/retire");
+            let sent: Value = serde_json::from_str(&retire_req.body)?;
+            assert_eq!(sent["expected_version"], 3);
+            assert_eq!(sent["expected_name"], "home");
+            assert_eq!(sent["expected_endpoint_identity"], KEY_A);
+        }
+
+        env.assert_no_local_key_or_config_created();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retire_sigint_during_slow_recheck_aborts_without_posting_retire() -> TestResult {
+        let host = "cloud.example.test";
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut state = FixtureState::default_with_two_keys_and_alias_reuse();
+        // Hold the 2nd GET /v1/endpoints/inst_home_old (the post-confirmation recheck).
+        state.hold_get_after_count = Some((2, Arc::clone(&entered), Arc::clone(&release)));
+        let server = TestEndpointServer::start(host, state).await?;
+        let origin_arg = format!("{host}:{}", server.addr.port());
+        let origin = ManagementOrigin::parse(&origin_arg)?;
+        let env = CleanMachineEnv::new(&origin)?;
+
+        let mut child = PtyChild::spawn(
+            &env,
+            &server,
+            &origin_arg,
+            &["endpoint", "retire", "inst_home_old", "--json"],
+            None,
+        )?;
+        child
+            .stderr
+            .wait_for("Type the exact current name (home)", Duration::from_secs(5))
+            .map_err(|e| format!("{e}\nstdout: {}", child.stdout.text()))?;
+        child.write_line("home")?;
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await?;
+        let pid = Pid::from_raw(child.child.id() as i32).expect("valid child pid");
+        kill_process(pid, Signal::INT)?;
+        release.notify_one();
+
+        let (status, stdout, stderr) = child.wait()?;
+        assert!(!status.success());
+        assert!(
+            stdout.is_empty(),
+            "stdout must be empty on cancel: {stdout}"
+        );
+        assert!(stderr.contains("Endpoint retirement cancelled"), "{stderr}");
+        {
+            let guard = server.state.lock().unwrap();
+            assert!(
+                !guard.requests.iter().any(|r| r.path.ends_with("/retire")),
+                "interrupted slow recheck must never send POST .../retire"
+            );
+            assert_eq!(
+                guard.endpoints.get("inst_home_old").unwrap().lifecycle,
+                "active"
+            );
         }
 
         env.assert_no_local_key_or_config_created();
@@ -1087,7 +1219,45 @@ mod cli_endpoint_fixture_tests {
         assert!(reflected_stderr.contains("reflected the active bearer token"));
         assert!(!reflected_stderr.contains(SECRET_ACCESS_TOKEN));
 
+        // 4. Rename whose 200 OK response ignores the requested name is rejected.
+        server.state.lock().unwrap().override_mode = OverrideMode::IgnoreRenameName;
+        let ignored_rename = env
+            .cli_cmd(&server, &origin_arg)
+            .args([
+                "endpoint",
+                "rename",
+                "inst_home_old",
+                "home-renamed",
+                "--expected-version",
+                "2",
+                "--json",
+            ])
+            .output()?;
+        assert!(!ignored_rename.status.success());
+        assert!(ignored_rename.stdout.is_empty());
+        let ignored_stderr = String::from_utf8(ignored_rename.stderr)?;
+        assert!(ignored_stderr.contains("does not match requested name"));
+
+        // 5. Derived local Peer alias transforming a name into the active bearer token is rejected.
+        let alias_token = "secret-token-alias-123";
+        {
+            let mut guard = server.state.lock().unwrap();
+            guard.expected_token = alias_token.to_owned();
+            guard.override_mode = OverrideMode::ReflectedSecretViaDerivedAlias;
+        }
+        let alias_env = CleanMachineEnv::new_with_token(&origin, alias_token)?;
+        let alias_reflected = alias_env
+            .cli_cmd(&server, &origin_arg)
+            .args(["endpoint", "show", "inst_home_old", "--json"])
+            .output()?;
+        assert!(!alias_reflected.status.success());
+        assert!(alias_reflected.stdout.is_empty());
+        let alias_stderr = String::from_utf8(alias_reflected.stderr)?;
+        assert!(alias_stderr.contains("reflected the active bearer token"));
+        assert!(!alias_stderr.contains(alias_token));
+
         env.assert_no_local_key_or_config_created();
+        alias_env.assert_no_local_key_or_config_created();
         Ok(())
     }
 }

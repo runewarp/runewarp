@@ -1326,6 +1326,30 @@ async fn run_endpoint_rename(
     Ok(())
 }
 
+fn map_retire_terminal_error(error: EnrollmentError) -> Box<dyn std::error::Error> {
+    match error {
+        EnrollmentError::InteractiveTerminalRequired => {
+            "Endpoint retirement requires an interactive terminal for confirmation".into()
+        }
+        EnrollmentError::PreSuppliedConfirmation => {
+            "Endpoint retirement aborted: pre-supplied terminal input is not allowed before the confirmation prompt is displayed"
+                .into()
+        }
+        EnrollmentError::ConfirmationDeclined => "Endpoint retirement cancelled".into(),
+        EnrollmentError::TerminalInputClosed => {
+            "Endpoint retirement cancelled: terminal input closed".into()
+        }
+        EnrollmentError::TerminalInputTooLong => {
+            "Endpoint retirement cancelled: terminal input exceeded the maximum line length".into()
+        }
+        EnrollmentError::TerminalReadFailed => {
+            "Endpoint retirement cancelled: failed to read confirmation from terminal".into()
+        }
+        EnrollmentError::Cancelled => "Endpoint retirement cancelled".into(),
+        other => other.into(),
+    }
+}
+
 #[cfg(unix)]
 async fn run_endpoint_retire(
     origin: ManagementOrigin,
@@ -1347,7 +1371,10 @@ async fn run_endpoint_retire(
         .into());
     };
 
-    ensure_interactive_stdin()?;
+    ensure_interactive_stdin().map_err(map_retire_terminal_error)?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
 
     let (config, _) = build_client_settings()?;
     let client = ManagementClient::new(config);
@@ -1364,10 +1391,10 @@ async fn run_endpoint_retire(
         ),
     };
 
-    let fetched = client
-        .get_endpoint(&origin, &session.access_token, &args.id)
-        .await
-        .map_err(|error| {
+    let fetched = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_retire_terminal_error(EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &args.id) => result.map_err(|error| {
             map_endpoint_client_error(
                 error,
                 &format!("retiring Endpoint `{}`", args.id),
@@ -1375,7 +1402,8 @@ async fn run_endpoint_retire(
                 &origin,
                 explicit_cloud,
             )
-        })?;
+        })?,
+    };
 
     if fetched.lifecycle == EndpointLifecycle::Retired {
         return Err(EndpointApiError::AlreadyRetired.into());
@@ -1418,7 +1446,7 @@ async fn run_endpoint_retire(
     }
     write_prompt(args.json, &prompt_block)?;
 
-    reject_pre_supplied_confirmation()?;
+    reject_pre_supplied_confirmation().map_err(map_retire_terminal_error)?;
 
     write_prompt(
         args.json,
@@ -1428,27 +1456,31 @@ async fn run_endpoint_retire(
         ),
     )?;
 
-    let cancel = login_cancelled()?;
-    tokio::pin!(cancel);
-
-    let typed = match read_terminal_line(None, &mut cancel).await? {
+    let typed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(map_retire_terminal_error)?
+    {
         TerminalLineOutcome::Line(line) => line,
         TerminalLineOutcome::Eof => {
-            return Err("retirement cancelled: terminal input closed".into());
+            return Err(map_retire_terminal_error(
+                EnrollmentError::TerminalInputClosed,
+            ));
         }
     };
     if typed != fetched.name {
         return Err(
-            "retirement cancelled: typed name did not match the Endpoint's exact current name"
+            "Endpoint retirement cancelled: typed name did not match the Endpoint's exact current name"
                 .into(),
         );
     }
 
-    // Recheck immutable ID, version, name, and identity before committing retirement.
-    let rechecked = client
-        .get_endpoint(&origin, &session.access_token, &fetched.id)
-        .await
-        .map_err(|error| {
+    // Recheck immutable ID, version, name, and identity before committing retirement, while
+    // continuing to honor SIGINT/SIGTERM cancellation so an interrupted slow recheck never
+    // proceeds to POST /retire.
+    let rechecked = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(map_retire_terminal_error(EnrollmentError::Cancelled)),
+        result = client.get_endpoint(&origin, &session.access_token, &fetched.id) => result.map_err(|error| {
             map_endpoint_client_error(
                 error,
                 &format!("retiring Endpoint `{}`", fetched.id),
@@ -1456,7 +1488,8 @@ async fn run_endpoint_retire(
                 &origin,
                 explicit_cloud,
             )
-        })?;
+        })?,
+    };
 
     if rechecked.lifecycle == EndpointLifecycle::Retired {
         return Err(EndpointApiError::AlreadyRetired.into());
@@ -1467,7 +1500,7 @@ async fn run_endpoint_retire(
         || rechecked.endpoint_identity != fetched.endpoint_identity
     {
         return Err(
-            "retirement aborted: Endpoint changed while confirming (ID, version, name, or identity no longer matches); inspect the Endpoint again before retrying"
+            "Endpoint retirement aborted: Endpoint changed while confirming (ID, version, name, or identity no longer matches); inspect the Endpoint again before retrying"
                 .into(),
         );
     }
@@ -1531,7 +1564,9 @@ async fn run_endpoint_retire(
     if let Some(expected_version) = args.expected_version {
         validate_expected_version(expected_version)?;
     }
-    Err(EnrollmentError::InteractiveTerminalRequired.into())
+    Err(map_retire_terminal_error(
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
 }
 
 async fn run_session_revoke(

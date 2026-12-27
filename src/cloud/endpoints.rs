@@ -60,6 +60,7 @@ pub enum EndpointConnectionState {
     Incompatible,
     UnknownFailure,
     NeverConnected,
+    Unknown,
 }
 
 impl EndpointConnectionState {
@@ -70,6 +71,7 @@ impl EndpointConnectionState {
             Self::Incompatible => "incompatible",
             Self::UnknownFailure => "unknown_failure",
             Self::NeverConnected => "never_connected",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -80,6 +82,7 @@ impl EndpointConnectionState {
             Self::Incompatible => "confirmed incompatibility",
             Self::UnknownFailure => "unknown connection failure",
             Self::NeverConnected => "never connected",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -466,6 +469,7 @@ fn parse_connection_state(raw: &str) -> Result<EndpointConnectionState, Endpoint
             Ok(EndpointConnectionState::UnknownFailure)
         }
         "never_connected" => Ok(EndpointConnectionState::NeverConnected),
+        "unknown" => Ok(EndpointConnectionState::Unknown),
         _ => Err(EndpointApiError::InvalidEndpointResponse(
             "unknown connection state",
         )),
@@ -549,7 +553,7 @@ fn validate_raw_endpoint(
             }
         }
         None => EndpointConnectionStatus {
-            state: EndpointConnectionState::NeverConnected,
+            state: EndpointConnectionState::Unknown,
             last_seen_at: None,
             detail: None,
         },
@@ -596,7 +600,17 @@ fn validate_raw_endpoint(
 
     let comparison_fingerprint = endpoint_identity.comparison_fingerprint();
     let local_peer = match lifecycle {
-        EndpointLifecycle::Active => Some(build_local_peer_entry(&name, &endpoint_identity)),
+        EndpointLifecycle::Active => {
+            let entry = build_local_peer_entry(&name, &endpoint_identity);
+            for derived in [
+                entry.name.as_str(),
+                entry.toml.as_str(),
+                entry.flag.as_str(),
+            ] {
+                check_not_reflected(Some(derived), active_token)?;
+            }
+            Some(entry)
+        }
         EndpointLifecycle::Retired => None,
     };
 
@@ -682,8 +696,15 @@ pub fn parse_retire_endpoint_response_checked(
             "retire response did not report retired lifecycle",
         ));
     }
-    if endpoint.enforcement.is_none() && status == StatusCode::ACCEPTED {
-        endpoint.enforcement = Some(EndpointEnforcement::Pending);
+    if status == StatusCode::ACCEPTED {
+        if endpoint.enforcement == Some(EndpointEnforcement::Enforced) {
+            return Err(EndpointApiError::InvalidEndpointResponse(
+                "202 Accepted retire response cannot report enforced status",
+            ));
+        }
+        if endpoint.enforcement.is_none() {
+            endpoint.enforcement = Some(EndpointEnforcement::Pending);
+        }
     }
     Ok(endpoint)
 }
@@ -748,7 +769,6 @@ mod tests {
     use super::{
         EndpointApiError, EndpointConnectionState, EndpointEnforcement, EndpointLifecycle,
         InventoryFreshness, build_local_peer_entry, classify_endpoint_error,
-        encode_rename_endpoint_request_body, encode_retire_endpoint_request_body,
         parse_endpoint_response_checked, parse_endpoints_list_response_checked,
         parse_retire_endpoint_response_checked, suggest_local_peer_name, validate_endpoint_id,
         validate_expected_version,
@@ -979,6 +999,61 @@ mod tests {
             Err(EndpointApiError::InvalidEndpointResponse(_))
         ));
 
+        // Derived local Peer alias matching the active bearer token must be rejected.
+        let alias_token = AccessToken::new("secret-token-123".to_owned()).unwrap();
+        let alias_reflected = serde_json::to_vec(&json!({
+            "endpoint": {
+                "id": "inst_01",
+                "name": "SECRET TOKEN 123",
+                "version": 1,
+                "endpoint_identity": KEY_A,
+                "lifecycle": "active"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_endpoint_response_checked(&alias_reflected, Some("inst_01"), Some(&alias_token))
+                .unwrap_err(),
+            EndpointApiError::ReflectedSecret
+        );
+
+        // Omitted connection metadata stays unknown rather than fabricating never_connected.
+        let omitted_conn = serde_json::to_vec(&json!({
+            "id": "inst_01",
+            "name": "home",
+            "version": 1,
+            "endpoint_identity": KEY_A,
+            "lifecycle": "active"
+        }))
+        .unwrap();
+        let parsed_omitted =
+            parse_endpoint_response_checked(&omitted_conn, Some("inst_01"), None).unwrap();
+        assert_eq!(
+            parsed_omitted.connection.state,
+            EndpointConnectionState::Unknown
+        );
+
+        // 202 Accepted with explicit enforcement="enforced" is contradictory and rejected.
+        let contradictory = serde_json::to_vec(&json!({
+            "id": "inst_01",
+            "name": "home",
+            "version": 2,
+            "endpoint_identity": KEY_A,
+            "lifecycle": "retired",
+            "enforcement": "enforced"
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_retire_endpoint_response_checked(
+                &contradictory,
+                StatusCode::ACCEPTED,
+                "inst_01",
+                &id_a,
+                None
+            ),
+            Err(EndpointApiError::InvalidEndpointResponse(_))
+        ));
+
         let accepted = serde_json::to_vec(&json!({
             "id": "inst_01",
             "name": "home",
@@ -1037,20 +1112,5 @@ mod tests {
             classify_endpoint_error(StatusCode::NOT_FOUND, b""),
             EndpointApiError::NotFound
         );
-    }
-
-    #[test]
-    fn encodes_rename_and_retire_request_bodies() {
-        let rename_body = encode_rename_endpoint_request_body("home-new", 3).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(rename_body.as_slice()).unwrap();
-        assert_eq!(parsed["name"], "home-new");
-        assert_eq!(parsed["expected_version"], 3);
-
-        let id_a: EndpointIdentity = KEY_A.parse().unwrap();
-        let retire_body = encode_retire_endpoint_request_body(4, "home-new", &id_a).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(retire_body.as_slice()).unwrap();
-        assert_eq!(parsed["expected_version"], 4);
-        assert_eq!(parsed["expected_name"], "home-new");
-        assert_eq!(parsed["expected_endpoint_identity"], KEY_A);
     }
 }

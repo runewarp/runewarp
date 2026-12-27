@@ -372,7 +372,9 @@ impl ManagementClient {
     ) -> Result<ManagedEndpoint, ManagementClientError> {
         let valid_id =
             validate_endpoint_id(endpoint_id).map_err(ManagementClientError::EndpointApi)?;
-        let req_body = encode_rename_endpoint_request_body(name, expected_version)
+        let valid_name = super::enrollment::validate_installation_name(name)
+            .map_err(|_| ManagementClientError::EndpointApi(EndpointApiError::InvalidName))?;
+        let req_body = encode_rename_endpoint_request_body(&valid_name, expected_version)
             .map_err(ManagementClientError::EndpointApi)?;
         let path = format!("{ENDPOINTS_PATH}/{valid_id}");
         let (status, body) = self
@@ -388,8 +390,17 @@ impl ManagementClient {
             .await?;
         match status {
             StatusCode::OK => {
-                parse_endpoint_response_checked(body.as_slice(), Some(valid_id), Some(token))
-                    .map_err(ManagementClientError::EndpointApi)
+                let endpoint =
+                    parse_endpoint_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                        .map_err(ManagementClientError::EndpointApi)?;
+                if endpoint.name != valid_name {
+                    return Err(ManagementClientError::EndpointApi(
+                        EndpointApiError::InvalidEndpointResponse(
+                            "returned Endpoint name does not match requested name",
+                        ),
+                    ));
+                }
+                Ok(endpoint)
             }
             StatusCode::BAD_REQUEST
             | StatusCode::UNAUTHORIZED

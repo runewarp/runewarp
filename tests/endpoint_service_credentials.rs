@@ -76,10 +76,30 @@ struct ControlObservation {
     events_opens: usize,
     state_puts: usize,
     saw_authorization_header: bool,
+    active_hosting_sessions: usize,
+    active_caller_sessions: usize,
+    max_concurrent_caller_sessions: usize,
 }
 
 struct ChannelSseStream {
     rx: mpsc::UnboundedReceiver<String>,
+    obs: Arc<Mutex<ControlObservation>>,
+    role: Option<String>,
+}
+
+impl Drop for ChannelSseStream {
+    fn drop(&mut self) {
+        let mut guard = self.obs.lock().unwrap();
+        match self.role.as_deref() {
+            Some("hosting") => {
+                guard.active_hosting_sessions = guard.active_hosting_sessions.saturating_sub(1);
+            }
+            Some("caller") => {
+                guard.active_caller_sessions = guard.active_caller_sessions.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl futures_util::Stream for ChannelSseStream {
@@ -110,6 +130,8 @@ struct TestControlServer {
     obs: Arc<Mutex<ControlObservation>>,
     current_snapshot: Arc<Mutex<String>>,
     subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>,
+    hold_caller_snapshots: Arc<std::sync::atomic::AtomicBool>,
+    held_callers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -186,11 +208,16 @@ impl TestControlServer {
         )));
         let subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let hold_caller_snapshots = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held_callers: Arc<Mutex<Vec<mpsc::UnboundedSender<String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let obs_clone = Arc::clone(&obs);
         let snap_clone = Arc::clone(&current_snapshot);
         let subs_clone = Arc::clone(&subscribers);
+        let hold_clone = Arc::clone(&hold_caller_snapshots);
+        let held_clone = Arc::clone(&held_callers);
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -201,6 +228,8 @@ impl TestControlServer {
                         let obs = Arc::clone(&obs_clone);
                         let snap = Arc::clone(&snap_clone);
                         let subs = Arc::clone(&subs_clone);
+                        let hold = Arc::clone(&hold_clone);
+                        let held = Arc::clone(&held_clone);
                         tokio::spawn(async move {
                             let Ok(tls) = acceptor.accept(stream).await else { return };
                             let client_identity = tls
@@ -223,6 +252,8 @@ impl TestControlServer {
                                         let obs = Arc::clone(&obs);
                                         let snap = Arc::clone(&snap);
                                         let subs = Arc::clone(&subs);
+                                        let hold = Arc::clone(&hold);
+                                        let held = Arc::clone(&held);
                                         let client_identity = client_identity.clone();
                                         async move {
                                             let has_auth = req.headers().contains_key(header::AUTHORIZATION);
@@ -242,19 +273,37 @@ impl TestControlServer {
                                             }
                                             match (req.method().as_str(), req.uri().path()) {
                                                 ("GET", "/v1/endpoint/events") => {
+                                                    let is_caller = role.as_deref() == Some("caller");
                                                     {
                                                         let mut guard = obs.lock().unwrap();
                                                         guard.events_opens += 1;
-                                                        if let Some(role) = role {
-                                                            guard.roles_seen.push(role);
+                                                        if let Some(ref role_str) = role {
+                                                            guard.roles_seen.push(role_str.clone());
+                                                            if role_str == "hosting" {
+                                                                guard.active_hosting_sessions += 1;
+                                                            } else if role_str == "caller" {
+                                                                guard.active_caller_sessions += 1;
+                                                                guard.max_concurrent_caller_sessions = guard
+                                                                    .max_concurrent_caller_sessions
+                                                                    .max(guard.active_caller_sessions);
+                                                            }
                                                         }
                                                     }
                                                     let session_id = uuid::Uuid::now_v7().hyphenated().to_string();
                                                     let (tx, rx) = mpsc::unbounded_channel();
-                                                    let initial = snap.lock().unwrap().clone();
-                                                    let _ = tx.send(initial);
-                                                    subs.lock().unwrap().push(tx);
-                                                    let body = StreamBody::new(ChannelSseStream { rx }).boxed();
+                                                    if is_caller && hold.load(std::sync::atomic::Ordering::SeqCst) {
+                                                        held.lock().unwrap().push(tx);
+                                                    } else {
+                                                        let initial = snap.lock().unwrap().clone();
+                                                        let _ = tx.send(initial);
+                                                        subs.lock().unwrap().push(tx);
+                                                    }
+                                                    let body = StreamBody::new(ChannelSseStream {
+                                                        rx,
+                                                        obs: Arc::clone(&obs),
+                                                        role,
+                                                    })
+                                                    .boxed();
                                                     Ok::<_, hyper::Error>(
                                                         Response::builder()
                                                             .status(StatusCode::OK)
@@ -302,9 +351,29 @@ impl TestControlServer {
             obs,
             current_snapshot,
             subscribers,
+            hold_caller_snapshots,
+            held_callers,
             shutdown_tx: Some(shutdown_tx),
             task,
         })
+    }
+
+    fn set_hold_caller_snapshots(&self, hold: bool) {
+        self.hold_caller_snapshots
+            .store(hold, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release_held_callers(&self) {
+        self.hold_caller_snapshots
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let frame = self.current_snapshot.lock().unwrap().clone();
+        let callers = std::mem::take(&mut *self.held_callers.lock().unwrap());
+        let mut subs = self.subscribers.lock().unwrap();
+        for tx in callers {
+            if tx.send(frame.clone()).is_ok() {
+                subs.push(tx);
+            }
+        }
     }
 
     fn publish_snapshot(&self, revision: &str, relays: &[String]) {
@@ -349,14 +418,23 @@ fn spawn_stderr_collector(child: &mut Child) -> Arc<Mutex<String>> {
 }
 
 async fn wait_for_log(logs: &Arc<Mutex<String>>, needle: &str, timeout: Duration) -> bool {
+    wait_for_log_since(logs, 0, needle, timeout).await
+}
+
+async fn wait_for_log_since(
+    logs: &Arc<Mutex<String>>,
+    offset: usize,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if logs.lock().unwrap().contains(needle) {
+        if logs.lock().unwrap()[offset..].contains(needle) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    logs.lock().unwrap().contains(needle)
+    logs.lock().unwrap()[offset..].contains(needle)
 }
 
 fn send_signal(child: &Child, signal: rustix::process::Signal) {
@@ -627,27 +705,30 @@ key-file = "{}"
         logs.lock().unwrap()
     );
 
-    // 3. Publish Relay assignment -> Tunnel convergence.
+    // 3. Publish Relay assignment -> Tunnel convergence (check only logs emitted after publish).
+    let after_idle_offset = logs.lock().unwrap().len();
     control.publish_snapshot("rev-relay-2", &[format!("localhost:{relay_port}")]);
     assert!(
-        wait_for_log(
+        wait_for_log_since(
             &logs,
+            after_idle_offset,
             "endpoint tunnel connection connected:",
             Duration::from_secs(10)
         )
         .await,
-        "expected Tunnel connection connected:\n{}",
-        logs.lock().unwrap()
+        "expected Tunnel connection connected after nonempty assignment:\n{}",
+        &logs.lock().unwrap()[after_idle_offset..]
     );
     assert!(
-        wait_for_log(
+        wait_for_log_since(
             &logs,
+            after_idle_offset,
             "endpoint assignment convergence: status=converged",
             Duration::from_secs(5)
         )
         .await,
-        "expected Tunnel convergence log:\n{}",
-        logs.lock().unwrap()
+        "expected Tunnel convergence log after nonempty assignment:\n{}",
+        &logs.lock().unwrap()[after_idle_offset..]
     );
 
     // 4. SIGHUP reload with a restart-only change (installation-binding) -> reload rejection.
@@ -918,7 +999,10 @@ async fn enrolled_service_credentials_support_concurrent_callers_and_independent
         host_logs.lock().unwrap()
     );
 
-    // 2. Launch two concurrent `runewarp connect` callers using the same explicit credentials.
+    // 2. Launch two concurrent `runewarp connect` callers using the same explicit credentials
+    //    and hold their snapshots at the Control fixture until both sessions overlap beside the
+    //    live hosting session.
+    control.set_hold_caller_snapshots(true);
     let spawn_caller = || {
         Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
             .env("HOME", tempdir.path().join("nonexistent-home"))
@@ -943,10 +1027,64 @@ async fn enrolled_service_credentials_support_concurrent_callers_and_independent
     };
     let mut caller_a = spawn_caller()?;
     let mut caller_b = spawn_caller()?;
-    let _ = tokio::task::spawn_blocking(move || caller_a.wait()).await??;
-    let _ = tokio::task::spawn_blocking(move || caller_b.wait()).await??;
+    let caller_a_logs = spawn_stderr_collector(&mut caller_a);
+    let caller_b_logs = spawn_stderr_collector(&mut caller_b);
 
-    // Hosting daemon must remain alive and unaffected by concurrent callers.
+    let overlap_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < overlap_deadline {
+        let obs = control.observation();
+        if obs.active_caller_sessions >= 2 && obs.active_hosting_sessions >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let overlap_obs = control.observation();
+    assert!(
+        overlap_obs.active_caller_sessions >= 2 && overlap_obs.active_hosting_sessions >= 1,
+        "expected overlapping hosting + 2 caller sessions, observed: {overlap_obs:?}"
+    );
+    assert!(
+        host.try_wait()?.is_none(),
+        "overlapping callers must not displace hosting daemon"
+    );
+
+    control.release_held_callers();
+
+    let wait_caller = |mut child: Child| async move {
+        let wait_task = tokio::task::spawn_blocking(move || child.wait());
+        tokio::time::timeout(Duration::from_secs(10), wait_task)
+            .await
+            .expect("caller exited within bounded timeout")
+            .expect("wait task joined")
+            .expect("caller wait succeeded")
+    };
+    let (status_a, status_b) = tokio::join!(wait_caller(caller_a), wait_caller(caller_b));
+    assert!(
+        !status_a.success(),
+        "caller A should exit nonzero for unresolved peer"
+    );
+    assert!(
+        !status_b.success(),
+        "caller B should exit nonzero for unresolved peer"
+    );
+    assert!(
+        caller_a_logs
+            .lock()
+            .unwrap()
+            .contains("connect failed: no pin or directory entry names the peer"),
+        "unexpected caller A stderr:\n{}",
+        caller_a_logs.lock().unwrap()
+    );
+    assert!(
+        caller_b_logs
+            .lock()
+            .unwrap()
+            .contains("connect failed: no pin or directory entry names the peer"),
+        "unexpected caller B stderr:\n{}",
+        caller_b_logs.lock().unwrap()
+    );
+
+    // Hosting daemon must remain alive and unaffected after concurrent callers finish.
     assert!(
         host.try_wait()?.is_none(),
         "concurrent callers must not displace hosting daemon"
@@ -954,6 +1092,11 @@ async fn enrolled_service_credentials_support_concurrent_callers_and_independent
 
     let obs = control.observation();
     assert!(obs.roles_seen.iter().any(|r| r == "hosting"));
+    assert!(
+        obs.max_concurrent_caller_sessions >= 2,
+        "expected >= 2 overlapping caller sessions, got {:?}",
+        obs
+    );
     assert_eq!(
         obs.roles_seen
             .iter()

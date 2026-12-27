@@ -277,43 +277,73 @@ module Runewarp
         JSON
           chmod 0600 /etc/runewarp/binding.json
           mkdir -p /etc/systemd/system/runewarp-endpoint.service.d
-          printf '[Service]\\nLoadCredential=binding.json:/etc/runewarp/binding.json\\n' > /etc/systemd/system/runewarp-endpoint.service.d/binding.conf
+          cat > /etc/systemd/system/runewarp-endpoint.service.d/binding.conf <<'CONF'
+        [Service]
+        LoadCredential=binding.json:/etc/runewarp/binding.json
+        RuntimeDirectory=runewarp-endpoint
+        RuntimeDirectoryMode=0700
+        ExecStartPre=/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json
+        CONF
           cat > /etc/runewarp/config.toml <<TOML
         identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
-        installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"
+        installation-binding = "/run/runewarp-endpoint/binding.json"
         TOML
+          prev_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
           systemctl daemon-reload
           systemctl restart runewarp-endpoint.service
+          enrolled_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
+          test -n "$enrolled_inv" && test "$enrolled_inv" != "$prev_inv" \\
+            || fail "enrolled restart did not start a new systemd invocation"
           i=0
-          until journalctl --no-pager -u runewarp-endpoint.service | grep -q "managed session reconnecting: role=endpoint"; do
+          until journalctl --no-pager -u runewarp-endpoint.service "_SYSTEMD_INVOCATION_ID=$enrolled_inv" | grep -q "managed session reconnecting: role=endpoint"; do
             i=$((i + 1))
             [ "$i" -lt 30 ] || fail "enrolled runewarp-endpoint did not enter offline waiting with backoff"
             sleep 1
           done
-          journalctl --no-pager -u runewarp-endpoint.service | grep -q "managed session waiting: role=endpoint" \\
+          journalctl --no-pager -u runewarp-endpoint.service "_SYSTEMD_INVOCATION_ID=$enrolled_inv" | grep -q "managed session waiting: role=endpoint" \\
             || fail "enrolled runewarp-endpoint did not log managed session waiting"
           cmp -s /run/credentials/runewarp-endpoint.service/binding.json /etc/runewarp/binding.json \\
             || fail "the Endpoint binding credential differs from /etc/runewarp/binding.json"
+          cmp -s /run/runewarp-endpoint/binding.json /etc/runewarp/binding.json \\
+            || fail "the runtime Endpoint binding copy differs from /etc/runewarp/binding.json"
+          test "$(stat -c %a /run/runewarp-endpoint)" = 700 \\
+            || fail "the Endpoint runtime directory is not mode 0700"
+          test "$(stat -c %a /run/runewarp-endpoint/binding.json)" = 400 \\
+            || fail "the runtime Endpoint binding copy is not mode 0400"
           test ! -e /var/lib/runewarp-endpoint/runewarp/installation/binding.json \\
             || fail "enrolled service must not pre-create dynamic-user installation binding state"
           test "$(stat -L -c %i /var/lib/runewarp-endpoint)" = "$(cat /opt/runewarp/endpoint.inode)" \\
             || fail "enrolled restart lost the private state directory inode"
           test -f /var/lib/runewarp-endpoint/smoke-marker || fail "enrolled restart lost state marker"
 
-          # A mismatched identity key must fail closed without generating a replacement key.
+          # A mismatched identity key must fail closed with the binding-mismatch diagnostic.
+          prev_inv="$enrolled_inv"
           runewarp identity init --identity-key /etc/runewarp/other.key
           other_identity="$(runewarp identity show --identity-key /etc/runewarp/other.key)"
           cat > /etc/runewarp/binding.json <<JSON
         {"version":1,"origin":"cloud.example.test:18443","issuer":"https://cloud.example.test:18443","control":"control.example.test:18443","installation_id":"inst_smoke_01","endpoint_identity":"$other_identity"}
         JSON
           chmod 0600 /etc/runewarp/binding.json
-          if systemctl restart runewarp-endpoint.service 2>/dev/null; then
-            sleep 2
-            test "$(systemctl is-active runewarp-endpoint.service 2>/dev/null || true)" != active \\
-              || fail "mismatched enrolled binding should fail closed"
-          fi
+          systemctl restart runewarp-endpoint.service 2>/dev/null || true
+          mismatch_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
+          i=0
+          until [ -n "$mismatch_inv" ] && [ "$mismatch_inv" != "$prev_inv" ] && journalctl --no-pager -u runewarp-endpoint.service "_SYSTEMD_INVOCATION_ID=$mismatch_inv" | grep -q "does not match enrolled installation binding"; do
+            i=$((i + 1))
+            [ "$i" -lt 15 ] || fail "mismatched enrolled binding did not log identity mismatch diagnostic"
+            sleep 1
+            if [ -z "$mismatch_inv" ] || [ "$mismatch_inv" = "$prev_inv" ]; then
+              mismatch_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
+            fi
+          done
+          i=0
+          until [ "$(systemctl is-active runewarp-endpoint.service 2>/dev/null || true)" != active ]; do
+            i=$((i + 1))
+            [ "$i" -lt 10 ] || fail "mismatched enrolled binding should not stay active"
+            sleep 1
+          done
 
-          # Restore the valid binding and confirm clean recovery before stopping.
+          # Restore the valid binding and confirm fresh waiting/reconnecting from the recovered invocation.
+          prev_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
           cat > /etc/runewarp/binding.json <<JSON
         {"version":1,"origin":"cloud.example.test:18443","issuer":"https://cloud.example.test:18443","control":"control.example.test:18443","installation_id":"inst_smoke_01","endpoint_identity":"$endpoint_identity"}
         JSON
@@ -321,8 +351,19 @@ module Runewarp
           rm -f /etc/runewarp/other.key
           systemctl reset-failed runewarp-endpoint.service 2>/dev/null || true
           systemctl restart runewarp-endpoint.service
+          recover_inv="$(systemctl show -p InvocationID --value runewarp-endpoint.service)"
+          test -n "$recover_inv" && test "$recover_inv" != "$prev_inv" \\
+            || fail "recovered restart did not start a new systemd invocation"
+          i=0
+          until journalctl --no-pager -u runewarp-endpoint.service "_SYSTEMD_INVOCATION_ID=$recover_inv" | grep -q "managed session reconnecting: role=endpoint"; do
+            i=$((i + 1))
+            [ "$i" -lt 30 ] || fail "recovered runewarp-endpoint did not emit fresh reconnecting event"
+            sleep 1
+          done
+          journalctl --no-pager -u runewarp-endpoint.service "_SYSTEMD_INVOCATION_ID=$recover_inv" | grep -q "managed session waiting: role=endpoint" \\
+            || fail "recovered runewarp-endpoint did not emit fresh waiting event"
           test "$(systemctl is-active runewarp-endpoint.service 2>/dev/null || true)" = active \\
-            || fail "enrolled runewarp-endpoint did not recover after restoring binding.json"
+            || fail "enrolled runewarp-endpoint did not stay active after restoring binding.json"
         fi
 
         step "Stopping cleanly"

@@ -41,7 +41,7 @@ The Endpoint unit already loads `/etc/runewarp/identity.key` as the `identity.ke
 | Key | Role | Credential line | Config key |
 | --- | --- | --- | --- |
 | Endpoint identity | Endpoint | built in | `identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"` |
-| Enrolled installation binding | Endpoint | `LoadCredential=binding.json:/etc/runewarp/binding.json` | `installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"` |
+| Enrolled installation binding | Endpoint | `LoadCredential=binding.json:/etc/runewarp/binding.json` + runtime staging ([Enrolled Endpoint](#enrolled-endpoint)) | `installation-binding = "/run/runewarp-endpoint/binding.json"` |
 | Self-signed or own-CA Relay certificate key | Relay | `LoadCredential=relay.key:/etc/runewarp/relay.key` | `key-file = "/run/credentials/runewarp-relay.service/relay.key"` |
 | Managed Relay identity | Relay | `LoadCredential=relay-identity.key:/etc/runewarp/relay-identity.key` | `identity-key = "/run/credentials/runewarp-relay.service/relay-identity.key"` |
 | Terminate-mode Service key | Endpoint | `LoadCredential=app.key:/etc/runewarp/app.key` | the Service's `key-file = "/run/credentials/runewarp-endpoint.service/app.key"` |
@@ -108,18 +108,23 @@ To run an enrolled Endpoint at boot before login with no human session on the ho
    sudo rm -rf "$stage"
    ```
 
-2. Add the binding credential in an override (`sudo systemctl edit runewarp-endpoint`):
+2. Add the binding credential and owner-only runtime staging in an override (`sudo systemctl edit runewarp-endpoint`):
 
    ```ini
    [Service]
    LoadCredential=binding.json:/etc/runewarp/binding.json
+   RuntimeDirectory=runewarp-endpoint
+   RuntimeDirectoryMode=0700
+   ExecStartPre=/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json
    ```
 
-3. Write `/etc/runewarp/config.toml` pointing at both credentials (omit `relays` and `control`):
+   Staging `binding.json` into the service's `0700` runtime directory at mode `0400` keeps Runewarp's strict owner-only permission check (`mode & 0o077 == 0`, no symlinks) working across systemd versions that mount `/run/credentials/<unit>` with mode `0550` and a dynamic-user ACL (such as Fedora). `identity.key` stays directly on its `LoadCredential=` path with no extra private key copy.
+
+3. Write `/etc/runewarp/config.toml` pointing at the identity credential and the staged runtime binding (omit `relays` and `control`):
 
    ```toml
    identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
-   installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"
+   installation-binding = "/run/runewarp-endpoint/binding.json"
 
    [[service]]
    name = "default"
@@ -143,7 +148,7 @@ Check the journal to distinguish service states:
 - **Tunnel convergence:** `endpoint assignment convergence: status=unconverged` or `partially-converged` while dialing assigned Relays, then `endpoint tunnel connection connected: ...` and `endpoint assignment convergence: status=converged`.
 - **Reload rejection:** `endpoint config reload: outcome=rejected: <reason>` at WARN; the previous Services keep serving.
 - **Local TLS readiness:** `endpoint Service: <hostnames> -> <backend> (terminate)` for manual Service certificates, and `endpoint acme certificate issued: public-hostname=...` or `endpoint acme cached certificate ready: ...` for Endpoint ACME.
-- **Confirmed incompatibility or retirement vs unknown failure:** `incompatible Control contract: ...` (or `Control's TLS terminator requires TLS 1.3 with X25519MLKEM768`) confirms contract or TLS incompatibility; `managed identity retired by Control (410 Gone)` confirms permanent identity retirement; generic `control SSE response was not status 200 event-stream` or transport errors report an unknown failure without guessing.
+- **Confirmed incompatibility or retirement vs unknown failure:** `incompatible Control contract: ...` (or `Control's TLS terminator requires TLS 1.3 with X25519MLKEM768`) confirms contract or TLS incompatibility on Control; `runewarp cloud enroll` reports confirmed identity or installation retirement explicitly when the management API returns a retirement error; non-`200` Control SSE responses (`401`, `403`, `410`, `5xx`) and transport errors log `control SSE response was not status 200 event-stream` (or the transport error) as an unknown failure without guessing retirement or incompatibility.
 
 Which credential and config updates require restart:
 
@@ -152,11 +157,13 @@ Which credential and config updates require restart:
 
 ### Repair after key loss
 
-Runewarp never generates a replacement key for an enrolled installation. If `/etc/runewarp/identity.key` is lost or corrupted:
+Runewarp never generates a replacement key for an enrolled installation. Keep the existing `/etc/runewarp/binding.json` intact until replacement enrollment succeeds. If `/etc/runewarp/identity.key` is lost or corrupted:
 
 1. Stop the service: `sudo systemctl stop runewarp-endpoint`
-2. Remove the old binding and create a new key: `sudo rm -f /etc/runewarp/binding.json && sudo runewarp identity init --identity-key /etc/runewarp/identity.key`
-3. Enroll the new key explicitly with `runewarp cloud enroll` using a private staging `XDG_STATE_HOME` as above and install the new `/etc/runewarp/binding.json` with mode `0600`.
+2. Provision a replacement key without removing `/etc/runewarp/binding.json` yet:
+   - If `/etc/runewarp/identity.key` is missing: `sudo runewarp identity init --identity-key /etc/runewarp/identity.key`
+   - If `/etc/runewarp/identity.key` exists but is corrupted: `sudo runewarp identity rotate --identity-key /etc/runewarp/identity.key` (or move the corrupted file aside first, then run `identity init`).
+3. Enroll the replacement key explicitly with `runewarp cloud enroll` using a root-owned private staging `XDG_STATE_HOME` as above, then install the new `/etc/runewarp/binding.json` (`sudo install -m 0600 -o root -g root "$stage/runewarp/installation/binding.json" /etc/runewarp/binding.json`) and remove the staging directory (`sudo rm -rf "$stage"`).
 4. Start the service and verify convergence: `sudo systemctl start runewarp-endpoint && journalctl -u runewarp-endpoint -n 50`
 
 If only `/etc/runewarp/binding.json` is lost while `/etc/runewarp/identity.key` is intact, re-run `runewarp cloud enroll --identity-key /etc/runewarp/identity.key` into a staging directory, install the recovered `binding.json`, and restart the service.

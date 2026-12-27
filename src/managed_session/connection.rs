@@ -39,7 +39,6 @@ pub(crate) enum ConnectionError {
     Http(hyper::Error),
     SseRejected,
     HostingSlotOccupied,
-    IdentityRetired,
     SessionIdRejected,
     ContractRejected(ContractMarkerError),
     StateRejected,
@@ -67,9 +66,6 @@ impl fmt::Display for ConnectionError {
             }
             Self::HostingSlotOccupied => formatter.write_str(
                 "control rejected hosting session with 409 Conflict: another hosting Endpoint instance already occupies this identity's hosting slot",
-            ),
-            Self::IdentityRetired => formatter.write_str(
-                "managed identity retired by Control (410 Gone); replace the retired identity key and re-enroll",
             ),
             Self::SessionIdRejected => {
                 formatter.write_str("control SSE response requires one canonical UUIDv7 session ID")
@@ -109,7 +105,6 @@ impl std::error::Error for ConnectionError {
             | Self::ServerName(_)
             | Self::SseRejected
             | Self::HostingSlotOccupied
-            | Self::IdentityRetired
             | Self::SessionIdRejected
             | Self::StateRejected
             | Self::StateRequestTimeout
@@ -363,10 +358,6 @@ where
                     ConnectionError::SseRejected
                 }
             });
-        }
-        SseResponseClass::Retired => {
-            conn_handle.abort();
-            return Err(ConnectionError::IdentityRetired);
         }
         SseResponseClass::RetryableFailure => {
             // Aborting the connection driver closes the entire HTTP/2 session.

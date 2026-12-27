@@ -88,9 +88,19 @@ class SystemdSmokeTest < Minitest::Test
 
     script = File.read("#{@log}.script")
     assert_includes(script, "LoadCredential=binding.json:/etc/runewarp/binding.json")
-    assert_includes(script, 'installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"')
+    assert_includes(script, "RuntimeDirectory=runewarp-endpoint")
+    assert_includes(script, "RuntimeDirectoryMode=0700")
+    assert_includes(
+      script,
+      "ExecStartPre=/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json"
+    )
+    assert_includes(script, 'identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"')
+    assert_includes(script, 'installation-binding = "/run/runewarp-endpoint/binding.json"')
+    refute_includes(script, "/run/runewarp-endpoint/identity.key")
+    assert_includes(script, "_SYSTEMD_INVOCATION_ID=")
     assert_includes(script, "managed session waiting: role=endpoint")
     assert_includes(script, "managed session reconnecting: role=endpoint")
+    assert_includes(script, "does not match enrolled installation binding")
   end
 
   def test_a_failed_run_fails_and_still_removes_the_container

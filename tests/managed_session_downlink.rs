@@ -1697,7 +1697,8 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
 }
 
 #[tokio::test]
-async fn distinguishes_confirmed_retirement_from_incompatibility_and_unknown_failure() {
+async fn non_200_control_errors_stay_unknown_failures_without_guessing_retirement_or_incompatibility()
+ {
     let logs = log_capture::Logs::default();
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -1708,58 +1709,14 @@ async fn distinguishes_confirmed_retirement_from_incompatibility_and_unknown_fai
             .finish(),
     );
 
-    let retired_expected = "managed identity retired by Control (410 Gone)";
     let incompatible_prefix = "incompatible Control contract";
     let unknown_expected = "control SSE response was not status 200 event-stream";
 
-    // Confirmed retirement: 410 Gone with validated runewarp-contract: 2.
-    let material = generate_control_mtls_material("runewarp-participant");
-    let fixture = ControlFixture::start(
-        &material,
-        SseBehavior::StatusWithContract(StatusCode::GONE, "2"),
-    )
-    .await;
-    let dir = tempdir().unwrap();
-    let paths = write_control_ca_and_certs(dir.path(), &material);
-    let retired_before = logs.read().matches(retired_expected).count();
-    let incompatible_before = logs.read().matches(incompatible_prefix).count();
-    let unknown_before = logs.read().matches(unknown_expected).count();
-
-    let mut handle = spawn_role_session(
-        ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
-        fixture.control_address(),
-        &paths,
-    )
-    .await;
-    let event = tokio::time::timeout(
-        Duration::from_secs(5),
-        wait_for_event(&mut handle.event_rx, |event| {
-            matches!(
-                event,
-                ManagedSessionEvent::Applied { .. } | ManagedSessionEvent::Reconnecting { .. }
-            )
-        }),
-    )
-    .await
-    .expect("confirmed retirement should fail and emit Reconnecting");
-    assert!(matches!(event, ManagedSessionEvent::Reconnecting { .. }));
-    let captured = logs.read();
-    assert_eq!(
-        captured.matches(retired_expected).count(),
-        retired_before + 1,
-        "confirmed 410 Gone + contract: 2 must log retirement:\n{captured}"
-    );
-    assert_eq!(
-        captured.matches(incompatible_prefix).count(),
-        incompatible_before
-    );
-    assert_eq!(captured.matches(unknown_expected).count(), unknown_before);
-    handle.stop().await;
-    fixture.shutdown().await;
-
-    // Bare 410 Gone (no contract marker), 401, and 403 stay unknown failures (no guessing).
+    // Without an agreed explicit retirement signal on `/v1/endpoint/events`, 410 Gone (with or
+    // without `runewarp-contract: 2`), 401, and 403 all remain generic retryable failures.
     for behavior in [
         SseBehavior::Status(StatusCode::GONE),
+        SseBehavior::StatusWithContract(StatusCode::GONE, "2"),
         SseBehavior::Status(StatusCode::UNAUTHORIZED),
         SseBehavior::Status(StatusCode::FORBIDDEN),
         SseBehavior::StatusWithContract(StatusCode::FORBIDDEN, "2"),
@@ -1768,7 +1725,6 @@ async fn distinguishes_confirmed_retirement_from_incompatibility_and_unknown_fai
         let fixture = ControlFixture::start(&material, behavior).await;
         let dir = tempdir().unwrap();
         let paths = write_control_ca_and_certs(dir.path(), &material);
-        let retired_before = logs.read().matches(retired_expected).count();
         let incompatible_before = logs.read().matches(incompatible_prefix).count();
         let unknown_before = logs.read().matches(unknown_expected).count();
 
@@ -1796,9 +1752,8 @@ async fn distinguishes_confirmed_retirement_from_incompatibility_and_unknown_fai
             unknown_before + 1,
             "unknown failure must log generic SSE rejection:\n{captured}"
         );
-        assert_eq!(
-            captured.matches(retired_expected).count(),
-            retired_before,
+        assert!(
+            !captured.contains("retired"),
             "unknown failure must not guess retirement:\n{captured}"
         );
         assert_eq!(

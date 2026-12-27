@@ -104,6 +104,9 @@ Examples:
   runewarp cloud endpoint show <ID> --json
   runewarp cloud endpoint rename <ID> <NAME> --expected-version <VERSION>
   runewarp cloud endpoint retire <ID>
+  runewarp cloud grant list
+  runewarp cloud grant create --caller <CALLER_ID> --host <HOST_ID>
+  runewarp cloud grant revoke <GRANT_ID>
   runewarp cloud session list
   runewarp cloud session revoke <ID>
   runewarp cloud logout
@@ -349,6 +352,8 @@ pub enum CloudSubcommand {
     Account(CloudAccountArgs),
     /// Inspect, rename, and retire enrolled Endpoints.
     Endpoint(CloudEndpointArgs),
+    /// Inspect, create, and revoke directional Caller grants between enrolled Endpoints.
+    Grant(CloudGrantArgs),
     /// Inspect and revoke management sessions.
     Session(CloudSessionArgs),
     /// Sign out of the current management session, or all sessions with --all.
@@ -477,6 +482,86 @@ pub struct CloudEndpointRetireArgs {
     #[arg(long = "expected-version", value_name = "VERSION")]
     pub expected_version: Option<u64>,
     /// Emit the retired Endpoint as a single secret-free JSON value on stdout (prompts go to
+    /// stderr).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Inspect, create, and revoke directional Caller grants between enrolled Endpoints",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = CLOUD_EXAMPLES
+)]
+pub struct CloudGrantArgs {
+    #[command(subcommand)]
+    pub command: CloudGrantSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudGrantSubcommand {
+    /// List directional Caller grants for the signed-in account.
+    List(CloudGrantListArgs),
+    /// Create a directional Caller grant allowing one caller Endpoint to open links to one host Endpoint.
+    Create(CloudGrantCreateArgs),
+    /// Revoke a directional Caller grant by immutable ID after interactive confirmation.
+    Revoke(CloudGrantRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudGrantListArgs {
+    /// Filter by immutable caller Endpoint ID.
+    #[arg(long, value_name = "ID")]
+    pub caller: Option<String>,
+    /// Filter by immutable host Endpoint ID.
+    #[arg(long, value_name = "ID")]
+    pub host: Option<String>,
+    /// Emit a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudGrantCreateArgs {
+    /// Immutable caller Endpoint ID that will be allowed to initiate links.
+    #[arg(long, value_name = "ID")]
+    pub caller: String,
+    /// Immutable host Endpoint ID that will receive links from the caller.
+    #[arg(long, value_name = "ID")]
+    pub host: String,
+    /// Optional expected current version of the caller Endpoint for optimistic concurrency.
+    #[arg(long = "caller-version", value_name = "VERSION")]
+    pub caller_version: Option<u64>,
+    /// Optional expected current version of the host Endpoint for optimistic concurrency.
+    #[arg(long = "host-version", value_name = "VERSION")]
+    pub host_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to preserve original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the created or regranted Caller grant as a single secret-free JSON value on stdout
+    /// (prompts go to stderr).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudGrantRevokeArgs {
+    /// Immutable Caller grant ID to revoke.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version of the grant to verify before prompting and revoking.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to preserve original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the revoked Caller grant as a single secret-free JSON value on stdout (prompts go to
     /// stderr).
     #[arg(long)]
     pub json: bool,

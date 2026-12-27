@@ -172,6 +172,8 @@ mod cli_grant_fixture_tests {
         reflect_token_in_enroll_finalize_owner: bool,
         /// Return 409 `proof_replayed` on `POST /v1/enrollments/finalize` when true.
         enroll_finalize_proof_replayed: bool,
+        /// Return an unspecified 409 `{}` on `POST /v1/enrollments/finalize` when true.
+        enroll_finalize_generic_409: bool,
         /// Optional enrollment available callers offered in `POST /v1/enrollments/status`.
         enroll_available_callers: Vec<FixtureEndpoint>,
         /// When true, `POST /v1/enrollments/finalize` with selected callers fails with 409 stale.
@@ -249,6 +251,7 @@ mod cli_grant_fixture_tests {
                 reflect_token_in_enroll_start: false,
                 reflect_token_in_enroll_finalize_owner: false,
                 enroll_finalize_proof_replayed: false,
+                enroll_finalize_generic_409: false,
                 enroll_available_callers: Vec::new(),
                 enroll_stale_callers: false,
                 fail_enroll_finalize_with_503: 0,
@@ -596,6 +599,9 @@ mod cli_grant_fixture_tests {
                     StatusCode::CONFLICT,
                     json!({ "error": "proof_replayed" }),
                 ));
+            }
+            if guard.enroll_finalize_generic_409 {
+                return Ok(json_response(StatusCode::CONFLICT, json!({})));
             }
             if !selected.is_empty() && guard.enroll_stale_callers {
                 return Ok(json_response(
@@ -2157,6 +2163,78 @@ mod cli_grant_fixture_tests {
             assert!(stderr.contains("replayed"), "{stderr}");
             assert!(!stderr.contains("stale selection"), "{stderr}");
             server.state.lock().unwrap().enroll_finalize_proof_replayed = false;
+        }
+
+        // Case 9: Generic 409 `{}` maps to StaleCallerSelection when callers are selected, and NOT when none are selected.
+        {
+            server.state.lock().unwrap().enroll_finalize_generic_409 = true;
+            // With selected caller -> rejected as stale selection.
+            let env_with = CleanMachineEnv::new_signed_out()?;
+            let key_with = env_with.create_identity_key()?;
+            let mut enroll_with = PtyChild::spawn(
+                &env_with,
+                &server,
+                origin_arg,
+                &[
+                    "enroll",
+                    "--identity-key",
+                    key_with.to_str().unwrap(),
+                    "--name",
+                    "edge-409-with",
+                    "--json",
+                ],
+                None,
+            )?;
+            enroll_with
+                .stderr
+                .wait_for("Confirm approving identity", Duration::from_secs(5))?;
+            enroll_with.write_line("y")?;
+            enroll_with
+                .stderr
+                .wait_for("Select existing callers by number", Duration::from_secs(5))?;
+            enroll_with.write_line("1")?;
+            enroll_with.stderr.wait_for(
+                "Confirm granting directional caller access",
+                Duration::from_secs(5),
+            )?;
+            enroll_with.write_line("y")?;
+            let (status, stdout, stderr) = enroll_with.wait()?;
+            assert!(!status.success());
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("stale selection"), "{stderr}");
+
+            // Without selected callers -> generic 409 must NOT report stale selection.
+            let env_none = CleanMachineEnv::new_signed_out()?;
+            let key_none = env_none.create_identity_key()?;
+            let mut enroll_none = PtyChild::spawn(
+                &env_none,
+                &server,
+                origin_arg,
+                &[
+                    "enroll",
+                    "--identity-key",
+                    key_none.to_str().unwrap(),
+                    "--name",
+                    "edge-409-none",
+                    "--json",
+                ],
+                None,
+            )?;
+            enroll_none
+                .stderr
+                .wait_for("Confirm approving identity", Duration::from_secs(5))?;
+            enroll_none.write_line("y")?;
+            enroll_none
+                .stderr
+                .wait_for("Select existing callers by number", Duration::from_secs(5))?;
+            enroll_none.write_line("")?;
+            let (status, stdout, stderr) = enroll_none.wait()?;
+            assert!(!status.success());
+            assert!(stdout.is_empty());
+            assert!(!stderr.contains("stale selection"), "{stderr}");
+            assert!(stderr.contains("409"), "{stderr}");
+
+            server.state.lock().unwrap().enroll_finalize_generic_409 = false;
         }
 
         // Verify ZERO Authorization headers were ever sent to any /v1/enrollments* endpoint across all 4 cases.

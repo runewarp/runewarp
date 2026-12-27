@@ -2146,31 +2146,5 @@ mod tests {
             classify_enrollment_error(StatusCode::CONFLICT, br#"{"error":"already_exists"}"#),
             EnrollmentError::StaleCallerSelection
         ));
-        // With selected callers, explicit errors like 409 proof_replayed must still be preserved,
-        // while an unspecified 409 maps to StaleCallerSelection.
-        assert!(matches!(
-            super::classify_finalize_enrollment_error(
-                StatusCode::CONFLICT,
-                br#"{"error":"proof_replayed"}"#,
-                true
-            ),
-            EnrollmentError::ProofReplayed
-        ));
-        assert!(matches!(
-            super::classify_finalize_enrollment_error(
-                StatusCode::CONFLICT,
-                br#"{"error":"owner_mismatch"}"#,
-                true
-            ),
-            EnrollmentError::OwnerMismatch
-        ));
-        assert!(matches!(
-            super::classify_finalize_enrollment_error(StatusCode::CONFLICT, br#"{}"#, true),
-            EnrollmentError::StaleCallerSelection
-        ));
-        assert!(!matches!(
-            super::classify_finalize_enrollment_error(StatusCode::CONFLICT, br#"{}"#, false),
-            EnrollmentError::StaleCallerSelection
-        ));
     }
 }

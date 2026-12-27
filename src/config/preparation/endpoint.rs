@@ -656,4 +656,91 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn enrolled_binding_propagates_expected_identity_and_rejects_post_resolution_key_swap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use crate::cloud::{INSTALLATION_SCHEMA_VERSION, InstallationBinding, InstallationStore};
+        use crate::config::endpoint::validate_resolved_endpoint_config;
+
+        let tempdir = tempdir()?;
+        let bound_key = tempdir.path().join("bound-identity.key");
+        let other_key = tempdir.path().join("other-identity.key");
+        crate::init_identity_key(&bound_key)?;
+        crate::init_identity_key(&other_key)?;
+        let bound_identity = crate::IdentityKey::read(&bound_key)?.endpoint_identity();
+
+        let store = InstallationStore::new(tempdir.path().join("installation"));
+        let binding = InstallationBinding {
+            version: INSTALLATION_SCHEMA_VERSION,
+            origin: "cloud.example.test:8443".to_owned(),
+            issuer: "https://cloud.example.test:8443".to_owned(),
+            control: crate::ControlAddress::parse("control.example.test:8443")?,
+            installation_id: "inst_prop_01".to_owned(),
+            endpoint_identity: bound_identity.clone(),
+        };
+        store.save_if_unchanged(None, &binding)?;
+
+        let load_binding = || store.load();
+        let run_prepared = prepare_selected_endpoint_config(
+            SelectedEndpointConfig::None,
+            &EndpointRuntimeArgs::default(),
+            &|| Ok(bound_key.clone()),
+            &load_binding,
+            super::ConfigErrorDetail::Detailed,
+        )?;
+        let run_config = validate_resolved_endpoint_config(run_prepared)?;
+        assert_eq!(
+            run_config
+                .control
+                .as_ref()
+                .and_then(|c| c.expected_identity.as_ref()),
+            Some(&bound_identity)
+        );
+
+        let connect_prepared = prepare_selected_endpoint_config(
+            SelectedEndpointConfig::None,
+            &EndpointRuntimeArgs::connect("peer/ssh"),
+            &|| Ok(bound_key.clone()),
+            &load_binding,
+            super::ConfigErrorDetail::Detailed,
+        )?;
+        let connect_config = validate_resolved_endpoint_config(connect_prepared)?;
+        assert_eq!(
+            connect_config
+                .control
+                .as_ref()
+                .and_then(|c| c.expected_identity.as_ref()),
+            Some(&bound_identity)
+        );
+
+        // Swap the key file on disk AFTER config resolution.
+        fs::copy(&other_key, &bound_key)?;
+
+        let run_err = crate::EndpointRuntime::prepare(
+            &run_config,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .err()
+        .expect("EndpointRuntime::prepare must reject key swapped after binding resolution");
+        assert!(
+            run_err.to_string().contains("identity fingerprint changed"),
+            "unexpected prepare error: {run_err}"
+        );
+
+        let connect_err = crate::run_connect(&connect_config, std::future::pending::<()>())
+            .await
+            .expect_err("run_connect must reject key swapped after binding resolution");
+        assert!(
+            connect_err
+                .to_string()
+                .contains("identity fingerprint changed"),
+            "unexpected connect error: {connect_err}"
+        );
+
+        Ok(())
+    }
 }

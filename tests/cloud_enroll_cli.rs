@@ -426,11 +426,22 @@ mod cli_enroll_fixture_tests {
         committed_installation_id: Option<String>,
     }
 
+    #[derive(Clone, Debug)]
+    struct CommittedInstallation {
+        installation_id: String,
+        endpoint_identity: String,
+        owner_account_id: String,
+        owner_user_id: String,
+        retired: bool,
+    }
+
     struct ServerState {
         config: FixtureConfig,
         next_challenge_seq: u64,
         challenges: HashMap<String, IssuedChallenge>,
         enrollment: Option<ActiveEnrollment>,
+        committed_installation: Option<CommittedInstallation>,
+        enforce_stateful_installation: bool,
         requests: Vec<RecordedRequest>,
         verified_proof_count: usize,
         verified_consent_count: usize,
@@ -492,6 +503,8 @@ mod cli_enroll_fixture_tests {
                 next_challenge_seq: 0,
                 challenges: HashMap::new(),
                 enrollment: None,
+                committed_installation: None,
+                enforce_stateful_installation: false,
                 requests: Vec::new(),
                 verified_proof_count: 0,
                 verified_consent_count: 0,
@@ -1187,11 +1200,43 @@ mod cli_enroll_fixture_tests {
                     }
                     st.verified_consent_count += 1;
 
-                    let action = st
-                        .config
-                        .finalize_replies
-                        .pop_front()
-                        .unwrap_or(ScriptedFinalizeReply::CommitAndReturn);
+                    let action = if st.enforce_stateful_installation
+                        && st.config.finalize_replies.is_empty()
+                    {
+                        if let Some(existing) = st.committed_installation.as_ref() {
+                            if existing.retired {
+                                ScriptedFinalizeReply::IdentityRetiredError
+                            } else if expected_id != existing.endpoint_identity {
+                                ScriptedFinalizeReply::DeniedError
+                            } else if expected_owner_account != existing.owner_account_id
+                                || expected_owner_user != existing.owner_user_id
+                            {
+                                ScriptedFinalizeReply::OwnerMismatchError
+                            } else {
+                                let recovered_id = existing.installation_id.clone();
+                                st.enrollment.as_mut().unwrap().committed_installation_id =
+                                    Some(recovered_id);
+                                ScriptedFinalizeReply::CommitAndReturn
+                            }
+                        } else {
+                            let minted_id = "inst_stateful_7c9a".to_owned();
+                            st.committed_installation = Some(CommittedInstallation {
+                                installation_id: minted_id.clone(),
+                                endpoint_identity: expected_id.clone(),
+                                owner_account_id: expected_owner_account.clone(),
+                                owner_user_id: expected_owner_user.clone(),
+                                retired: false,
+                            });
+                            st.enrollment.as_mut().unwrap().committed_installation_id =
+                                Some(minted_id);
+                            ScriptedFinalizeReply::CommitAndReturn
+                        }
+                    } else {
+                        st.config
+                            .finalize_replies
+                            .pop_front()
+                            .unwrap_or(ScriptedFinalizeReply::CommitAndReturn)
+                    };
                     match action {
                         ScriptedFinalizeReply::UncertainHttp503 => {
                             let enr = st.enrollment.as_mut().unwrap();
@@ -4293,7 +4338,8 @@ mod cli_enroll_fixture_tests {
         ind_control.stop().await;
 
         // Explicit Static (`--relays`) CLI subprocess with the enrolled XDG_STATE_HOME and
-        // `other_key_path` must start in Static mode (refusing nothing about `binding.json`).
+        // `other_key_path` must start in Static mode and emit its Static Relay dial event (never
+        // consulting or failing on `binding.json`).
         let mut static_child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
             .env("HOME", tempdir.path())
             .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
@@ -4301,6 +4347,8 @@ mod cli_enroll_fixture_tests {
             .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
             .args([
                 "run",
+                "--log-level",
+                "debug",
                 "--relays",
                 "127.0.0.1.invalid:443",
                 "--identity-key",
@@ -4309,74 +4357,22 @@ mod cli_enroll_fixture_tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            static_child.try_wait()?.is_none(),
-            "explicit Static `runewarp run --relays` must stay running instead of failing on enrolled binding"
-        );
+        let (static_stderr_cap, static_stderr_reader) =
+            StreamCapture::spawn_reader(static_child.stderr.take().expect("piped stderr"));
+        static_stderr_cap.wait_for(
+            "relay-address=127.0.0.1.invalid:443",
+            Duration::from_secs(5),
+        )?;
         let static_pid = Pid::from_raw(static_child.id() as i32).expect("valid child pid");
         let _ = kill_process(static_pid, Signal::TERM);
-        let static_out = static_child.wait_with_output()?;
-        let static_stderr = String::from_utf8_lossy(&static_out.stderr);
+        let _ = static_child.wait()?;
+        let _ = static_stderr_reader.join();
+        let static_stderr = static_stderr_cap.snapshot();
         assert!(
-            !static_stderr.contains("installation binding"),
-            "Static mode must not consult or fail on installation binding: {static_stderr}"
+            !static_stderr.contains("installation binding")
+                && !static_stderr.contains(control_host),
+            "Static mode must dial its configured Relay without consulting enrolled Control: {static_stderr}"
         );
-
-        // 7. Runtime startup rejects a key replaced AFTER config resolution (TOCTOU guard) on
-        //    both `EndpointRuntime::prepare` (hosting) and `run_connect` (caller).
-        let mut resolved_for_run = runewarp::EndpointConfigSource::from_cli(
-            None,
-            runewarp::EndpointRuntimeArgs::default()
-                .flag("control", format!("{control_host}:{recorded_port}"))
-                .flag("ca-file", control_ca_path.to_str().unwrap())
-                .flag("identity-key", default_key_path.to_str().unwrap()),
-        )?
-        .resolve()?;
-        resolved_for_run
-            .control
-            .as_mut()
-            .expect("control present")
-            .expected_identity = Some(enrolled_identity.clone());
-        let mut resolved_for_connect = runewarp::EndpointConfigSource::from_cli(
-            None,
-            runewarp::EndpointRuntimeArgs::connect("peer/ssh")
-                .flag("control", format!("{control_host}:{recorded_port}"))
-                .flag("ca-file", control_ca_path.to_str().unwrap())
-                .flag("identity-key", default_key_path.to_str().unwrap()),
-        )?
-        .resolve()?;
-        resolved_for_connect
-            .control
-            .as_mut()
-            .expect("control present")
-            .expected_identity = Some(enrolled_identity.clone());
-
-        // Swap the key file on disk AFTER config resolution.
-        std::fs::copy(&other_key_path, &default_key_path)?;
-        let run_err = runewarp::EndpointRuntime::prepare(
-            &resolved_for_run,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        )
-        .await
-        .err()
-        .expect("EndpointRuntime::prepare must reject key swapped after config resolution");
-        assert!(
-            run_err.to_string().contains("identity fingerprint changed"),
-            "unexpected prepare error: {run_err}"
-        );
-        let connect_err =
-            runewarp::run_connect(&resolved_for_connect, std::future::pending::<()>())
-                .await
-                .expect_err("run_connect must reject key swapped after config resolution");
-        assert!(
-            connect_err
-                .to_string()
-                .contains("identity fingerprint changed"),
-            "unexpected connect error: {connect_err}"
-        );
-        std::fs::write(&default_key_path, &backup_key)?;
-        std::fs::set_permissions(&default_key_path, std::fs::Permissions::from_mode(0o600))?;
 
         control_server.stop().await;
         Ok(())
@@ -4394,7 +4390,8 @@ mod cli_enroll_fixture_tests {
         let other_key_path = tempdir.path().join("other.key");
         let other_identity = create_p256_identity_key(&other_key_path)?;
 
-        // 1. Initial independent `cloud enroll` (no human token stored).
+        // 1. Initial independent `cloud enroll` (no human token stored) against a stateful
+        //    fixture server that retains the committed installation record across recovery.
         let server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -4404,6 +4401,11 @@ mod cli_enroll_fixture_tests {
             cfg
         })
         .await?;
+        {
+            let mut st = server.state.lock().unwrap();
+            st.enforce_stateful_installation = true;
+            st.config.finalize_replies.clear();
+        }
         let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &server,
@@ -4492,7 +4494,15 @@ mod cli_enroll_fixture_tests {
             "existing-binding refusals must happen before any network request"
         );
 
-        // 3. Remove ONLY the metadata file (`binding.json`), leaving `identity.key` intact.
+        // 3. Record the initially persisted installation ID, then remove ONLY the metadata file
+        //    (`binding.json`), leaving `identity.key` intact.
+        let initial_binding: Value =
+            serde_json::from_str(&std::fs::read_to_string(&binding_path)?)?;
+        let original_binding_id = initial_binding["installation_id"]
+            .as_str()
+            .expect("initial installation_id")
+            .to_owned();
+        assert_eq!(original_binding_id, "inst_stateful_7c9a");
         std::fs::remove_file(&binding_path)?;
         assert!(key_path.is_file());
         let run_without_meta = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
@@ -4505,18 +4515,15 @@ mod cli_enroll_fixture_tests {
         assert!(!run_without_meta.status.success());
         assert!(!binding_path.exists());
 
-        // 4. Recovery refusal cases against the SAME stateful server (same port, same origin,
-        //    retaining the original installation ID `inst_test_01`, active key, and owner):
-        //    (a) Different key (`other_key_path`) submits a genuinely different key -> server
-        //        sees `other_identity` and rejects; no `binding.json` written.
-        //    (b) Same key approved by a different owner -> server rejects with `owner_mismatch`;
-        //        no `binding.json` written.
-        //    (c) Same key when marked retired on the server -> server rejects with
-        //        `identity_retired`; no `binding.json` written.
-        //    (d) Server returning a different key in finalize 200 -> client rejects; no
-        //        `binding.json` written.
+        // 4. Recovery refusal cases derived from the stateful server's retained
+        //    `CommittedInstallation` record (NO scripted finalize errors for the three server-side
+        //    policy checks):
+        //    (a) Different key (`other_key_path`) -> server rejects against committed key.
+        //    (b) Same key approved by a different owner -> server rejects with `owner_mismatch`.
+        //    (c) Same key when marked retired on the committed record -> server rejects with
+        //        `identity_retired`.
+        //    (d) Malicious server returning a different key in finalize 200 -> client rejects.
         let original_port = server.port();
-        let original_binding_id = "inst_test_01";
         let different_owner = json!({
             "account_id": "acc_other_999",
             "account_name": "Other Org",
@@ -4526,50 +4533,61 @@ mod cli_enroll_fixture_tests {
         });
         let orig_owner = server.state.lock().unwrap().config.default_owner.clone();
 
-        let recovery_rejections: [(&Path, Value, ScriptedFinalizeReply, &str, String); 4] = [
+        let recovery_rejections = [
             (
-                &other_key_path,
+                other_key_path.as_path(),
                 orig_owner.clone(),
-                ScriptedFinalizeReply::DeniedError,
+                false,
+                None,
                 "denied",
                 other_identity.to_string(),
             ),
             (
-                &key_path,
+                key_path.as_path(),
                 different_owner,
-                ScriptedFinalizeReply::OwnerMismatchError,
+                false,
+                None,
                 "owner",
                 active_identity.to_string(),
             ),
             (
-                &key_path,
+                key_path.as_path(),
                 orig_owner.clone(),
-                ScriptedFinalizeReply::IdentityRetiredError,
+                true,
+                None,
                 "retired",
                 active_identity.to_string(),
             ),
             (
-                &key_path,
+                key_path.as_path(),
                 orig_owner.clone(),
-                ScriptedFinalizeReply::MismatchedKeyIn200 {
+                false,
+                Some(ScriptedFinalizeReply::MismatchedKeyIn200 {
                     endpoint_identity: other_identity.to_string(),
-                },
+                }),
                 "endpoint_identity",
                 active_identity.to_string(),
             ),
         ];
 
-        for (selected_key, poll_owner, reply, expected_err, expected_submitted_key) in
-            recovery_rejections
+        for (
+            selected_key,
+            poll_owner,
+            mark_retired,
+            scripted_override,
+            expected_err,
+            expected_submitted_key,
+        ) in recovery_rejections
         {
             let req_start = {
                 let mut st = server.state.lock().unwrap();
                 st.enrollment = None;
+                st.committed_installation.as_mut().unwrap().retired = mark_retired;
                 st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
                     installation_name: None,
                     owner: poll_owner,
                 }]);
-                st.config.finalize_replies = VecDeque::from([reply]);
+                st.config.finalize_replies = scripted_override.into_iter().collect();
                 st.requests.len()
             };
             let mut proc = PtyProcess::spawn(
@@ -4615,16 +4633,18 @@ mod cli_enroll_fixture_tests {
         }
 
         // 5. Fresh same-active-key approval with the original owner against the SAME stateful
-        //    server recovers `binding.json` with the exact original installation ID, origin, and
+        //    server (with retirement cleared and no scripted finalize override) recovers
+        //    `binding.json` with the exact initially persisted installation ID, origin, and
         //    Control address.
         {
             let mut st = server.state.lock().unwrap();
             st.enrollment = None;
+            st.committed_installation.as_mut().unwrap().retired = false;
             st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
                 installation_name: None,
                 owner: orig_owner,
             }]);
-            st.config.finalize_replies = VecDeque::from([ScriptedFinalizeReply::CommitAndReturn]);
+            st.config.finalize_replies.clear();
         }
         let mut proc = PtyProcess::spawn(
             tempdir.path(),

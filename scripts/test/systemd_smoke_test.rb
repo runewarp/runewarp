@@ -85,6 +85,12 @@ class SystemdSmokeTest < Minitest::Test
     assert(calls.any? { |call| call.start_with?("cp #{@dist}/runewarp-#{VERSION}-1.x86_64.rpm ") })
     assert_equal(2, calls.count { |call| call.start_with?("rm --force runewarp-systemd-smoke-") })
     assert_includes(result.stderr, "    ==> live output")
+
+    script = File.read("#{@log}.script")
+    assert_includes(script, "LoadCredential=binding.json:/etc/runewarp/binding.json")
+    assert_includes(script, 'installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"')
+    assert_includes(script, "managed session waiting: role=endpoint")
+    assert_includes(script, "managed session reconnecting: role=endpoint")
   end
 
   def test_a_failed_run_fails_and_still_removes_the_container

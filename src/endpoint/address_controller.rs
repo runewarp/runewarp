@@ -602,6 +602,9 @@ impl AddressController {
                                 .set_assigned(&addresses)
                                 .unwrap_or_else(|| convergence.current());
                             crate::runtime_log::endpoint_assignment_convergence(status);
+                            if addresses.is_empty() {
+                                crate::runtime_log::endpoint_assignment_idle();
+                            }
                             self.replace_intent_with_factory(&addresses, &factory);
                             let _ = done.send(Ok(()));
                         }

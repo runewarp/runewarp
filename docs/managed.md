@@ -110,7 +110,7 @@ Core does not follow redirects, honor `Retry-After`, or attach hostname selector
 
 Core uses no other paths, including the pre-release `/v1/server/*` and `/v1/client/*`. The pre-release input fields `public_hostnames`, `client_identities`, and `server_addresses` are unknown fields that Core skips, so a snapshot that carries them without `visitor_hostnames`, `allow_hosts`, or `relays` fails validation as missing those fields. Core never emits the pre-release Endpoint state field `servers`.
 
-SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, wrong media types and a missing, repeated or different `runewarp-contract` all fail the session and trigger reconnect. A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
+SSE status `204`, redirects, other non-success statuses, missing `Content-Type`, wrong media types and a missing, repeated or different `runewarp-contract` all fail the session and trigger reconnect. A `410 Gone` response carrying a valid `runewarp-contract: 2` header is logged distinctly as confirmed identity retirement (whereas bare `410`, `401`, `403`, `400`, or `5xx` responses stay generic retryable failures without guessing retirement or incompatibility). A state write that is not exact `204` with an already-ended empty body also fails the session and triggers reconnect.
 
 ## Contract marker
 

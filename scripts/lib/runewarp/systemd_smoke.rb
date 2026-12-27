@@ -269,6 +269,62 @@ module Runewarp
           test "$(main_pid "runewarp-$role.service")" != "$(cat "/opt/runewarp/$role.pid")" || fail "runewarp-$role did not restart"
         done
 
+        if runewarp run --help 2>&1 | grep -q -- '--installation-binding'; then
+          step "Exercising enrolled Endpoint credentials and offline boot waiting"
+          printf '127.0.0.1 control.example.test\\n' >> /etc/hosts
+          cat > /etc/runewarp/binding.json <<JSON
+        {"version":1,"origin":"cloud.example.test:18443","issuer":"https://cloud.example.test:18443","control":"control.example.test:18443","installation_id":"inst_smoke_01","endpoint_identity":"$endpoint_identity"}
+        JSON
+          chmod 0600 /etc/runewarp/binding.json
+          mkdir -p /etc/systemd/system/runewarp-endpoint.service.d
+          printf '[Service]\\nLoadCredential=binding.json:/etc/runewarp/binding.json\\n' > /etc/systemd/system/runewarp-endpoint.service.d/binding.conf
+          cat > /etc/runewarp/config.toml <<TOML
+        identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
+        installation-binding = "/run/credentials/runewarp-endpoint.service/binding.json"
+        TOML
+          systemctl daemon-reload
+          systemctl restart runewarp-endpoint.service
+          i=0
+          until journalctl --no-pager -u runewarp-endpoint.service | grep -q "managed session reconnecting: role=endpoint"; do
+            i=$((i + 1))
+            [ "$i" -lt 30 ] || fail "enrolled runewarp-endpoint did not enter offline waiting with backoff"
+            sleep 1
+          done
+          journalctl --no-pager -u runewarp-endpoint.service | grep -q "managed session waiting: role=endpoint" \\
+            || fail "enrolled runewarp-endpoint did not log managed session waiting"
+          cmp -s /run/credentials/runewarp-endpoint.service/binding.json /etc/runewarp/binding.json \\
+            || fail "the Endpoint binding credential differs from /etc/runewarp/binding.json"
+          test ! -e /var/lib/runewarp-endpoint/runewarp/installation/binding.json \\
+            || fail "enrolled service must not pre-create dynamic-user installation binding state"
+          test "$(stat -L -c %i /var/lib/runewarp-endpoint)" = "$(cat /opt/runewarp/endpoint.inode)" \\
+            || fail "enrolled restart lost the private state directory inode"
+          test -f /var/lib/runewarp-endpoint/smoke-marker || fail "enrolled restart lost state marker"
+
+          # A mismatched identity key must fail closed without generating a replacement key.
+          runewarp identity init --identity-key /etc/runewarp/other.key
+          other_identity="$(runewarp identity show --identity-key /etc/runewarp/other.key)"
+          cat > /etc/runewarp/binding.json <<JSON
+        {"version":1,"origin":"cloud.example.test:18443","issuer":"https://cloud.example.test:18443","control":"control.example.test:18443","installation_id":"inst_smoke_01","endpoint_identity":"$other_identity"}
+        JSON
+          chmod 0600 /etc/runewarp/binding.json
+          if systemctl restart runewarp-endpoint.service 2>/dev/null; then
+            sleep 2
+            test "$(systemctl is-active runewarp-endpoint.service 2>/dev/null || true)" != active \\
+              || fail "mismatched enrolled binding should fail closed"
+          fi
+
+          # Restore the valid binding and confirm clean recovery before stopping.
+          cat > /etc/runewarp/binding.json <<JSON
+        {"version":1,"origin":"cloud.example.test:18443","issuer":"https://cloud.example.test:18443","control":"control.example.test:18443","installation_id":"inst_smoke_01","endpoint_identity":"$endpoint_identity"}
+        JSON
+          chmod 0600 /etc/runewarp/binding.json
+          rm -f /etc/runewarp/other.key
+          systemctl reset-failed runewarp-endpoint.service 2>/dev/null || true
+          systemctl restart runewarp-endpoint.service
+          test "$(systemctl is-active runewarp-endpoint.service 2>/dev/null || true)" = active \\
+            || fail "enrolled runewarp-endpoint did not recover after restoring binding.json"
+        fi
+
         step "Stopping cleanly"
         systemctl stop runewarp-endpoint.service runewarp-relay.service
         for unit in $units; do

@@ -679,6 +679,16 @@ pub fn endpoint_assignment_convergence(status: crate::EndpointAssignmentConverge
     );
 }
 
+pub fn endpoint_assignment_idle() {
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "endpoint assignment idle",
+            [("assigned-relays", Cow::Borrowed("0"))],
+        ),
+    );
+}
+
 pub fn endpoint_tunnel_disconnected(
     configured_relay_addr: &str,
     resolved_relay_addr: SocketAddr,
@@ -1301,6 +1311,17 @@ pub fn endpoint_tunnel_candidate_aborted(configured_relay_addr: &str, reason: &s
                 ("reason", Cow::Borrowed(reason)),
             ],
         ),
+    );
+}
+
+pub fn managed_session_waiting(role: ManagedSessionRole) {
+    let role = match role {
+        ManagedSessionRole::Relay(_) => "relay",
+        ManagedSessionRole::Endpoint(_) => "endpoint",
+    };
+    emit(
+        EventLevel::Info,
+        &event_line("managed session waiting", [("role", Cow::Borrowed(role))]),
     );
 }
 

@@ -2724,6 +2724,7 @@ mod tests {
                 address: ControlAddress::parse("control.example.test").unwrap(),
                 trust: ControlTrust::System,
                 expected_identity: None,
+                installation_binding: None,
             }),
             admission: crate::EndpointAdmission::Managed,
             overrides: Default::default(),

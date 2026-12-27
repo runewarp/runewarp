@@ -324,6 +324,10 @@ where
         )));
     }
 
+    crate::runtime_log::managed_session_waiting(crate::ManagedSessionRole::Endpoint(
+        crate::EndpointSessionRole::Hosting,
+    ));
+
     let (session_stop_tx, session_stop_rx) = oneshot::channel();
     let session_runtime = session.run(
         &mut adapter,

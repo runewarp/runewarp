@@ -11,6 +11,9 @@ pub(crate) enum SseResponseClass {
     Success,
     /// Status 409 Conflict (for example, an occupied hosting slot or conflicting Relay generation).
     Conflict,
+    /// Status 410 Gone with a validated `runewarp-contract: 2` header confirming permanent
+    /// identity or installation retirement by Control.
+    Retired,
     /// Any other outcome: retry by replacing the Managed session.
     RetryableFailure,
 }
@@ -30,6 +33,9 @@ pub(crate) enum StateResponseClass {
 pub(crate) fn classify_sse_response(status: StatusCode, headers: &HeaderMap) -> SseResponseClass {
     if status == StatusCode::CONFLICT {
         return SseResponseClass::Conflict;
+    }
+    if status == StatusCode::GONE && super::contract::validate(headers).is_ok() {
+        return SseResponseClass::Retired;
     }
     if status.is_redirection() {
         return SseResponseClass::RetryableFailure;
@@ -177,6 +183,32 @@ mod tests {
         assert_eq!(
             classify_sse_response(StatusCode::CONFLICT, &HeaderMap::new()),
             SseResponseClass::Conflict
+        );
+    }
+
+    #[test]
+    fn classifies_410_gone_with_contract_marker_as_retired_and_bare_410_as_retryable() {
+        let mut confirmed = HeaderMap::new();
+        confirmed.insert("runewarp-contract", HeaderValue::from_static("2"));
+        assert_eq!(
+            classify_sse_response(StatusCode::GONE, &confirmed),
+            SseResponseClass::Retired
+        );
+
+        // Bare 410 or mismatched contract marker stays unknown retryable failure (no guessing).
+        assert_eq!(
+            classify_sse_response(StatusCode::GONE, &HeaderMap::new()),
+            SseResponseClass::RetryableFailure
+        );
+        let mut wrong_contract = HeaderMap::new();
+        wrong_contract.insert("runewarp-contract", HeaderValue::from_static("1"));
+        assert_eq!(
+            classify_sse_response(StatusCode::GONE, &wrong_contract),
+            SseResponseClass::RetryableFailure
+        );
+        assert_eq!(
+            classify_sse_response(StatusCode::FORBIDDEN, &confirmed),
+            SseResponseClass::RetryableFailure
         );
     }
 

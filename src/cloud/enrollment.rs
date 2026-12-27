@@ -331,7 +331,7 @@ impl fmt::Display for EnrollmentError {
                 "enrollment requires an interactive terminal for approving-identity confirmation",
             ),
             Self::PreSuppliedConfirmation => formatter.write_str(
-                "enrollment aborted: pre-supplied terminal input was already queued before displaying approval details",
+                "enrollment aborted: pre-supplied terminal input was already queued before confirmation was requested",
             ),
             Self::TerminalInputClosed => {
                 formatter.write_str("enrollment aborted: terminal input closed before completion")

@@ -11,6 +11,7 @@ mod cli_enroll_fixture_tests {
     use std::os::fd::AsFd as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command as StdCommand, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -317,6 +318,11 @@ mod cli_enroll_fixture_tests {
         Pending,
         SlowDown,
         Delayed(Duration),
+        WaitThenApprove {
+            gate: Arc<AtomicBool>,
+            installation_name: Option<String>,
+            owner: Value,
+        },
         Approved {
             installation_name: Option<String>,
             owner: Value,
@@ -427,6 +433,7 @@ mod cli_enroll_fixture_tests {
         verified_proof_count: usize,
         verified_consent_count: usize,
         finalize_challenge_issued: bool,
+        tls_stall_entered: bool,
     }
 
     struct EnrollmentFixtureServer {
@@ -487,6 +494,7 @@ mod cli_enroll_fixture_tests {
                 verified_proof_count: 0,
                 verified_consent_count: 0,
                 finalize_challenge_issued: false,
+                tls_stall_entered: false,
             }));
             let state_clone = Arc::clone(&state);
 
@@ -499,8 +507,11 @@ mod cli_enroll_fixture_tests {
                     let state = Arc::clone(&state_clone);
                     tokio::spawn(async move {
                         let tls_stall = {
-                            let st = state.lock().unwrap();
+                            let mut st = state.lock().unwrap();
                             if st.finalize_challenge_issued {
+                                if st.config.stall_tls_after_finalize_challenge.is_some() {
+                                    st.tls_stall_entered = true;
+                                }
                                 st.config.stall_tls_after_finalize_challenge
                             } else {
                                 None
@@ -974,6 +985,42 @@ mod cli_enroll_fixture_tests {
                                 StatusCode::OK,
                                 json!({ "status": "pending" }).to_string(),
                             ))
+                        }
+                        ScriptedPollReply::WaitThenApprove {
+                            gate,
+                            installation_name,
+                            owner,
+                        } => {
+                            if !gate.load(Ordering::SeqCst) {
+                                st.config.poll_replies.push_front(
+                                    ScriptedPollReply::WaitThenApprove {
+                                        gate,
+                                        installation_name,
+                                        owner,
+                                    },
+                                );
+                                Ok(json_response(
+                                    StatusCode::OK,
+                                    json!({ "status": "pending" }).to_string(),
+                                ))
+                            } else {
+                                let enr = st.enrollment.as_mut().unwrap();
+                                let approved_name = installation_name
+                                    .unwrap_or_else(|| enr.installation_name.clone());
+                                enr.approved_name = Some(approved_name.clone());
+                                enr.approved_owner = Some(owner.clone());
+                                let enrollment_id = enr.enrollment_id.clone();
+                                Ok(json_response(
+                                    StatusCode::OK,
+                                    json!({
+                                        "status": "approved",
+                                        "enrollment_id": enrollment_id,
+                                        "installation_name": approved_name,
+                                        "approving_identity": owner
+                                    })
+                                    .to_string(),
+                                ))
+                            }
                         }
                         ScriptedPollReply::Denied => Ok(json_response(
                             StatusCode::OK,
@@ -1529,15 +1576,15 @@ mod cli_enroll_fixture_tests {
 
         // Case 4: Blocked stdout pipe during approval display + `y\n` typed while blocked must
         // still be rejected after approval details flush and before confirmation prompt.
+        let approve_gate = Arc::new(AtomicBool::new(false));
+        let approve_gate_server = Arc::clone(&approve_gate);
         let blocked_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
-            cfg.poll_replies = VecDeque::from([
-                ScriptedPollReply::Delayed(Duration::from_millis(150)),
-                ScriptedPollReply::Approved {
-                    installation_name: None,
-                    owner: cfg.default_owner.clone(),
-                },
-            ]);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::WaitThenApprove {
+                gate: approve_gate_server,
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
             cfg
         })
         .await?;
@@ -1642,6 +1689,9 @@ mod cli_enroll_fixture_tests {
         fcntl_setfl(&pipe_writer, OFlags::empty())?;
         drop(pipe_writer);
 
+        // Only release server approval AFTER the stdout pipe is full and blocking mode is restored.
+        approve_gate.store(true, Ordering::SeqCst);
+
         // Wait until the server delivers approval so the child blocks writing approval details.
         let wait_approved = Instant::now() + Duration::from_secs(5);
         while blocked_server
@@ -1658,17 +1708,20 @@ mod cli_enroll_fixture_tests {
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // Send `y\n` while stdout is blocked writing approval details, then drain stdout.
+        // Send `y\n` while stdout is blocked writing approval details, then drain and capture stdout.
         master_file.write_all(b"y\n")?;
         master_file.flush()?;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let drain_thread = std::thread::spawn(move || {
+        let drain_thread = std::thread::spawn(move || -> String {
             let mut sink = [0u8; 4096];
+            let mut captured = Vec::new();
             while let Ok(n) = pipe_reader.read(&mut sink) {
                 if n == 0 {
                     break;
                 }
+                captured.extend_from_slice(&sink[..n]);
             }
+            String::from_utf8_lossy(&captured).into_owned()
         });
 
         let wait_exit = Instant::now() + Duration::from_secs(5);
@@ -1679,11 +1732,21 @@ mod cli_enroll_fixture_tests {
             assert!(Instant::now() < wait_exit, "blocked-output child timed out");
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        let _ = drain_thread.join();
+        let drained_stdout = drain_thread.join().unwrap();
         let _ = stderr_thread.join();
         let blocked_stderr = stderr_cap.snapshot();
         assert!(!status.success());
         assert!(blocked_stderr.contains("pre-supplied"), "{blocked_stderr}");
+        assert!(
+            drained_stdout.contains("Approving account:")
+                && drained_stdout.contains("acct_test_01")
+                && drained_stdout.contains("Endpoint identity:"),
+            "complete approval details must have flushed before rejecting queued input"
+        );
+        assert!(
+            !drained_stdout.contains("Confirm approving identity"),
+            "confirmation prompt must not be printed when queued input is rejected"
+        );
         assert!(
             !blocked_server
                 .state
@@ -1753,9 +1816,9 @@ mod cli_enroll_fixture_tests {
             &[],
         )?;
         proc.wait_for_stdout("Installation name [", Duration::from_secs(5))?;
-        // Send partial text + Ctrl-D twice (flushes partial text, then EOF) and close PTY.
+        // Send partial text + Ctrl-D twice (flushes partial text, then EOF) keeping PTY master
+        // open so Darwin does not discard buffered partial input before the child reads it.
         proc.write_tty("partial-edge\x04\x04")?;
-        proc.close_tty();
         let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
         assert!(!status.success());
         assert!(stderr.contains("terminal input closed"), "{stderr}");
@@ -1987,8 +2050,8 @@ mod cli_enroll_fixture_tests {
             "Confirm approving identity and complete enrollment? [y/N]: ",
             Duration::from_secs(5),
         )?;
+        // Keep PTY master open so Ctrl-D delivers partial `y` followed by EOF without discarding.
         proc.write_tty("y\x04\x04")?;
-        proc.close_tty();
         let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
         assert!(!status.success());
         assert!(
@@ -3065,7 +3128,7 @@ mod cli_enroll_fixture_tests {
                 installation_name: None,
                 owner: cfg.default_owner.clone(),
             }]);
-            cfg.stall_tls_after_finalize_challenge = Some(Duration::from_millis(600));
+            cfg.stall_tls_after_finalize_challenge = Some(Duration::from_millis(900));
             cfg
         })
         .await?;
@@ -3099,7 +3162,7 @@ mod cli_enroll_fixture_tests {
                 &key,
                 &approved,
                 &started.enrollment_handle,
-                Instant::now() + Duration::from_millis(200),
+                Instant::now() + Duration::from_millis(350),
                 poll_options,
                 std::future::pending(),
             )
@@ -3108,6 +3171,10 @@ mod cli_enroll_fixture_tests {
         assert!(
             matches!(err, runewarp::cloud::EnrollmentError::Expired),
             "expected Expired when TLS handshake stalled before finalize HTTP dispatch, got {err:?}"
+        );
+        assert!(
+            tls_stall_server.state.lock().unwrap().tls_stall_entered,
+            "fixture must have entered the post-challenge TLS stall before deadline expiry"
         );
         assert!(
             !tls_stall_server
@@ -3240,12 +3307,16 @@ mod cli_enroll_fixture_tests {
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Wait well past local 503 response delivery so the client is inside the 5s retry
+            // backoff sleep (and verify below that only 1 finalize request was sent and cancel
+            // returns far sooner than the 5s backoff).
+            tokio::time::sleep(Duration::from_millis(150)).await;
             let _ = cancel_tx.send(());
         });
         let long_backoff = runewarp::cloud::DevicePollOptions {
             second_unit: Duration::from_secs(5),
         };
+        let cancel_started = Instant::now();
         let err = client
             .finalize_enrollment_with_recovery(
                 &origin,
@@ -3264,6 +3335,22 @@ mod cli_enroll_fixture_tests {
         assert!(
             matches!(err, runewarp::cloud::EnrollmentError::CancelledUncertain),
             "expected CancelledUncertain when cancelled during retry backoff after 503, got {err:?}"
+        );
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "cancellation must interrupt retry backoff promptly"
+        );
+        assert_eq!(
+            cancel_backoff_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.path == "/v1/enrollments/finalize")
+                .count(),
+            1,
+            "second finalize attempt must not have started during backoff"
         );
 
         Ok(())

@@ -1,17 +1,24 @@
 use std::env;
 use std::future::Future;
-use std::io::{self, IsTerminal as _, Write};
+#[cfg(unix)]
+use std::io::IsTerminal as _;
+use std::io::{self, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
     AccountIdentity, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    EnrollmentError, EnrollmentOwner, ManagementApiError, ManagementClient, ManagementClientConfig,
+    EnrollmentError, ManagementApiError, ManagementClient, ManagementClientConfig,
     ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
-    StoredSession, validate_installation_name, validate_session_id,
+    StoredSession, validate_session_id,
 };
+#[cfg(unix)]
+use runewarp::cloud::{EnrollmentOwner, validate_installation_name};
 use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
 use serde::Serialize;
 
@@ -108,6 +115,7 @@ async fn run_login(
     Ok(())
 }
 
+#[cfg(unix)]
 fn default_installation_name() -> String {
     let candidates = [
         env::var("HOSTNAME").ok(),
@@ -122,6 +130,7 @@ fn default_installation_name() -> String {
     "runewarp-endpoint".to_owned()
 }
 
+#[cfg(unix)]
 fn format_owner_account(owner: &EnrollmentOwner) -> String {
     match &owner.account_name {
         Some(name) => format!("{} ({name})", owner.account_id),
@@ -129,6 +138,7 @@ fn format_owner_account(owner: &EnrollmentOwner) -> String {
     }
 }
 
+#[cfg(unix)]
 fn format_owner_user(owner: &EnrollmentOwner) -> String {
     match (&owner.user_name, &owner.user_email) {
         (Some(name), Some(email)) => format!("{} ({name}, {email})", owner.user_id),
@@ -138,8 +148,10 @@ fn format_owner_user(owner: &EnrollmentOwner) -> String {
     }
 }
 
+#[cfg(unix)]
 const MAX_TERMINAL_LINE_BYTES: usize = 1024;
 
+#[cfg(unix)]
 enum TerminalLineOutcome {
     Line(String),
     Eof,
@@ -151,11 +163,6 @@ fn ensure_interactive_stdin() -> Result<(), EnrollmentError> {
         return Err(EnrollmentError::InteractiveTerminalRequired);
     }
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_interactive_stdin() -> Result<(), EnrollmentError> {
-    Err(EnrollmentError::InteractiveTerminalRequired)
 }
 
 #[cfg(unix)]
@@ -208,11 +215,6 @@ fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
             Err(_) => return Err(EnrollmentError::TerminalReadFailed),
         }
     }
-}
-
-#[cfg(not(unix))]
-fn reject_pre_supplied_confirmation() -> Result<(), EnrollmentError> {
-    Err(EnrollmentError::InteractiveTerminalRequired)
 }
 
 #[cfg(unix)]
@@ -323,17 +325,7 @@ where
     }
 }
 
-#[cfg(not(unix))]
-async fn read_terminal_line<CancelFut>(
-    _deadline: Option<Instant>,
-    _cancel: &mut std::pin::Pin<&mut CancelFut>,
-) -> Result<TerminalLineOutcome, EnrollmentError>
-where
-    CancelFut: Future<Output = ()>,
-{
-    Err(EnrollmentError::InteractiveTerminalRequired)
-}
-
+#[cfg(unix)]
 fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
     if json_mode {
         let mut stderr = io::stderr().lock();
@@ -346,6 +338,7 @@ fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 async fn run_enroll(
     config_path: Option<PathBuf>,
     origin: ManagementOrigin,
@@ -573,6 +566,19 @@ async fn run_enroll(
     }
 
     Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_enroll(
+    config_path: Option<PathBuf>,
+    _origin: ManagementOrigin,
+    args: CloudEnrollArgs,
+) -> CommandResult {
+    let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
+    let key_path =
+        resolve_endpoint_identity_key_path(config_path, args.identity_key, &environment)?;
+    let _ = IdentityKey::read(&key_path)?;
+    Err(EnrollmentError::InteractiveTerminalRequired.into())
 }
 
 #[derive(Serialize)]

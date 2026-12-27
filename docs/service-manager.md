@@ -115,10 +115,11 @@ To run an enrolled Endpoint at boot before login with no human session on the ho
    LoadCredential=binding.json:/etc/runewarp/binding.json
    RuntimeDirectory=runewarp-endpoint
    RuntimeDirectoryMode=0700
-   ExecStartPre=/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json
+   ExecStart=
+   ExecStart=/bin/sh -ec '/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json && exec /usr/bin/runewarp run -c /etc/runewarp/config.toml'
    ```
 
-   Staging `binding.json` into the service's `0700` runtime directory at mode `0400` keeps Runewarp's strict owner-only permission check (`mode & 0o077 == 0`, no symlinks) working across systemd versions that mount `/run/credentials/<unit>` with mode `0550` and a dynamic-user ACL (such as Fedora). `identity.key` stays directly on its `LoadCredential=` path with no extra private key copy.
+   Clearing and wrapping `ExecStart=` copies `binding.json` after systemd publishes `LoadCredential=` files (systemd 247 publishes credentials only for `ExecStart=`, not `ExecStartPre=`), and `exec` replaces the shell so Runewarp keeps the main PID for `systemctl reload` and `systemctl stop`. Staging `binding.json` into the service's `0700` runtime directory at mode `0400` keeps Runewarp's strict owner-only permission check (`mode & 0o077 == 0`, no symlinks) working across systemd versions that mount `/run/credentials/<unit>` with mode `0550` and a dynamic-user ACL (such as Fedora). `identity.key` stays directly on its `LoadCredential=` path with no extra private key copy.
 
 3. Write `/etc/runewarp/config.toml` pointing at the identity credential and the staged runtime binding (omit `relays` and `control`):
 

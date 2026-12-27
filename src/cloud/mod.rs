@@ -4,6 +4,7 @@
 mod api;
 mod client;
 mod device;
+mod enrollment;
 mod metadata;
 mod origin;
 mod session;
@@ -23,6 +24,19 @@ pub use client::{
 pub use device::{
     CLI_OAUTH_CLIENT_ID, DEFAULT_DEVICE_POLL_INTERVAL_SECS, DeviceAuthorizationValidationError,
     DeviceCode, VerifiedDeviceAuthorization, parse_and_verify_device_authorization,
+};
+pub use enrollment::{
+    ApprovedEnrollment, ENROLLMENT_CHALLENGES_PATH, ENROLLMENT_CONSENT_DOMAIN,
+    ENROLLMENT_FINALIZE_PATH, ENROLLMENT_PROOF_DOMAIN, ENROLLMENT_PROOF_VERSION,
+    ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
+    EnrollmentHandle, EnrollmentOwner, EnrollmentPollStatus, EnrollmentProofHeaders,
+    EnrollmentPurpose, EnrollmentStartResponse, HEADER_PROOF_BODY_SHA256,
+    HEADER_PROOF_CHALLENGE_ID, HEADER_PROOF_KEY_ID, HEADER_PROOF_NONCE, HEADER_PROOF_PURPOSE,
+    HEADER_PROOF_SIGNATURE, HEADER_PROOF_VERSION, MAX_ENROLLMENT_CHALLENGE_TTL_SECS,
+    MAX_FINALIZE_RECOVERY_ATTEMPTS, MAX_INSTALLATION_NAME_LEN, VerifiedEnrollmentResult,
+    build_final_consent_signature, build_request_proof, canonical_consent_message,
+    canonical_proof_message, classify_enrollment_error, parse_challenge_response,
+    parse_finalize_response, parse_poll_response, parse_start_response, validate_installation_name,
 };
 pub use metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 pub use origin::{

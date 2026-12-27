@@ -1,13 +1,24 @@
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use runewarp::{
     ConfigEnvironment, ConfigRole, IdentityKey, IdentityKeyInit,
     endpoint_identity_key_from_environment, init_identity_key, is_managed_selected_endpoint_config,
     resolve_endpoint_identity_key_path, rotate_identity_key,
 };
+use serde::Serialize;
 
 use crate::cli;
 use crate::commands::CommandResult;
+
+#[derive(Serialize)]
+struct IdentityShowJson {
+    identity: String,
+    comparison_fingerprint: String,
+    algorithm: &'static str,
+    public_key_spki_b64: String,
+    identity_key_path: String,
+}
 
 pub(crate) fn run(config: Option<PathBuf>, command: cli::EndpointIdentityArgs) -> CommandResult {
     let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
@@ -49,7 +60,21 @@ pub(crate) fn run(config: Option<PathBuf>, command: cli::EndpointIdentityArgs) -
         cli::EndpointIdentitySubcommand::Show(args) => {
             let key_path =
                 resolve_endpoint_identity_key_path(config, args.identity_key, &environment)?;
-            println!("{}", IdentityKey::read(&key_path)?.endpoint_identity());
+            let key = IdentityKey::read(&key_path)?;
+            let identity = key.endpoint_identity();
+            if args.json {
+                let payload = IdentityShowJson {
+                    identity: identity.to_string(),
+                    comparison_fingerprint: identity.comparison_fingerprint(),
+                    algorithm: "ECDSA P-256",
+                    public_key_spki_b64: base64::engine::general_purpose::STANDARD
+                        .encode(key.subject_public_key_info()),
+                    identity_key_path: key_path.display().to_string(),
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!("{identity}");
+            }
             Ok(())
         }
     }

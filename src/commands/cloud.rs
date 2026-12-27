@@ -1,27 +1,31 @@
 use std::env;
 use std::future::Future;
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 use runewarp::cloud::{
     AccountIdentity, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    ManagementApiError, ManagementClient, ManagementClientConfig, ManagementClientError,
-    ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore, StoredSession,
-    validate_session_id,
+    EnrollmentError, EnrollmentOwner, ManagementApiError, ManagementClient, ManagementClientConfig,
+    ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
+    StoredSession, validate_installation_name, validate_session_id,
 };
+use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
 use serde::Serialize;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 use super::CommandResult;
 use crate::cli::{
-    CloudAccountSubcommand, CloudArgs, CloudJsonArgs, CloudLogoutArgs, CloudSessionRevokeArgs,
-    CloudSessionSubcommand, CloudSubcommand,
+    CloudAccountSubcommand, CloudArgs, CloudEnrollArgs, CloudJsonArgs, CloudLoginArgs,
+    CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
 };
 
-pub(super) async fn run(args: CloudArgs) -> CommandResult {
+pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> CommandResult {
     let explicit_cloud = args.cloud.is_some();
     let origin =
         ManagementOrigin::resolve_os(args.cloud.as_deref(), env::var_os(RUNEWARP_CLOUD_ENV))?;
     match args.command {
-        CloudSubcommand::Login => run_login(origin).await,
+        CloudSubcommand::Login(login_args) => run_login(config_path, origin, login_args).await,
+        CloudSubcommand::Enroll(enroll_args) => run_enroll(config_path, origin, enroll_args).await,
         CloudSubcommand::Status(opts) => run_status(origin, explicit_cloud, opts).await,
         CloudSubcommand::Account(account) => match account.command {
             CloudAccountSubcommand::Show(opts) => {
@@ -40,7 +44,11 @@ pub(super) async fn run(args: CloudArgs) -> CommandResult {
     }
 }
 
-async fn run_login(origin: ManagementOrigin) -> CommandResult {
+async fn run_login(
+    config_path: Option<PathBuf>,
+    origin: ManagementOrigin,
+    args: CloudLoginArgs,
+) -> CommandResult {
     let (config, poll_options) = build_client_settings()?;
     let client = ManagementClient::new(config);
 
@@ -79,6 +87,297 @@ async fn run_login(origin: ManagementOrigin) -> CommandResult {
         metadata.issuer,
         metadata.runewarp_control
     );
+
+    if args.enroll {
+        let enroll_args = CloudEnrollArgs {
+            identity_key: args.identity_key,
+            name: args.name,
+            json: false,
+        };
+        if let Err(error) = run_enroll(config_path, origin.clone(), enroll_args).await {
+            return Err(format!(
+                "signed in to {} (login session preserved), but enrollment failed: {error}",
+                origin.authority()
+            )
+            .into());
+        }
+    }
+
+    Ok(())
+}
+
+fn default_installation_name() -> String {
+    let candidates = [
+        env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok(),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if let Ok(valid) = validate_installation_name(&candidate) {
+            return valid;
+        }
+    }
+    "runewarp-endpoint".to_owned()
+}
+
+fn format_owner_account(owner: &EnrollmentOwner) -> String {
+    match &owner.account_name {
+        Some(name) => format!("{} ({name})", owner.account_id),
+        None => owner.account_id.clone(),
+    }
+}
+
+fn format_owner_user(owner: &EnrollmentOwner) -> String {
+    match (&owner.user_name, &owner.user_email) {
+        (Some(name), Some(email)) => format!("{} ({name}, {email})", owner.user_id),
+        (Some(name), None) => format!("{} ({name})", owner.user_id),
+        (None, Some(email)) => format!("{} ({email})", owner.user_id),
+        (None, None) => owner.user_id.clone(),
+    }
+}
+
+async fn read_terminal_line<R, CancelFut>(
+    reader: &mut BufReader<R>,
+    cancel: &mut std::pin::Pin<&mut CancelFut>,
+) -> Result<Option<String>, EnrollmentError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    CancelFut: Future<Output = ()>,
+{
+    let mut line = String::new();
+    let read_result = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(EnrollmentError::Cancelled),
+        res = reader.read_line(&mut line) => res,
+    };
+    match read_result {
+        Ok(0) => Ok(None),
+        Ok(_) => Ok(Some(line)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn write_prompt(json_mode: bool, text: &str) -> io::Result<()> {
+    if json_mode {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{text}")?;
+        stderr.flush()
+    } else {
+        let mut stdout = io::stdout().lock();
+        write!(stdout, "{text}")?;
+        stdout.flush()
+    }
+}
+
+async fn run_enroll(
+    config_path: Option<PathBuf>,
+    origin: ManagementOrigin,
+    args: CloudEnrollArgs,
+) -> CommandResult {
+    let environment = ConfigEnvironment::from_process(ConfigRole::Endpoint)?;
+    let key_path =
+        resolve_endpoint_identity_key_path(config_path, args.identity_key, &environment)?;
+    let key = IdentityKey::read(&key_path)?;
+    let identity = key.endpoint_identity();
+    let comparison_fp = identity.comparison_fingerprint();
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+    let mut stdin_reader = BufReader::new(tokio::io::stdin());
+
+    let requested_name = match args.name {
+        Some(raw) => validate_installation_name(&raw)?,
+        None => {
+            let default_name = default_installation_name();
+            write_prompt(args.json, &format!("Installation name [{default_name}]: "))?;
+            match read_terminal_line(&mut stdin_reader, &mut cancel).await? {
+                Some(line) if !line.trim().is_empty() => validate_installation_name(&line)?,
+                _ => default_name,
+            }
+        }
+    };
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let metadata = client.discover_metadata(&origin).await?;
+    let started = client
+        .start_enrollment(&origin, &key, &requested_name)
+        .await?;
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "To enroll this Endpoint with {}:",
+            metadata.issuer
+        );
+        let _ = writeln!(prompt_block);
+        let _ = writeln!(
+            prompt_block,
+            "  Environment:            {}",
+            metadata.issuer
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Control:                {}",
+            metadata.runewarp_control
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Installation name:      {}",
+            started.installation_name
+        );
+        let _ = writeln!(prompt_block, "  Comparison fingerprint: {comparison_fp}");
+        let _ = writeln!(prompt_block, "  Endpoint identity:      {identity}");
+        let _ = writeln!(
+            prompt_block,
+            "  Offline inspection:     runewarp identity show --identity-key {}",
+            key_path.display()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Verification URL:       {}",
+            started.verification_uri
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  User code:              {}",
+            started.user_code
+        );
+        if let Some(complete_uri) = &started.verification_uri_complete {
+            let _ = writeln!(prompt_block, "  Direct URL:             {complete_uri}");
+        }
+        let _ = writeln!(prompt_block);
+        let _ = writeln!(prompt_block, "Waiting for approval from another device...");
+    }
+    write_prompt(args.json, &prompt_block)?;
+
+    let (approved, deadline) = client
+        .poll_enrollment_status(&origin, &key, &started, poll_options, &mut cancel)
+        .await?;
+
+    let mut confirm_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(confirm_block);
+        let _ = writeln!(
+            confirm_block,
+            "Approval received. Verify these details before completing enrollment:"
+        );
+        let _ = writeln!(
+            confirm_block,
+            "  Environment:            {}",
+            metadata.issuer
+        );
+        let _ = writeln!(
+            confirm_block,
+            "  Control:                {}",
+            metadata.runewarp_control
+        );
+        let _ = writeln!(
+            confirm_block,
+            "  Approving account:      {}",
+            format_owner_account(&approved.owner)
+        );
+        let _ = writeln!(
+            confirm_block,
+            "  Approving user:         {}",
+            format_owner_user(&approved.owner)
+        );
+        if approved.installation_name != started.installation_name {
+            let _ = writeln!(
+                confirm_block,
+                "  Installation name:      {} (edited remotely from {})",
+                approved.installation_name, started.installation_name
+            );
+        } else {
+            let _ = writeln!(
+                confirm_block,
+                "  Installation name:      {}",
+                approved.installation_name
+            );
+        }
+        let _ = writeln!(
+            confirm_block,
+            "  User code:              {}",
+            started.user_code
+        );
+        let _ = writeln!(confirm_block, "  Comparison fingerprint: {comparison_fp}");
+        let _ = writeln!(confirm_block, "  Endpoint identity:      {identity}");
+        let _ = write!(
+            confirm_block,
+            "Confirm approving identity and complete enrollment? [y/N]: "
+        );
+    }
+    write_prompt(args.json, &confirm_block)?;
+
+    let confirmation = read_terminal_line(&mut stdin_reader, &mut cancel).await?;
+    let confirmed = confirmation.as_deref().is_some_and(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+    });
+    if !confirmed {
+        return Err(EnrollmentError::ConfirmationDeclined.into());
+    }
+
+    let verified = client
+        .finalize_enrollment_with_recovery(
+            &origin,
+            &metadata,
+            &key,
+            &approved,
+            &started.enrollment_handle,
+            deadline,
+            poll_options,
+            &mut cancel,
+        )
+        .await?;
+
+    if args.json {
+        write_json_stdout(&verified)?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout)?;
+        writeln!(stdout, "Enrollment verified:")?;
+        writeln!(stdout, "  Environment:            {}", verified.issuer)?;
+        writeln!(stdout, "  Control:                {}", verified.control)?;
+        writeln!(
+            stdout,
+            "  Installation ID:        {}",
+            verified.installation_id
+        )?;
+        writeln!(
+            stdout,
+            "  Installation name:      {}",
+            verified.installation_name
+        )?;
+        writeln!(
+            stdout,
+            "  Approving account:      {}",
+            format_owner_account(&verified.owner)
+        )?;
+        writeln!(
+            stdout,
+            "  Approving user:         {}",
+            format_owner_user(&verified.owner)
+        )?;
+        writeln!(
+            stdout,
+            "  Comparison fingerprint: {}",
+            verified.comparison_fingerprint
+        )?;
+        writeln!(
+            stdout,
+            "  Endpoint identity:      {}",
+            verified.endpoint_identity
+        )?;
+        if let Some(enrolled_at) = &verified.enrolled_at {
+            writeln!(stdout, "  Enrolled at:            {enrolled_at}")?;
+        }
+        stdout.flush()?;
+    }
+
     Ok(())
 }
 

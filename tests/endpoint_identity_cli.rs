@@ -187,6 +187,48 @@ fn show_prints_the_independently_derived_fingerprint() {
 }
 
 #[test]
+fn show_json_supports_offline_full_identity_inspection() {
+    use base64::Engine as _;
+
+    let tempdir = tempdir().unwrap();
+    let key_path = tempdir.path().join("identity.key");
+    runewarp(tempdir.path())
+        .args(["identity", "init", "--identity-key", "identity.key"])
+        .assert()
+        .success();
+
+    let stdout = stdout_of(runewarp(tempdir.path()).args([
+        "identity",
+        "show",
+        "--identity-key",
+        "identity.key",
+        "--json",
+    ]));
+
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let expected_identity = independent_fingerprint(&key_path);
+    let loaded = IdentityKey::read(&key_path).unwrap();
+    let expected_spki_b64 =
+        base64::engine::general_purpose::STANDARD.encode(loaded.subject_public_key_info());
+
+    assert_eq!(
+        parsed["identity"].as_str(),
+        Some(expected_identity.as_str())
+    );
+    assert_eq!(
+        parsed["comparison_fingerprint"].as_str(),
+        Some(loaded.endpoint_identity().comparison_fingerprint().as_str())
+    );
+    assert_eq!(parsed["algorithm"].as_str(), Some("ECDSA P-256"));
+    assert_eq!(
+        parsed["public_key_spki_b64"].as_str(),
+        Some(expected_spki_b64.as_str())
+    );
+    assert_eq!(parsed["identity_key_path"].as_str(), Some("identity.key"));
+    assert!(!stdout.contains("BEGIN PRIVATE KEY"));
+}
+
+#[test]
 fn rotate_installs_a_new_owner_only_key_and_prints_its_fingerprint() {
     let tempdir = tempdir().unwrap();
     let key_path = tempdir.path().join("identity.key");

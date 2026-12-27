@@ -443,7 +443,12 @@ fn endpoint_restart_only_keys(
     candidate: &EndpointConfig,
 ) -> RestartOnlyKeys {
     let mut keys = RestartOnlyKeys::default();
-    let control = |config: &EndpointConfig| config.control.as_ref().map(|c| c.address.clone());
+    let control = |config: &EndpointConfig| {
+        config
+            .control
+            .as_ref()
+            .map(|c| (c.address.clone(), c.expected_identity.clone()))
+    };
     keys.check("control", &control(running), &control(candidate));
     keys.check("ca-file", &running.relay_trust, &candidate.relay_trust);
     keys.check(

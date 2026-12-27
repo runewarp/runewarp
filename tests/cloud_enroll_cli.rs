@@ -343,6 +343,8 @@ mod cli_enroll_fixture_tests {
         StallAfterCommit(Duration),
         OwnerMismatchError,
         MismatchedOwnerIn200 { account_id: String, user_id: String },
+        MismatchedKeyIn200 { endpoint_identity: String },
+        IdentityRetiredError,
         ProofReplayedError,
         ChallengeExpiredError,
         DeniedError,
@@ -424,11 +426,22 @@ mod cli_enroll_fixture_tests {
         committed_installation_id: Option<String>,
     }
 
+    #[derive(Clone, Debug)]
+    struct CommittedInstallation {
+        installation_id: String,
+        endpoint_identity: String,
+        owner_account_id: String,
+        owner_user_id: String,
+        retired: bool,
+    }
+
     struct ServerState {
         config: FixtureConfig,
         next_challenge_seq: u64,
         challenges: HashMap<String, IssuedChallenge>,
         enrollment: Option<ActiveEnrollment>,
+        committed_installation: Option<CommittedInstallation>,
+        enforce_stateful_installation: bool,
         requests: Vec<RecordedRequest>,
         verified_proof_count: usize,
         verified_consent_count: usize,
@@ -490,6 +503,8 @@ mod cli_enroll_fixture_tests {
                 next_challenge_seq: 0,
                 challenges: HashMap::new(),
                 enrollment: None,
+                committed_installation: None,
+                enforce_stateful_installation: false,
                 requests: Vec::new(),
                 verified_proof_count: 0,
                 verified_consent_count: 0,
@@ -553,6 +568,11 @@ mod cli_enroll_fixture_tests {
 
         fn port(&self) -> u16 {
             self.addr.port()
+        }
+
+        async fn stop(mut self) {
+            self.task.abort();
+            let _ = (&mut self.task).await;
         }
     }
 
@@ -1180,11 +1200,43 @@ mod cli_enroll_fixture_tests {
                     }
                     st.verified_consent_count += 1;
 
-                    let action = st
-                        .config
-                        .finalize_replies
-                        .pop_front()
-                        .unwrap_or(ScriptedFinalizeReply::CommitAndReturn);
+                    let action = if st.enforce_stateful_installation
+                        && st.config.finalize_replies.is_empty()
+                    {
+                        if let Some(existing) = st.committed_installation.as_ref() {
+                            if existing.retired {
+                                ScriptedFinalizeReply::IdentityRetiredError
+                            } else if expected_id != existing.endpoint_identity {
+                                ScriptedFinalizeReply::DeniedError
+                            } else if expected_owner_account != existing.owner_account_id
+                                || expected_owner_user != existing.owner_user_id
+                            {
+                                ScriptedFinalizeReply::OwnerMismatchError
+                            } else {
+                                let recovered_id = existing.installation_id.clone();
+                                st.enrollment.as_mut().unwrap().committed_installation_id =
+                                    Some(recovered_id);
+                                ScriptedFinalizeReply::CommitAndReturn
+                            }
+                        } else {
+                            let minted_id = "inst_stateful_7c9a".to_owned();
+                            st.committed_installation = Some(CommittedInstallation {
+                                installation_id: minted_id.clone(),
+                                endpoint_identity: expected_id.clone(),
+                                owner_account_id: expected_owner_account.clone(),
+                                owner_user_id: expected_owner_user.clone(),
+                                retired: false,
+                            });
+                            st.enrollment.as_mut().unwrap().committed_installation_id =
+                                Some(minted_id);
+                            ScriptedFinalizeReply::CommitAndReturn
+                        }
+                    } else {
+                        st.config
+                            .finalize_replies
+                            .pop_front()
+                            .unwrap_or(ScriptedFinalizeReply::CommitAndReturn)
+                    };
                     match action {
                         ScriptedFinalizeReply::UncertainHttp503 => {
                             let enr = st.enrollment.as_mut().unwrap();
@@ -1247,6 +1299,30 @@ mod cli_enroll_fixture_tests {
                                 }
                             })
                             .to_string(),
+                        )),
+                        ScriptedFinalizeReply::MismatchedKeyIn200 { endpoint_identity } => {
+                            let owner = st
+                                .enrollment
+                                .as_ref()
+                                .and_then(|e| e.approved_owner.clone())
+                                .unwrap_or_else(|| st.config.default_owner.clone());
+                            Ok(json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "enrollment_id": expected_enrollment_id,
+                                    "installation_id": "inst_test_01",
+                                    "installation_name": expected_name,
+                                    "endpoint_identity": endpoint_identity,
+                                    "control": control,
+                                    "origin": origin,
+                                    "owner": owner
+                                })
+                                .to_string(),
+                            ))
+                        }
+                        ScriptedFinalizeReply::IdentityRetiredError => Ok(json_response(
+                            StatusCode::FORBIDDEN,
+                            json!({ "error": "identity_retired" }).to_string(),
                         )),
                         ScriptedFinalizeReply::ProofReplayedError => Ok(json_response(
                             StatusCode::CONFLICT,
@@ -2902,6 +2978,7 @@ mod cli_enroll_fixture_tests {
         }
 
         // Exhausted uncertain replies must exit non-zero and preserve uncertainty.
+        let exhaust_tempdir = TempDir::new()?;
         let exhaust_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -2918,7 +2995,7 @@ mod cli_enroll_fixture_tests {
         })
         .await?;
         let mut proc = PtyProcess::spawn(
-            tempdir.path(),
+            exhaust_tempdir.path(),
             &exhaust_server,
             &[
                 "cloud",
@@ -3642,7 +3719,9 @@ mod cli_enroll_fixture_tests {
             Some(static_identity.to_string().as_str())
         );
 
-        // 2. Run `cloud enroll` with `--config control.toml` and `RUNEWARP_CLOUD` set.
+        // 2. Run `cloud enroll` with `--config control.toml` and `RUNEWARP_CLOUD` set (in a fresh
+        // state home because an existing binding is never silently replaced).
+        let control_tempdir = TempDir::new()?;
         let control_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -3654,7 +3733,7 @@ mod cli_enroll_fixture_tests {
         .await?;
         let cloud_env_control = format!("{host}:{}", control_server.port());
         let mut proc = PtyProcess::spawn(
-            tempdir.path(),
+            control_tempdir.path(),
             &control_server,
             &[
                 "--config",
@@ -3721,6 +3800,1044 @@ mod cli_enroll_fixture_tests {
         );
         assert!(resolved_control.overrides.unknown_environment.is_empty());
 
+        Ok(())
+    }
+
+    fn create_p256_identity_key(path: &Path) -> TestResult<runewarp::EndpointIdentity> {
+        runewarp::init_identity_key(path)?;
+        Ok(IdentityKey::read(path)?.endpoint_identity())
+    }
+
+    #[derive(Debug)]
+    struct ControlObservation {
+        roles_seen: Vec<String>,
+        identities_seen: Vec<String>,
+        state_puts: usize,
+        saw_authorization_header: bool,
+    }
+
+    /// Minimal mTLS HTTP/2 Managed Control server on a chosen port (the exact port recorded in
+    /// `binding.json`), proving `runewarp run` and `runewarp connect` dial the recorded Control
+    /// address directly with the bound P-256 key, without management origin rediscovery or a human
+    /// bearer token.
+    struct DisposableControlServer {
+        ca_pem: String,
+        obs: Arc<Mutex<ControlObservation>>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl DisposableControlServer {
+        async fn start_on_port(control_host: &str, port: u16) -> TestResult<Self> {
+            let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_key = KeyPair::generate()?;
+            let ca_cert = ca_params.self_signed(&ca_key)?;
+            let ca_pem = ca_cert.pem();
+            let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+            let leaf_params = CertificateParams::new(vec![control_host.to_owned()])?;
+            let leaf_key = KeyPair::generate()?;
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+
+            let cert_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+            let private_key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())?;
+
+            #[derive(Debug)]
+            struct AcceptAnyClientCert;
+            impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+                fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+                    &[]
+                }
+                fn verify_client_cert(
+                    &self,
+                    _end_entity: &CertificateDer<'_>,
+                    _intermediates: &[CertificateDer<'_>],
+                    _now: rustls::pki_types::UnixTime,
+                ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error>
+                {
+                    Ok(rustls::server::danger::ClientCertVerified::assertion())
+                }
+                fn verify_tls12_signature(
+                    &self,
+                    _message: &[u8],
+                    _cert: &CertificateDer<'_>,
+                    _dss: &rustls::DigitallySignedStruct,
+                ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+                {
+                    Err(rustls::Error::General("TLS 1.3 only".to_owned()))
+                }
+                fn verify_tls13_signature(
+                    &self,
+                    message: &[u8],
+                    cert: &CertificateDer<'_>,
+                    dss: &rustls::DigitallySignedStruct,
+                ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+                {
+                    rustls::crypto::verify_tls13_signature(
+                        message,
+                        cert,
+                        dss,
+                        &hybrid_provider().signature_verification_algorithms,
+                    )
+                }
+                fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                    vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+                }
+                fn client_auth_mandatory(&self) -> bool {
+                    true
+                }
+            }
+
+            let mut tls_config =
+                rustls::ServerConfig::builder_with_provider(Arc::new(hybrid_provider()))
+                    .with_protocol_versions(&[&rustls::version::TLS13])?
+                    .with_client_cert_verifier(Arc::new(AcceptAnyClientCert))
+                    .with_single_cert(cert_chain, private_key)?;
+            tls_config.alpn_protocols = vec![b"h2".to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+
+            let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
+            let obs = Arc::new(Mutex::new(ControlObservation {
+                roles_seen: Vec::new(),
+                identities_seen: Vec::new(),
+                state_puts: 0,
+                saw_authorization_header: false,
+            }));
+            let obs_clone = Arc::clone(&obs);
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { break };
+                            let acceptor = acceptor.clone();
+                            let obs = Arc::clone(&obs_clone);
+                            tokio::spawn(async move {
+                                let Ok(tls) = acceptor.accept(stream).await else { return };
+                                let client_identity = tls
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .and_then(|certs| certs.first())
+                                    .and_then(|cert| {
+                                        runewarp::endpoint_identity_from_certificate_der(cert.as_ref()).ok()
+                                    })
+                                    .map(|id| id.to_string())
+                                    .unwrap_or_default();
+                                let io = TokioIo::new(tls);
+                                let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                                builder.keep_alive_interval(None);
+                                let _ = builder
+                                    .serve_connection(
+                                        io,
+                                        service_fn(move |req: Request<Incoming>| {
+                                            let obs = Arc::clone(&obs);
+                                            let client_identity = client_identity.clone();
+                                            async move {
+                                                let has_auth = req.headers().contains_key(header::AUTHORIZATION);
+                                                let role = req
+                                                    .headers()
+                                                    .get("runewarp-endpoint-role")
+                                                    .and_then(|v| v.to_str().ok())
+                                                    .map(str::to_owned);
+                                                {
+                                                    let mut guard = obs.lock().unwrap();
+                                                    if has_auth {
+                                                        guard.saw_authorization_header = true;
+                                                    }
+                                                    if !client_identity.is_empty() {
+                                                        guard.identities_seen.push(client_identity);
+                                                    }
+                                                }
+                                                match (req.method().as_str(), req.uri().path()) {
+                                                    ("GET", "/v1/endpoint/events") => {
+                                                        if let Some(role) = role {
+                                                            obs.lock().unwrap().roles_seen.push(role);
+                                                        }
+                                                        let session_id = uuid::Uuid::now_v7().hyphenated().to_string();
+                                                        let body = "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"relays\":[],\"peers\":{}}}\n\n";
+                                                        let (tx, rx) = tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, std::convert::Infallible>>(4);
+                                                        let _ = tx.try_send(Ok(hyper::body::Frame::data(Bytes::from(body))));
+                                                        tokio::spawn(async move {
+                                                            tokio::time::sleep(Duration::from_secs(10)).await;
+                                                            drop(tx);
+                                                        });
+                                                        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                                                            rx.recv().await.map(|item| (item, rx))
+                                                        });
+                                                        let resp = Response::builder()
+                                                            .status(StatusCode::OK)
+                                                            .header(header::CONTENT_TYPE, "text/event-stream")
+                                                            .header("runewarp-contract", "2")
+                                                            .header("runewarp-session-id", session_id)
+                                                            .body(http_body_util::StreamBody::new(body_stream).boxed())
+                                                            .unwrap();
+                                                        Ok::<_, std::convert::Infallible>(resp)
+                                                    }
+                                                    ("PUT", "/v1/endpoint/state") => {
+                                                        let _ = req.into_body().collect().await;
+                                                        obs.lock().unwrap().state_puts += 1;
+                                                        let resp = Response::builder()
+                                                            .status(StatusCode::NO_CONTENT)
+                                                            .body(http_body_util::Empty::<Bytes>::new().boxed())
+                                                            .unwrap();
+                                                        Ok::<_, std::convert::Infallible>(resp)
+                                                    }
+                                                    _ => {
+                                                        let resp = Response::builder()
+                                                            .status(StatusCode::NOT_FOUND)
+                                                            .body(http_body_util::Empty::<Bytes>::new().boxed())
+                                                            .unwrap();
+                                                        Ok::<_, std::convert::Infallible>(resp)
+                                                    }
+                                                }
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(Self {
+                ca_pem,
+                obs,
+                shutdown: Some(shutdown_tx),
+                task,
+            })
+        }
+
+        async fn stop(mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            let _ = self.task.await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_persists_binding_and_run_and_connect_use_recorded_control_without_rediscovery_or_bearer_across_logout_and_restart()
+    -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let recorded_port = server.port();
+
+        let tempdir = TempDir::new()?;
+        let default_key_path = tempdir.path().join("xdg-data/runewarp/identity.key");
+        let enrolled_identity = create_p256_identity_key(&default_key_path)?;
+
+        // 1. Complete `login --enroll`, persisting both human session and installation binding
+        //    in separate owner-only directories.
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &server,
+            &[
+                "cloud",
+                "login",
+                "--cloud",
+                &format!("{host}:{recorded_port}"),
+                "--enroll",
+                "--name",
+                "laptop-main",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("Binding saved:"), "{stdout}");
+
+        let binding_dir = tempdir.path().join("xdg-state/runewarp/installation");
+        let binding_path = binding_dir.join("binding.json");
+        let session_dir = tempdir.path().join("xdg-state/runewarp/management");
+        assert!(binding_path.is_file(), "binding.json must be persisted");
+        assert!(session_dir.is_dir(), "human session dir must exist");
+        assert_eq!(
+            std::fs::metadata(&binding_dir)?.permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&binding_path)?.permissions().mode() & 0o7777,
+            0o600
+        );
+
+        let binding_raw = std::fs::read_to_string(&binding_path)?;
+        assert!(
+            !binding_raw.contains(SECRET_ACCESS_TOKEN)
+                && !binding_raw.contains(SECRET_ENROLLMENT_HANDLE),
+            "binding must never contain bearer token or private handle: {binding_raw}"
+        );
+        let binding_json: Value = serde_json::from_str(&binding_raw)?;
+        assert_eq!(binding_json["version"], 1);
+        assert_eq!(binding_json["origin"], format!("{host}:{recorded_port}"));
+        assert_eq!(
+            binding_json["issuer"],
+            format!("https://{host}:{recorded_port}")
+        );
+        assert_eq!(
+            binding_json["control"],
+            format!("{control_host}:{recorded_port}")
+        );
+        assert_eq!(binding_json["installation_id"], "inst_test_01");
+        assert_eq!(
+            binding_json["endpoint_identity"],
+            enrolled_identity.to_string()
+        );
+
+        // 2. Sign out of the human session: logout removes the human session while preserving
+        //    the installation binding and identity key intact.
+        let logout_out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
+            .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string())
+            .args([
+                "cloud",
+                "logout",
+                "--cloud",
+                &format!("{host}:{recorded_port}"),
+            ])
+            .output()?;
+        assert!(
+            logout_out.status.success(),
+            "logout failed: {}",
+            String::from_utf8_lossy(&logout_out.stderr)
+        );
+        assert!(
+            binding_path.is_file(),
+            "logout must preserve installation binding"
+        );
+        assert!(
+            default_key_path.is_file(),
+            "logout must preserve Endpoint identity key"
+        );
+        assert!(
+            !session_dir
+                .join(format!("{host}_{recorded_port}.json"))
+                .exists(),
+            "logout must remove human session file"
+        );
+
+        // Stop the management server and await listener release before binding a pure mTLS Control
+        // server on the exact recorded port: zero discovery endpoints exist on this server.
+        server.stop().await;
+        let control_server =
+            DisposableControlServer::start_on_port(control_host, recorded_port).await?;
+        let control_ca_path = tempdir.path().join("control-ca.pem");
+        std::fs::write(&control_ca_path, &control_server.ca_pem)?;
+
+        // 3. Start `runewarp run` twice (proving restart preservation) with NO `--control`,
+        //    NO `--relays`, NO `RUNEWARP_CLOUD`, and NO human session.
+        for expected_runs in 1..=2 {
+            let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+                .env("HOME", tempdir.path())
+                .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+                .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+                .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+                .env("RUNEWARP_TEST_CONTROL_CONNECT_IP", "127.0.0.1")
+                .args(["run", "--ca-file", control_ca_path.to_str().unwrap()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if control_server.obs.lock().unwrap().state_puts >= expected_runs {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for enrolled `runewarp run` #{expected_runs} to report state to recorded Control"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            let pid = Pid::from_raw(child.id() as i32).expect("valid child pid");
+            let _ = kill_process(pid, Signal::TERM);
+            let _ = child.wait()?;
+        }
+
+        // 4. Run `runewarp connect peer/ssh` with NO `--control`, NO `--relays`, NO `RUNEWARP_CLOUD`,
+        //    and NO human session: it must dial the recorded Control as `caller` without rediscovery.
+        let connect_out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("RUNEWARP_TEST_CONTROL_CONNECT_IP", "127.0.0.1")
+            .args([
+                "connect",
+                "--ca-file",
+                control_ca_path.to_str().unwrap(),
+                "peer/ssh",
+            ])
+            .output()?;
+        // Peer is not in empty directory, so connect exits non-zero after receiving the Control snapshot.
+        assert!(!connect_out.status.success());
+
+        {
+            let obs = control_server.obs.lock().unwrap();
+            assert!(
+                !obs.saw_authorization_header,
+                "Control sessions must never carry a human bearer token"
+            );
+            assert!(
+                obs.roles_seen
+                    .iter()
+                    .filter(|r| r.as_str() == "hosting")
+                    .count()
+                    >= 2,
+                "expected hosting role across restart, got {:?}",
+                obs.roles_seen
+            );
+            assert!(
+                obs.roles_seen.iter().any(|r| r.as_str() == "caller"),
+                "expected caller role from `runewarp connect`, got {:?}",
+                obs.roles_seen
+            );
+            assert!(
+                obs.identities_seen
+                    .iter()
+                    .all(|id| id == &enrolled_identity.to_string()),
+                "every Control mTLS session must use the enrolled identity"
+            );
+        }
+
+        // 5. Selected-key validation on both `run` and `connect`:
+        //    (a) Different key must be refused.
+        let other_key_path = tempdir.path().join("other-identity.key");
+        let _other_identity = create_p256_identity_key(&other_key_path)?;
+        for subcommand in [
+            vec![
+                "run",
+                "--ca-file",
+                control_ca_path.to_str().unwrap(),
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+            ],
+            vec![
+                "connect",
+                "--ca-file",
+                control_ca_path.to_str().unwrap(),
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+                "peer/ssh",
+            ],
+        ] {
+            let out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+                .env("HOME", tempdir.path())
+                .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+                .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+                .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+                .args(&subcommand)
+                .output()?;
+            assert!(!out.status.success(), "mismatched key must be refused");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("does not match enrolled installation binding"),
+                "unexpected stderr for {subcommand:?}: {stderr}"
+            );
+        }
+
+        //    (b) Missing default identity key must be refused WITHOUT auto-creating a new key.
+        let backup_key = std::fs::read(&default_key_path)?;
+        std::fs::remove_file(&default_key_path)?;
+        let missing_out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .args(["run", "--ca-file", control_ca_path.to_str().unwrap()])
+            .output()?;
+        assert!(!missing_out.status.success());
+        assert!(
+            !default_key_path.exists(),
+            "enrolled `runewarp run` must never auto-create a missing identity key"
+        );
+        std::fs::write(&default_key_path, &backup_key)?;
+        std::fs::set_permissions(&default_key_path, std::fs::Permissions::from_mode(0o600))?;
+
+        // 6. Independent Static (`--relays`) and independent Control (`--control`) still work
+        //    through real CLI subprocesses even while `binding.json` exists in `XDG_STATE_HOME`
+        //    for a different key.
+        let ind_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let ind_port = ind_listener.local_addr()?.port();
+        drop(ind_listener);
+        let ind_control_host = "control.selfhosted.test";
+        let ind_control =
+            DisposableControlServer::start_on_port(ind_control_host, ind_port).await?;
+        let ind_ca_path = tempdir.path().join("ind-control-ca.pem");
+        std::fs::write(&ind_ca_path, &ind_control.ca_pem)?;
+
+        let mut ind_child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("RUNEWARP_TEST_CONTROL_CONNECT_IP", "127.0.0.1")
+            .args([
+                "run",
+                "--control",
+                &format!("{ind_control_host}:{ind_port}"),
+                "--ca-file",
+                ind_ca_path.to_str().unwrap(),
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ind_control.obs.lock().unwrap().state_puts >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "independent `--control` CLI subprocess must bypass enrolled binding and connect with other key"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let ind_pid = Pid::from_raw(ind_child.id() as i32).expect("valid child pid");
+        let _ = kill_process(ind_pid, Signal::TERM);
+        let _ = ind_child.wait()?;
+        {
+            let obs = ind_control.obs.lock().unwrap();
+            assert!(
+                obs.identities_seen.iter().any(|id| {
+                    id == &IdentityKey::read(&other_key_path)
+                        .unwrap()
+                        .endpoint_identity()
+                        .to_string()
+                }),
+                "independent Control must authenticate with the explicitly selected key"
+            );
+        }
+        ind_control.stop().await;
+
+        // Explicit Static (`--relays`) CLI subprocess with the enrolled XDG_STATE_HOME and
+        // `other_key_path` must start in Static mode and emit its Static Relay dial event (never
+        // consulting or failing on `binding.json`).
+        let mut static_child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .args([
+                "run",
+                "--log-level",
+                "debug",
+                "--relays",
+                "127.0.0.1.invalid:443",
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (static_stderr_cap, static_stderr_reader) =
+            StreamCapture::spawn_reader(static_child.stderr.take().expect("piped stderr"));
+        let wait_result = static_stderr_cap.wait_for(
+            "relay-address=127.0.0.1.invalid:443",
+            Duration::from_secs(5),
+        );
+        let static_pid = Pid::from_raw(static_child.id() as i32).expect("valid child pid");
+        let _ = kill_process(static_pid, Signal::TERM);
+        let _ = static_child.wait()?;
+        let _ = static_stderr_reader.join();
+        wait_result?;
+        let static_stderr = static_stderr_cap.snapshot();
+        assert!(
+            !static_stderr.contains("installation binding")
+                && !static_stderr.contains(control_host),
+            "Static mode must dial its configured Relay without consulting enrolled Control: {static_stderr}"
+        );
+
+        control_server.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_metadata_loss_recovery_requires_fresh_same_key_approval_and_refuses_different_key_owner_or_retired_identity()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+
+        let tempdir = TempDir::new()?;
+        let key_path = tempdir.path().join("xdg-data/runewarp/identity.key");
+        let active_identity = create_p256_identity_key(&key_path)?;
+        let other_key_path = tempdir.path().join("other.key");
+        let other_identity = create_p256_identity_key(&other_key_path)?;
+
+        // 1. Initial independent `cloud enroll` (no human token stored) against a stateful
+        //    fixture server that retains the committed installation record across recovery.
+        let server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        {
+            let mut st = server.state.lock().unwrap();
+            st.enforce_stateful_installation = true;
+            st.config.finalize_replies.clear();
+        }
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", server.port()),
+                "--name",
+                "host-a",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
+        assert!(
+            !tempdir
+                .path()
+                .join("xdg-state/runewarp/management")
+                .exists(),
+            "independent enroll must store no human token"
+        );
+        let binding_path = tempdir
+            .path()
+            .join("xdg-state/runewarp/installation/binding.json");
+        assert!(binding_path.is_file());
+
+        // 2. While binding exists, refuse silent replacement (different key, different origin, or
+        //    same key/origin) BEFORE making any network requests.
+        let reqs_before = server.state.lock().unwrap().requests.len();
+        for extra_args in [
+            vec![
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", server.port()),
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+                "--name",
+                "host-other-key",
+            ],
+            vec![
+                "cloud",
+                "enroll",
+                "--cloud",
+                "cloud.other.test:8443",
+                "--name",
+                "host-move",
+            ],
+            vec![
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", server.port()),
+                "--name",
+                "host-dup",
+            ],
+        ] {
+            let out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+                .env("HOME", tempdir.path())
+                .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+                .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+                .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+                .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
+                .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string())
+                .args(&extra_args)
+                .output()?;
+            assert!(
+                !out.status.success(),
+                "existing binding must refuse {extra_args:?}"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("refusing to"),
+                "unexpected stderr for {extra_args:?}: {err}"
+            );
+        }
+        assert_eq!(
+            server.state.lock().unwrap().requests.len(),
+            reqs_before,
+            "existing-binding refusals must happen before any network request"
+        );
+
+        // 3. Record the initially persisted installation ID, then remove ONLY the metadata file
+        //    (`binding.json`), leaving `identity.key` intact.
+        let initial_binding: Value =
+            serde_json::from_str(&std::fs::read_to_string(&binding_path)?)?;
+        let original_binding_id = initial_binding["installation_id"]
+            .as_str()
+            .expect("initial installation_id")
+            .to_owned();
+        assert_eq!(original_binding_id, "inst_stateful_7c9a");
+        std::fs::remove_file(&binding_path)?;
+        assert!(key_path.is_file());
+        let run_without_meta = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .args(["run"])
+            .output()?;
+        assert!(!run_without_meta.status.success());
+        assert!(!binding_path.exists());
+
+        // 4. Recovery refusal cases derived from the stateful server's retained
+        //    `CommittedInstallation` record (NO scripted finalize errors for the three server-side
+        //    policy checks):
+        //    (a) Different key (`other_key_path`) -> server rejects against committed key.
+        //    (b) Same key approved by a different owner -> server rejects with `owner_mismatch`.
+        //    (c) Same key when marked retired on the committed record -> server rejects with
+        //        `identity_retired`.
+        //    (d) Malicious server returning a different key in finalize 200 -> client rejects.
+        let original_port = server.port();
+        let different_owner = json!({
+            "account_id": "acc_other_999",
+            "account_name": "Other Org",
+            "user_id": "usr_other_999",
+            "user_email": "other@example.test",
+            "user_name": "Other"
+        });
+        let orig_owner = server.state.lock().unwrap().config.default_owner.clone();
+
+        let recovery_rejections = [
+            (
+                other_key_path.as_path(),
+                orig_owner.clone(),
+                false,
+                None,
+                "denied",
+                other_identity.to_string(),
+            ),
+            (
+                key_path.as_path(),
+                different_owner,
+                false,
+                None,
+                "owner",
+                active_identity.to_string(),
+            ),
+            (
+                key_path.as_path(),
+                orig_owner.clone(),
+                true,
+                None,
+                "retired",
+                active_identity.to_string(),
+            ),
+            (
+                key_path.as_path(),
+                orig_owner.clone(),
+                false,
+                Some(ScriptedFinalizeReply::MismatchedKeyIn200 {
+                    endpoint_identity: other_identity.to_string(),
+                }),
+                "endpoint_identity",
+                active_identity.to_string(),
+            ),
+        ];
+
+        for (
+            selected_key,
+            poll_owner,
+            mark_retired,
+            scripted_override,
+            expected_err,
+            expected_submitted_key,
+        ) in recovery_rejections
+        {
+            let req_start = {
+                let mut st = server.state.lock().unwrap();
+                st.enrollment = None;
+                st.committed_installation.as_mut().unwrap().retired = mark_retired;
+                st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                    installation_name: None,
+                    owner: poll_owner,
+                }]);
+                st.config.finalize_replies = scripted_override.into_iter().collect();
+                st.requests.len()
+            };
+            let mut proc = PtyProcess::spawn(
+                tempdir.path(),
+                &server,
+                &[
+                    "cloud",
+                    "enroll",
+                    "--cloud",
+                    &format!("{host}:{original_port}"),
+                    "--identity-key",
+                    selected_key.to_str().unwrap(),
+                    "--name",
+                    "host-recover-fail",
+                ],
+                &[],
+            )?;
+            proc.wait_for_stdout(
+                "Confirm approving identity and complete enrollment? [y/N]: ",
+                Duration::from_secs(5),
+            )?;
+            proc.write_tty("y\n")?;
+            let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+            assert!(
+                !status.success(),
+                "expected rejection containing `{expected_err}`"
+            );
+            assert!(
+                stderr.to_ascii_lowercase().contains(expected_err),
+                "expected `{expected_err}` in stderr: {stderr}"
+            );
+            assert!(
+                !binding_path.exists(),
+                "failed recovery must never write binding.json"
+            );
+            let st = server.state.lock().unwrap();
+            assert!(
+                st.requests[req_start..]
+                    .iter()
+                    .any(|r| r.proof_key_id.as_deref() == Some(expected_submitted_key.as_str())),
+                "expected stateful server to receive proof from {expected_submitted_key}"
+            );
+        }
+
+        // 5. Fresh same-active-key approval with the original owner against the SAME stateful
+        //    server (with retirement cleared and no scripted finalize override) recovers
+        //    `binding.json` with the exact initially persisted installation ID, origin, and
+        //    Control address.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.enrollment = None;
+            st.committed_installation.as_mut().unwrap().retired = false;
+            st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: orig_owner,
+            }]);
+            st.config.finalize_replies.clear();
+        }
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{original_port}"),
+                "--name",
+                "host-a",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "recovery failed: {stderr}");
+        assert!(binding_path.is_file());
+        let recovered: Value = serde_json::from_str(&std::fs::read_to_string(&binding_path)?)?;
+        assert_eq!(recovered["installation_id"], original_binding_id);
+        assert_eq!(recovered["origin"], format!("{host}:{original_port}"));
+        assert_eq!(recovered["endpoint_identity"], active_identity.to_string());
+        assert_eq!(
+            recovered["control"],
+            format!("{control_host}:{original_port}")
+        );
+
+        server.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_and_runtime_refuse_unsafe_paths_insecure_permissions_and_stale_replacement()
+    -> TestResult {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+
+        let tempdir = TempDir::new()?;
+        let key_path = tempdir.path().join("xdg-data/runewarp/identity.key");
+        let identity = create_p256_identity_key(&key_path)?;
+        let inst_dir = tempdir.path().join("xdg-state/runewarp/installation");
+        let binding_path = inst_dir.join("binding.json");
+
+        // 1. Stale replacement race: enroll starts with no binding, another writer commits a
+        //    binding before confirmation completes; enroll must refuse to overwrite it.
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", server.port()),
+                "--name",
+                "race-host",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+
+        let store = runewarp::cloud::InstallationStore::new(inst_dir.clone());
+        let concurrent_binding = runewarp::cloud::InstallationBinding {
+            version: runewarp::cloud::INSTALLATION_SCHEMA_VERSION,
+            origin: format!("{host}:{}", server.port()),
+            issuer: format!("https://{host}:{}", server.port()),
+            control: runewarp::ControlAddress::parse(&format!("{control_host}:{}", server.port()))?,
+            installation_id: "inst_winner_concurrent".to_owned(),
+            endpoint_identity: identity.clone(),
+        };
+        store.save_if_unchanged(None, &concurrent_binding)?;
+
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(
+            !status.success(),
+            "stale concurrent enroll must fail without overwriting"
+        );
+        assert!(
+            stderr.contains("stale installation binding replacement"),
+            "stderr={stderr}"
+        );
+        assert_eq!(store.load()?, Some(concurrent_binding.clone()));
+
+        // 2. Loose permissions on binding.json (0644) -> refused by run and connect without
+        //    auto-chmod.
+        std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o644))?;
+        for args in [vec!["run"], vec!["connect", "peer/ssh"]] {
+            let out = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+                .env("HOME", tempdir.path())
+                .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+                .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+                .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+                .args(&args)
+                .output()?;
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("chmod 600"),
+                "expected chmod guidance for {args:?}: {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&binding_path)?.permissions().mode() & 0o7777,
+            0o644
+        );
+
+        // 3. Symlink at binding.json -> refused by run and enroll.
+        std::fs::remove_file(&binding_path)?;
+        let decoy = tempdir.path().join("decoy.json");
+        std::fs::write(&decoy, "{}")?;
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600))?;
+        symlink(&decoy, &binding_path)?;
+        let run_symlink = Command::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .args(["run"])
+            .output()?;
+        assert!(!run_symlink.status.success());
+        assert!(
+            String::from_utf8_lossy(&run_symlink.stderr).contains("symlink"),
+            "{}",
+            String::from_utf8_lossy(&run_symlink.stderr)
+        );
+        std::fs::remove_file(&binding_path)?;
+
+        // 4. Read-only owner-only binding (0500 dir, 0400 file, no lock file) loads cleanly
+        //    for run without creating a lock sidecar.
+        store.save_if_unchanged(None, &concurrent_binding)?;
+        std::fs::remove_file(store.lock_path())?;
+        std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o400))?;
+        std::fs::set_permissions(&inst_dir, std::fs::Permissions::from_mode(0o500))?;
+
+        let port = server.port();
+        server.stop().await;
+        let control_server = DisposableControlServer::start_on_port(control_host, port).await?;
+        let control_ca_path = tempdir.path().join("control-ca.pem");
+        std::fs::write(&control_ca_path, &control_server.ca_pem)?;
+
+        let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("RUNEWARP_TEST_CONTROL_CONNECT_IP", "127.0.0.1")
+            .args(["run", "--ca-file", control_ca_path.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if control_server.obs.lock().unwrap().state_puts >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "read-only 0500/0400 binding must allow `runewarp run` to connect to Control"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let pid = Pid::from_raw(child.id() as i32).expect("valid child pid");
+        let _ = kill_process(pid, Signal::TERM);
+        let _ = child.wait()?;
+        assert!(
+            !store.lock_path().exists(),
+            "read-only binding load must not create a lock sidecar"
+        );
+
+        // Restore permissions for tempdir cleanup.
+        std::fs::set_permissions(&inst_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600))?;
+        control_server.stop().await;
         Ok(())
     }
 }

@@ -293,6 +293,7 @@ impl ManagedEndpointHarness {
             control: Some(runewarp::ControlConfig {
                 address: ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
                 trust: ControlTrust::CaFile(control_paths.ca_cert.clone()),
+                expected_identity: None,
             }),
             admission: runewarp::EndpointAdmission::Managed,
             overrides: Default::default(),

@@ -66,6 +66,8 @@ pub(crate) enum ConfigErrorDetail {
 pub struct ControlConfig {
     pub address: ControlAddress,
     pub trust: ControlTrust,
+    /// Pinned Endpoint identity required when Control comes from a persisted installation binding.
+    pub expected_identity: Option<EndpointIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -804,7 +806,11 @@ fn validate_prepared_relay_config(
         let address = control
             .and_then(|address| validate_control_address_field("control", address, &mut messages));
         match (address, validated_trust) {
-            (Some(address), Some(trust)) => Some(ControlConfig { address, trust }),
+            (Some(address), Some(trust)) => Some(ControlConfig {
+                address,
+                trust,
+                expected_identity: None,
+            }),
             _ => None,
         }
     } else {
@@ -909,6 +915,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         acme,
         unknown_field_messages,
         control,
+        installation_binding,
         extra_messages,
         error_detail,
         ..
@@ -977,13 +984,35 @@ pub(crate) fn validate_prepared_endpoint_config(
         None => Some(crate::trust::RelayTrust::System),
     };
     let mut identity_key_to_create = None;
+    let mut loaded_identity = None;
     let identity_key = identity_key.into_option(&mut messages).filter(|path| {
         if identity_key_defaulted && create_missing_identity_key && is_missing(path) {
             identity_key_to_create = Some(path.clone());
             return true;
         }
-        validate_identity_key_file("identity-key", path, &mut messages).is_some()
+        match validate_identity_key_file("identity-key", path, &mut messages) {
+            Some(key) => {
+                loaded_identity = Some(key.endpoint_identity());
+                true
+            }
+            None => false,
+        }
     });
+    if let (Some(binding), Some(actual)) = (installation_binding.as_ref(), loaded_identity.as_ref())
+        && actual != &binding.endpoint_identity
+    {
+        let message = match error_detail {
+            ConfigErrorDetail::Detailed => format!(
+                "selected identity-key fingerprint {actual} does not match enrolled installation binding {} for {} (installation {}); select the bound key or recover the installation binding",
+                binding.endpoint_identity, binding.origin, binding.installation_id
+            ),
+            ConfigErrorDetail::Redacted => {
+                "selected identity-key fingerprint does not match the enrolled installation binding"
+                    .to_owned()
+            }
+        };
+        messages.push(message);
+    }
 
     let catch_all_services = services
         .iter()
@@ -1046,10 +1075,14 @@ pub(crate) fn validate_prepared_endpoint_config(
     let control_config = if managed {
         let address = control
             .and_then(|address| validate_control_address_field("control", address, &mut messages));
+        let expected_identity = installation_binding
+            .as_ref()
+            .map(|binding| binding.endpoint_identity.clone());
         match (address, relay_trust.clone()) {
             (Some(address), Some(trust)) => Some(ControlConfig {
                 address,
                 trust: trust.into(),
+                expected_identity,
             }),
             _ => None,
         }

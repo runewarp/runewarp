@@ -133,13 +133,13 @@ Passing any key flag or `--tunnel` before `cert` (`runewarp relay --hostname ...
 
 1. An explicit `-c` / `--config <PATH>` or `RUNEWARP_CONFIG` selects that file; a missing explicit path is an error.
 2. Otherwise, the default `config.toml` is selected when it exists.
-3. Otherwise, no config file is selected and `runewarp run` starts from flags and the environment alone, which need `relays` or `control` (from `--relays`/`RUNEWARP_RELAYS` or `--control`/`RUNEWARP_CONTROL`). Without `--service`, `--forward`, `RUNEWARP_SERVICES`, or `RUNEWARP_FORWARDS`, it starts idle with a warning.
+3. Otherwise, no config file is selected and `runewarp run` starts from flags, the environment, or an enrolled installation binding (`$XDG_STATE_HOME/runewarp/installation/binding.json`). When neither `relays` nor `control` is set (from `--relays`/`RUNEWARP_RELAYS`, `--control`/`RUNEWARP_CONTROL`, or `config.toml`), `runewarp run` uses the persisted binding's recorded Control address directly without rediscovery or a human bearer token, verifies the selected `identity.key` matches the bound fingerprint, and refuses to auto-create a missing key. Without `--service`, `--forward`, `RUNEWARP_SERVICES`, or `RUNEWARP_FORWARDS`, it starts idle with a warning.
 
 [Key flags and `RUNEWARP_*` variables](#flags-and-environment-variables) apply on top of a selected file, and the same way without one. `--service` is repeatable; each value is one Service in the [compact grammar](usage.md#services-from-flags). `--service` items, or else `RUNEWARP_SERVICES` items, remove every `[[service]]` from the selected file before any check, so the file's Services are never validated, and startup logs `endpoint config: --service replaces the config file's service list` (or names `RUNEWARP_SERVICES`) when the file had any. Their `cert-file` and `key-file` paths resolve relative to the current working directory.
 
 ### `runewarp connect` precedence
 
-`runewarp connect PEER/SERVICE` reads the same file, flags and `RUNEWARP_*` variables as `runewarp run`, with the same precedence, but it hosts nothing and binds no listener. It ignores `[[service]]`, `[[forward]]`, `[acme]` and `metrics-listeners` in the file and their variables (`RUNEWARP_SERVICES`, `RUNEWARP_FORWARDS`, `RUNEWARP_ACME*`, `RUNEWARP_METRICS_LISTENERS`), so a daemon's shared config works as is. An explicit `--service`, `--forward`, `--acme*` or `--metrics-listeners` flag fails with `--X is for runewarp run`. It needs `relays` or `control` and the target's peer name, from `[peers]`, `--peer`, `RUNEWARP_PEERS` or, in Managed mode, Control's directory.
+`runewarp connect PEER/SERVICE` reads the same file, flags and `RUNEWARP_*` variables as `runewarp run`, with the same precedence, but it hosts nothing and binds no listener. It ignores `[[service]]`, `[[forward]]`, `[acme]` and `metrics-listeners` in the file and their variables (`RUNEWARP_SERVICES`, `RUNEWARP_FORWARDS`, `RUNEWARP_ACME*`, `RUNEWARP_METRICS_LISTENERS`), so a daemon's shared config works as is. An explicit `--service`, `--forward`, `--acme*` or `--metrics-listeners` flag fails with `--X is for runewarp run`. It needs `relays`, `control`, or a persisted installation binding (`$XDG_STATE_HOME/runewarp/installation/binding.json`, which uses the recorded Control address without rediscovery or a human bearer token and refuses a missing or mismatched identity key), plus the target's peer name from `[peers]`, `--peer`, `RUNEWARP_PEERS` or, in Managed mode, Control's directory.
 
 ### Material commands (`identity` and `relay cert`)
 
@@ -172,7 +172,7 @@ The compact grammar mirrors every key of its table. A list-valued option continu
 
 Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-file`, `key-file`, `acme.directory-ca-file`, `acme.state-dir`) resolve relative to that file's parent directory. Paths from flags and environment variables (such as `--ca-file`, `--identity-key`, `RUNEWARP_RELAY_CERT_FILE`, and the `cert-file` and `key-file` options of `--service` and `RUNEWARP_SERVICES` items) resolve relative to the current working directory. Omitted paths use the XDG defaults below.
 
-`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rw1...`). An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
+`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rw1...`), except when `runewarp run` or `runewarp connect` resolves Control from an enrolled installation binding (`binding.json`), where a missing key is always refused. An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
 
 | Purpose | Default location |
 | --- | --- |
@@ -185,6 +185,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
 | ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
 | Management sessions (`runewarp cloud`) | `$XDG_STATE_HOME/runewarp/management/` or `~/.local/state/runewarp/management/` |
+| Enrolled Endpoint installation binding (`runewarp cloud enroll`) | `$XDG_STATE_HOME/runewarp/installation/binding.json` or `~/.local/state/runewarp/installation/binding.json` |
 
 Every Relay creates `relay-transport.key` on first start and reads it on later ones, in Static and Managed mode. No setting moves it. The Relay refuses to start when the file can't be read, parsed or created, so its data directory must be writable on first start. Never copy the file to another Relay instance, and give each Relay on one host its own `XDG_DATA_HOME`. See [Relay transport keys](security.md#relay-transport-keys).
 

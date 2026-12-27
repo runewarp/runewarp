@@ -182,7 +182,7 @@ pub enum EnrollmentPollStatus {
     Approved(ApprovedEnrollment),
 }
 
-/// Verified enrollment outcome returned to callers without writing a durable binding file.
+/// Verified enrollment outcome returned to callers and persisted as an [`super::InstallationBinding`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedEnrollmentResult {
     pub origin: String,
@@ -251,6 +251,7 @@ pub enum EnrollmentError {
     TerminalInputTooLong,
     ConfirmationDeclined,
     OwnerMismatch,
+    IdentityRetired,
     EnrollmentMismatch(&'static str),
     UncertainReply,
     Cancelled,
@@ -348,6 +349,9 @@ impl fmt::Display for EnrollmentError {
             Self::OwnerMismatch => formatter.write_str(
                 "enrollment rejected: approving owner did not match the confirmed owner",
             ),
+            Self::IdentityRetired => formatter.write_str(
+                "enrollment rejected: this Endpoint identity has been retired or revoked; generate a new key before enrolling",
+            ),
             Self::EnrollmentMismatch(field) => write!(
                 formatter,
                 "enrollment finalize response `{field}` did not match the confirmed enrollment"
@@ -414,15 +418,19 @@ fn validate_opaque_token(value: &str, min_len: usize, max_len: usize) -> Option<
     Some(value.to_owned())
 }
 
+pub(super) fn is_clean_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ENROLLMENT_ID_LEN
+        && value.trim() == value
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_control(ch) || ch.is_whitespace())
+}
+
 fn require_clean_id(value: Option<String>) -> Option<String> {
     let raw = value?;
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ENROLLMENT_ID_LEN
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || is_bidi_control(ch) || ch.is_whitespace())
-    {
+    if !is_clean_id(trimmed) {
         return None;
     }
     Some(trimmed.to_owned())
@@ -1121,6 +1129,10 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
                 }
                 "invalid_proof" | "invalid_consent" => return EnrollmentError::InvalidProof,
                 "owner_mismatch" => return EnrollmentError::OwnerMismatch,
+                "identity_retired"
+                | "retired_identity"
+                | "identity_revoked"
+                | "installation_retired" => return EnrollmentError::IdentityRetired,
                 _ => {}
             }
         }
@@ -1658,6 +1670,14 @@ mod tests {
         assert!(matches!(
             classify_enrollment_error(StatusCode::CONFLICT, br#"{"error":"owner_mismatch"}"#),
             EnrollmentError::OwnerMismatch
+        ));
+        assert!(matches!(
+            classify_enrollment_error(StatusCode::FORBIDDEN, br#"{"error":"identity_retired"}"#),
+            EnrollmentError::IdentityRetired
+        ));
+        assert!(matches!(
+            classify_enrollment_error(StatusCode::FORBIDDEN, br#"{"code":"installation_retired"}"#),
+            EnrollmentError::IdentityRetired
         ));
         let err = classify_enrollment_error(
             StatusCode::BAD_REQUEST,

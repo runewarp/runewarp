@@ -191,6 +191,7 @@ pub fn resolve_selected_endpoint_config(
         selected_config,
         runtime,
         &default_identity_key,
+        &|| Ok(None),
         super::ConfigErrorDetail::Detailed,
     )?;
     validate_resolved_endpoint_config(prepared)

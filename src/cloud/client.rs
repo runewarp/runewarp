@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -28,10 +29,11 @@ use super::enrollment::{
     ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
     EnrollmentHandle, EnrollmentPollStatus, EnrollmentPurpose, EnrollmentStartResponse,
     MAX_FINALIZE_RECOVERY_ATTEMPTS, VerifiedEnrollmentResult, build_final_consent_signature,
-    build_request_proof, classify_enrollment_error, encode_challenge_request_body,
-    encode_finalize_request_body, encode_start_request_body, encode_status_request_body,
-    finalize_enrollment_with_recovery_with, parse_challenge_response, parse_finalize_response,
-    parse_poll_response, parse_start_response, poll_enrollment_status_with,
+    build_request_proof, check_challenge_handle_not_reflected, classify_enrollment_error,
+    encode_challenge_request_body, encode_finalize_request_body, encode_start_request_body,
+    encode_status_request_body, finalize_enrollment_with_recovery_with, parse_challenge_response,
+    parse_finalize_response, parse_poll_response, parse_start_response,
+    poll_enrollment_status_with,
 };
 use super::metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 use super::origin::ManagementOrigin;
@@ -383,6 +385,7 @@ impl ManagementClient {
         let challenge = self
             .request_enrollment_challenge(origin, EnrollmentPurpose::Poll, key)
             .await?;
+        check_challenge_handle_not_reflected(&challenge, handle)?;
         let req_body = encode_status_request_body(handle)?;
         let proof = build_request_proof(
             key,
@@ -412,9 +415,8 @@ impl ManagementClient {
         }
     }
 
-    /// Polls enrollment status until remote approval arrives, a terminal error occurs, expiry
-    /// elapses, or `cancel` resolves. Returns the approval details and remaining enrollment
-    /// deadline.
+    /// Polls enrollment status until remote approval arrives, a terminal error occurs, the
+    /// start-anchored deadline elapses, or `cancel` resolves.
     pub async fn poll_enrollment_status<CancelFut>(
         &self,
         origin: &ManagementOrigin,
@@ -426,9 +428,10 @@ impl ManagementClient {
     where
         CancelFut: Future<Output = ()>,
     {
-        poll_enrollment_status_with(
+        let deadline = started.deadline(options);
+        let approved = poll_enrollment_status_with(
             started.interval,
-            started.expires_in,
+            deadline,
             options,
             || {
                 self.poll_enrollment_status_once(
@@ -442,7 +445,8 @@ impl ManagementClient {
             tokio::time::sleep,
             cancel,
         )
-        .await
+        .await?;
+        Ok((approved, deadline))
     }
 
     /// Sends one finalize request with a fresh one-use proof, bound final consent signature, and
@@ -455,9 +459,23 @@ impl ManagementClient {
         approved: &ApprovedEnrollment,
         handle: &EnrollmentHandle,
     ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
+        self.finalize_enrollment_once_tracked(origin, metadata, key, approved, handle, None)
+            .await
+    }
+
+    async fn finalize_enrollment_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        metadata: &VerifiedMetadata,
+        key: &IdentityKey,
+        approved: &ApprovedEnrollment,
+        handle: &EnrollmentHandle,
+        finalize_dispatched: Option<&AtomicBool>,
+    ) -> Result<VerifiedEnrollmentResult, EnrollmentError> {
         let challenge = self
             .request_enrollment_challenge(origin, EnrollmentPurpose::Finalize, key)
             .await?;
+        check_challenge_handle_not_reflected(&challenge, handle)?;
         let consent_sig = build_final_consent_signature(
             key,
             origin,
@@ -484,6 +502,9 @@ impl ManagementClient {
             Instant::now(),
         )?;
         let extra_headers = proof.to_header_pairs();
+        if let Some(flag) = finalize_dispatched {
+            flag.store(true, Ordering::SeqCst);
+        }
         let (status, body) = self
             .send_https_request_full(
                 origin,
@@ -527,11 +548,22 @@ impl ManagementClient {
     where
         CancelFut: Future<Output = ()>,
     {
+        let dispatched = AtomicBool::new(false);
         finalize_enrollment_with_recovery_with(
             deadline,
             MAX_FINALIZE_RECOVERY_ATTEMPTS,
             options,
-            || self.finalize_enrollment_once(origin, metadata, key, approved, handle),
+            || {
+                self.finalize_enrollment_once_tracked(
+                    origin,
+                    metadata,
+                    key,
+                    approved,
+                    handle,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
             Instant::now,
             tokio::time::sleep,
             cancel,

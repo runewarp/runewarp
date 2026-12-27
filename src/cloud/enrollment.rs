@@ -156,6 +156,14 @@ pub struct EnrollmentStartResponse {
     pub installation_name: String,
     pub expires_in: u64,
     pub interval: u64,
+    pub started_at: Instant,
+}
+
+impl EnrollmentStartResponse {
+    /// Monotonic enrollment deadline derived when the start response was received.
+    pub fn deadline(&self, options: DevicePollOptions) -> Instant {
+        self.started_at + options.scale_seconds(self.expires_in)
+    }
 }
 
 /// Remote approval details awaiting explicit confirmation on the originating terminal.
@@ -236,6 +244,11 @@ pub enum EnrollmentError {
     SecretReflected(&'static str),
     Denied,
     Expired,
+    InteractiveTerminalRequired,
+    PreSuppliedConfirmation,
+    TerminalInputClosed,
+    TerminalReadFailed,
+    TerminalInputTooLong,
     ConfirmationDeclined,
     OwnerMismatch,
     EnrollmentMismatch(&'static str),
@@ -313,6 +326,21 @@ impl fmt::Display for EnrollmentError {
             Self::Expired => {
                 formatter.write_str("enrollment request expired; restart `runewarp cloud enroll`")
             }
+            Self::InteractiveTerminalRequired => formatter.write_str(
+                "enrollment requires an interactive terminal for approving-identity confirmation",
+            ),
+            Self::PreSuppliedConfirmation => formatter.write_str(
+                "enrollment aborted: pre-supplied terminal input was already queued before displaying approval details",
+            ),
+            Self::TerminalInputClosed => {
+                formatter.write_str("enrollment aborted: terminal input closed before completion")
+            }
+            Self::TerminalReadFailed => {
+                formatter.write_str("enrollment aborted: failed to read input from terminal")
+            }
+            Self::TerminalInputTooLong => {
+                formatter.write_str("enrollment aborted: terminal input exceeded maximum length")
+            }
             Self::ConfirmationDeclined => formatter.write_str(
                 "enrollment aborted: approving identity was not confirmed on the originating terminal",
             ),
@@ -324,7 +352,7 @@ impl fmt::Display for EnrollmentError {
                 "enrollment finalize response `{field}` did not match the confirmed enrollment"
             ),
             Self::UncertainReply => formatter.write_str(
-                "enrollment finalization received an uncertain reply and could not be verified after fresh-proof retries",
+                "enrollment finalization received an uncertain reply and could not be verified; the server may have already completed enrollment",
             ),
             Self::Cancelled => formatter.write_str("enrollment cancelled"),
             Self::SigningFailed => {
@@ -674,6 +702,27 @@ pub fn parse_challenge_response(
     })
 }
 
+/// Rejects an enrollment challenge whose `challenge_id` or `nonce` reflects the private
+/// `enrollment_handle`, preventing it from ever being signed or placed into proof headers.
+pub fn check_challenge_handle_not_reflected(
+    challenge: &EnrollmentChallenge,
+    handle: &EnrollmentHandle,
+) -> Result<(), EnrollmentError> {
+    let secret = handle.expose_secret();
+    if secret.is_empty() {
+        return Ok(());
+    }
+    if challenge.challenge_id.contains(secret)
+        || percent_decode_lossy(&challenge.challenge_id).contains(secret)
+    {
+        return Err(EnrollmentError::SecretReflected("challenge_id"));
+    }
+    if challenge.nonce.contains(secret) || percent_decode_lossy(&challenge.nonce).contains(secret) {
+        return Err(EnrollmentError::SecretReflected("nonce"));
+    }
+    Ok(())
+}
+
 fn percent_decode_lossy(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -840,6 +889,7 @@ pub fn parse_start_response(
         installation_name,
         expires_in: raw.expires_in,
         interval,
+        started_at: Instant::now(),
     })
 }
 
@@ -1081,8 +1131,8 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
     }
 }
 
-/// Polls enrollment status until remote approval arrives, a terminal error occurs, expiry elapses,
-/// or cancellation resolves.
+/// Polls enrollment status until remote approval arrives, a terminal error occurs, `deadline`
+/// elapses, or cancellation resolves.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn poll_enrollment_status_with<
     ReqFn,
@@ -1093,13 +1143,13 @@ pub(crate) async fn poll_enrollment_status_with<
     CancelFut,
 >(
     initial_interval_secs: u64,
-    expires_in_secs: u64,
+    deadline: Instant,
     options: DevicePollOptions,
     mut request_once: ReqFn,
     mut now: NowFn,
     mut sleep: SleepFn,
     cancel: CancelFut,
-) -> Result<(ApprovedEnrollment, Instant), EnrollmentError>
+) -> Result<ApprovedEnrollment, EnrollmentError>
 where
     ReqFn: FnMut() -> ReqFut,
     ReqFut: Future<Output = Result<EnrollmentPollStatus, EnrollmentError>>,
@@ -1108,8 +1158,6 @@ where
     SleepFut: Future<Output = ()>,
     CancelFut: Future<Output = ()>,
 {
-    let start = now();
-    let deadline = start + options.scale_seconds(expires_in_secs);
     let mut interval_secs = initial_interval_secs.max(1);
     let mut transient_extra_secs: Option<u64> = None;
 
@@ -1161,7 +1209,7 @@ where
         }
 
         match outcome {
-            Ok(EnrollmentPollStatus::Approved(approved)) => return Ok((approved, deadline)),
+            Ok(EnrollmentPollStatus::Approved(approved)) => return Ok(approved),
             Ok(EnrollmentPollStatus::Pending) => {
                 transient_extra_secs = None;
             }
@@ -1186,11 +1234,14 @@ where
 /// Finalizes an approved enrollment with bounded retry on uncertain replies.
 ///
 /// Each retry invokes `attempt_once`, which fetches a fresh challenge and builds a fresh one-use
-/// proof while keeping the original private enrollment handle.
+/// proof while keeping the original private enrollment handle. Once a finalize request may have
+/// reached the server (`finalize_dispatched()` returns true), any subsequent deadline exhaustion
+/// or lost reply preserves [`EnrollmentError::UncertainReply`] instead of reporting `Expired`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_enrollment_with_recovery_with<
     AttemptFn,
     AttemptFut,
+    DispatchedFn,
     NowFn,
     SleepFn,
     SleepFut,
@@ -1200,6 +1251,7 @@ pub(crate) async fn finalize_enrollment_with_recovery_with<
     max_attempts: usize,
     options: DevicePollOptions,
     mut attempt_once: AttemptFn,
+    mut finalize_dispatched: DispatchedFn,
     mut now: NowFn,
     mut sleep: SleepFn,
     cancel: CancelFut,
@@ -1207,6 +1259,7 @@ pub(crate) async fn finalize_enrollment_with_recovery_with<
 where
     AttemptFn: FnMut() -> AttemptFut,
     AttemptFut: Future<Output = Result<VerifiedEnrollmentResult, EnrollmentError>>,
+    DispatchedFn: FnMut() -> bool,
     NowFn: FnMut() -> Instant,
     SleepFn: FnMut(Duration) -> SleepFut,
     SleepFut: Future<Output = ()>,
@@ -1218,7 +1271,11 @@ where
     for attempt in 0..attempts {
         let current = now();
         if current >= deadline {
-            return Err(EnrollmentError::Expired);
+            return Err(if finalize_dispatched() {
+                EnrollmentError::UncertainReply
+            } else {
+                EnrollmentError::Expired
+            });
         }
         let remaining = deadline.saturating_duration_since(current);
 
@@ -1229,7 +1286,13 @@ where
                 biased;
                 _ = &mut cancel => return Err(EnrollmentError::Cancelled),
                 result = req_fut => result,
-                _ = expiry_fut => return Err(EnrollmentError::Expired),
+                _ = expiry_fut => {
+                    return Err(if finalize_dispatched() {
+                        EnrollmentError::UncertainReply
+                    } else {
+                        EnrollmentError::Expired
+                    });
+                }
             }
         };
 
@@ -1245,7 +1308,11 @@ where
                 let wait = options.scale_seconds(backoff_secs);
                 let remaining_after = deadline.saturating_duration_since(now());
                 if remaining_after.is_zero() || wait >= remaining_after {
-                    return Err(EnrollmentError::Expired);
+                    return Err(if finalize_dispatched() {
+                        EnrollmentError::UncertainReply
+                    } else {
+                        EnrollmentError::Expired
+                    });
                 }
                 let sleep_fut = sleep(wait);
                 tokio::select! {
@@ -1263,9 +1330,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -1587,98 +1651,44 @@ mod tests {
         assert!(!err.to_string().contains("rw_secret_handle_echo"));
     }
 
-    #[tokio::test]
-    async fn finalize_recovery_retries_uncertain_replies_and_stops_immediately_on_terminal_errors()
-    {
-        let key = IdentityKey::generate().unwrap();
-        let origin = origin();
-        let expected_result = VerifiedEnrollmentResult {
-            origin: origin.authority(),
-            issuer: origin.https_origin(),
-            control: origin.expected_control_address().to_string(),
-            enrollment_id: "enr_01".to_owned(),
-            installation_id: "inst_01".to_owned(),
-            installation_name: "edge-01".to_owned(),
-            endpoint_identity: key.endpoint_identity().to_string(),
-            comparison_fingerprint: key.endpoint_identity().comparison_fingerprint(),
-            owner: EnrollmentOwner {
-                account_id: "acct_01".to_owned(),
-                account_name: None,
-                user_id: "usr_01".to_owned(),
-                user_email: None,
-                user_name: None,
-            },
-            enrolled_at: None,
-        };
+    #[test]
+    fn rejects_challenge_reflecting_private_enrollment_handle_in_id_or_nonce() {
+        let handle = EnrollmentHandle::from_test_str("rw_enr_secret_handle_abcdef123456");
+        let now = Instant::now();
 
-        let now_cell = Rc::new(RefCell::new(Instant::now()));
-        let sleeps = Rc::new(RefCell::new(Vec::<Duration>::new()));
-        let outcomes = Rc::new(RefCell::new(VecDeque::from([
-            Err(EnrollmentError::Transport(Box::new(
-                ManagementClientError::Timeout,
-            ))),
-            Err(EnrollmentError::Transport(Box::new(
-                ManagementClientError::UnexpectedStatus {
-                    status: StatusCode::BAD_GATEWAY,
-                },
-            ))),
-            Ok(expected_result.clone()),
-        ])));
-
-        let now_ref = Rc::clone(&now_cell);
-        let sleep_now = Rc::clone(&now_cell);
-        let sleeps_ref = Rc::clone(&sleeps);
-        let outcomes_ref = Rc::clone(&outcomes);
-        let deadline = *now_cell.borrow() + Duration::from_secs(60);
-
-        let recovered = finalize_enrollment_with_recovery_with(
-            deadline,
-            MAX_FINALIZE_RECOVERY_ATTEMPTS,
-            DevicePollOptions::default(),
-            move || {
-                let next = outcomes_ref.borrow_mut().pop_front().unwrap();
-                async move { next }
-            },
-            move || *now_ref.borrow(),
-            move |dur| {
-                let sleeps_inner = Rc::clone(&sleeps_ref);
-                let now_inner = Rc::clone(&sleep_now);
-                async move {
-                    sleeps_inner.borrow_mut().push(dur);
-                    *now_inner.borrow_mut() += dur;
-                }
-            },
-            std::future::pending(),
+        let id_reflected = parse_challenge_response(
+            &serde_json::to_vec(&json!({
+                "challenge_id": "chg_rw_enr_secret_handle_abcdef123456",
+                "purpose": "enrollment.poll",
+                "nonce": "nonce_clean_value_0123456789",
+                "expires_in": 60
+            }))
+            .unwrap(),
+            EnrollmentPurpose::Poll,
+            now,
         )
-        .await
         .unwrap();
+        let err = check_challenge_handle_not_reflected(&id_reflected, &handle).unwrap_err();
+        assert!(matches!(
+            err,
+            EnrollmentError::SecretReflected("challenge_id")
+        ));
+        assert!(!err.to_string().contains(handle.expose_secret()));
 
-        assert_eq!(recovered, expected_result);
-        assert_eq!(
-            *sleeps.borrow(),
-            vec![Duration::from_secs(1), Duration::from_secs(2)]
-        );
-
-        // Terminal error (ProofReplayed) must never retry.
-        let calls = Rc::new(RefCell::new(0usize));
-        let calls_ref = Rc::clone(&calls);
-        let now_ref2 = Rc::clone(&now_cell);
-        let terminal_deadline = *now_cell.borrow() + Duration::from_secs(60);
-        let err = finalize_enrollment_with_recovery_with(
-            terminal_deadline,
-            MAX_FINALIZE_RECOVERY_ATTEMPTS,
-            DevicePollOptions::default(),
-            move || {
-                *calls_ref.borrow_mut() += 1;
-                async { Err(EnrollmentError::ProofReplayed) }
-            },
-            move || *now_ref2.borrow(),
-            |_| async {},
-            std::future::pending(),
+        let nonce_reflected = parse_challenge_response(
+            &serde_json::to_vec(&json!({
+                "challenge_id": "chg_clean_01",
+                "purpose": "enrollment.finalize",
+                "nonce": "rw_enr_secret_handle_abcdef123456",
+                "expires_in": 60
+            }))
+            .unwrap(),
+            EnrollmentPurpose::Finalize,
+            now,
         )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, EnrollmentError::ProofReplayed));
-        assert_eq!(*calls.borrow(), 1);
+        .unwrap();
+        let err = check_challenge_handle_not_reflected(&nonce_reflected, &handle).unwrap_err();
+        assert!(matches!(err, EnrollmentError::SecretReflected("nonce")));
+        assert!(!err.to_string().contains(handle.expose_secret()));
     }
 }

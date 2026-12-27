@@ -35,8 +35,9 @@ pub use enrollment::{
     HEADER_PROOF_SIGNATURE, HEADER_PROOF_VERSION, MAX_ENROLLMENT_CHALLENGE_TTL_SECS,
     MAX_FINALIZE_RECOVERY_ATTEMPTS, MAX_INSTALLATION_NAME_LEN, VerifiedEnrollmentResult,
     build_final_consent_signature, build_request_proof, canonical_consent_message,
-    canonical_proof_message, classify_enrollment_error, parse_challenge_response,
-    parse_finalize_response, parse_poll_response, parse_start_response, validate_installation_name,
+    canonical_proof_message, check_challenge_handle_not_reflected, classify_enrollment_error,
+    parse_challenge_response, parse_finalize_response, parse_poll_response, parse_start_response,
+    validate_installation_name,
 };
 pub use metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 pub use origin::{

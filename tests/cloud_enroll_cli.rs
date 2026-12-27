@@ -1,13 +1,17 @@
 //! Integration tests for `runewarp cloud enroll` and `runewarp cloud login --enroll` driving the
 //! real CLI binary against a local HTTPS fixture server with independent ECDSA P-256 proof and
-//! final-consent verification.
+//! stored-approval final-consent verification over a real Unix pseudo-terminal.
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 mod cli_enroll_fixture_tests {
     use std::collections::{HashMap, VecDeque};
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Write as _};
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::fd::AsFd as _;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::process::{Child, Command as StdCommand, ExitStatus, Stdio};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use assert_cmd::Command;
@@ -22,6 +26,10 @@ mod cli_enroll_fixture_tests {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use runewarp::IdentityKey;
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     use rustls::crypto::CryptoProvider;
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
     use rustls::pki_types::pem::PemObject as _;
@@ -85,6 +93,189 @@ mod cli_enroll_fixture_tests {
         Ok((rw1, point.to_vec()))
     }
 
+    struct StreamCapture {
+        buf: Mutex<String>,
+        notify: Condvar,
+    }
+
+    impl StreamCapture {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                buf: Mutex::new(String::new()),
+                notify: Condvar::new(),
+            })
+        }
+
+        fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> Arc<Self> {
+            let capture = Self::new();
+            let clone = Arc::clone(&capture);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            let mut guard = clone.buf.lock().unwrap();
+                            guard.push_str(&text);
+                            clone.notify.notify_all();
+                        }
+                    }
+                }
+            });
+            capture
+        }
+
+        fn wait_for(&self, needle: &str, timeout: Duration) -> Result<(), String> {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.buf.lock().unwrap();
+            while !guard.contains(needle) {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "timed out waiting for `{needle}` in stream:\n{}",
+                        *guard
+                    ));
+                }
+                let (next, _) = self
+                    .notify
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap();
+                guard = next;
+            }
+            Ok(())
+        }
+
+        fn snapshot(&self) -> String {
+            self.buf.lock().unwrap().clone()
+        }
+    }
+
+    /// Drives the real `runewarp` binary with a real Unix pseudo-terminal on stdin while keeping
+    /// stdout and stderr cleanly separated on pipes for prompt-synchronized interaction.
+    struct PtyProcess {
+        child: Child,
+        master: Option<File>,
+        stdout: Arc<StreamCapture>,
+        stderr: Arc<StreamCapture>,
+    }
+
+    impl PtyProcess {
+        fn spawn(
+            tempdir: &Path,
+            server: &EnrollmentFixtureServer,
+            args: &[&str],
+            extra_envs: &[(&str, &str)],
+        ) -> TestResult<Self> {
+            let master_fd = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+            fcntl_setfd(&master_fd, FdFlags::CLOEXEC)?;
+            grantpt(&master_fd)?;
+            unlockpt(&master_fd)?;
+            let slave_path = ptsname(&master_fd, Vec::new())?;
+            let slave_path_str = slave_path.to_str()?;
+            let slave_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(slave_path_str)?;
+
+            if let Ok(mut termios) = tcgetattr(slave_file.as_fd()) {
+                termios.local_modes.remove(LocalModes::ECHO);
+                let _ = tcsetattr(slave_file.as_fd(), OptionalActions::Now, &termios);
+            }
+
+            let master_file = File::from(master_fd);
+            let bin = assert_cmd::cargo::cargo_bin("runewarp");
+            let mut cmd = StdCommand::new(bin);
+            cmd.current_dir(tempdir)
+                .env("XDG_CONFIG_HOME", tempdir.join("xdg-config"))
+                .env("XDG_DATA_HOME", tempdir.join("xdg-data"))
+                .env("XDG_STATE_HOME", tempdir.join("xdg-state"))
+                .env("HOME", tempdir)
+                .env_remove("RUNEWARP_CLOUD")
+                .env_remove("RUNEWARP_CONTROL")
+                .env_remove("RUNEWARP_IDENTITY_KEY")
+                .env("RUNEWARP_TEST_CLOUD_CA_FILE", &server.ca_path)
+                .env("RUNEWARP_TEST_CLOUD_CONNECT_ADDR", server.addr.to_string())
+                .env("RUNEWARP_TEST_CLOUD_POLL_SCALE_MS", "10")
+                .stdin(Stdio::from(slave_file))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .args(args);
+            for (key, value) in extra_envs {
+                cmd.env(key, value);
+            }
+
+            let mut child = cmd.spawn()?;
+            let stdout = StreamCapture::spawn_reader(child.stdout.take().unwrap());
+            let stderr = StreamCapture::spawn_reader(child.stderr.take().unwrap());
+
+            Ok(Self {
+                child,
+                master: Some(master_file),
+                stdout,
+                stderr,
+            })
+        }
+
+        fn wait_for_stdout(&self, needle: &str, timeout: Duration) -> Result<(), String> {
+            self.stdout.wait_for(needle, timeout)
+        }
+
+        fn wait_for_stderr(&self, needle: &str, timeout: Duration) -> Result<(), String> {
+            self.stderr.wait_for(needle, timeout)
+        }
+
+        fn write_tty(&mut self, text: &str) -> TestResult {
+            let master = self.master.as_mut().ok_or("PTY master already closed")?;
+            master.write_all(text.as_bytes())?;
+            master.flush()?;
+            Ok(())
+        }
+
+        fn close_tty(&mut self) {
+            self.master.take();
+        }
+
+        fn send_sigint(&self) -> TestResult {
+            let raw_pid = i32::try_from(self.child.id())?;
+            let pid = Pid::from_raw(raw_pid).ok_or("invalid child pid")?;
+            kill_process(pid, Signal::INT)?;
+            Ok(())
+        }
+
+        fn wait_exit(mut self, timeout: Duration) -> TestResult<(ExitStatus, String, String)> {
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                if let Some(status) = self.child.try_wait()? {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return Err(format!(
+                        "child process timed out\nstdout:\n{}\nstderr:\n{}",
+                        self.stdout.snapshot(),
+                        self.stderr.snapshot()
+                    )
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // Let reader threads drain remaining buffered output after exit.
+            std::thread::sleep(Duration::from_millis(25));
+            Ok((status, self.stdout.snapshot(), self.stderr.snapshot()))
+        }
+    }
+
+    impl Drop for PtyProcess {
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct IssuedChallenge {
         purpose: String,
@@ -114,6 +305,7 @@ mod cli_enroll_fixture_tests {
     enum ScriptedPollReply {
         Pending,
         SlowDown,
+        Delayed(Duration),
         Approved {
             installation_name: Option<String>,
             owner: Value,
@@ -131,12 +323,19 @@ mod cli_enroll_fixture_tests {
         CommitAndReturn,
         UncertainHttp503,
         UncertainTcpDropAfterCommit,
+        StallAfterCommit(Duration),
         OwnerMismatchError,
         MismatchedOwnerIn200 { account_id: String, user_id: String },
         ProofReplayedError,
         ChallengeExpiredError,
         DeniedError,
         ExpiredError,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ChallengeReflection {
+        ChallengeId,
+        Nonce,
     }
 
     #[derive(Clone)]
@@ -151,6 +350,9 @@ mod cli_enroll_fixture_tests {
         finalize_replies: VecDeque<ScriptedFinalizeReply>,
         default_owner: Value,
         device_token_ok: bool,
+        reflect_handle_in_challenge: Option<(String, ChallengeReflection)>,
+        discovery_delay: Option<Duration>,
+        start_delay: Option<Duration>,
     }
 
     impl FixtureConfig {
@@ -184,6 +386,9 @@ mod cli_enroll_fixture_tests {
                     "user_name": "Alice"
                 }),
                 device_token_ok: true,
+                reflect_handle_in_challenge: None,
+                discovery_delay: None,
+                start_delay: None,
             }
         }
     }
@@ -443,451 +648,584 @@ mod cli_enroll_fixture_tests {
             .unwrap_or_default();
         let body_str = String::from_utf8_lossy(&raw_bytes).into_owned();
 
-        let mut st = state.lock().unwrap();
-        st.requests.push(RecordedRequest {
-            method: method.clone(),
-            path: path.clone(),
-            uri: uri_full,
-            authorization: headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            proof_purpose: headers
-                .get("runewarp-proof-purpose")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            proof_challenge_id: headers
-                .get("runewarp-proof-challenge-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            proof_nonce: headers
-                .get("runewarp-proof-nonce")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            proof_key_id: headers
-                .get("runewarp-proof-key-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            proof_body_sha256: headers
-                .get("runewarp-proof-body-sha256")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            body: body_str.clone(),
-        });
+        let pre_delay = {
+            let mut st = state.lock().unwrap();
+            st.requests.push(RecordedRequest {
+                method: method.clone(),
+                path: path.clone(),
+                uri: uri_full,
+                authorization: headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                proof_purpose: headers
+                    .get("runewarp-proof-purpose")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                proof_challenge_id: headers
+                    .get("runewarp-proof-challenge-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                proof_nonce: headers
+                    .get("runewarp-proof-nonce")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                proof_key_id: headers
+                    .get("runewarp-proof-key-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                proof_body_sha256: headers
+                    .get("runewarp-proof-body-sha256")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+                body: body_str.clone(),
+            });
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/oauth-authorization-server") => st.config.discovery_delay,
+                ("POST", "/v1/enrollments") => st.config.start_delay,
+                _ => None,
+            }
+        };
+        if let Some(delay) = pre_delay {
+            tokio::time::sleep(delay).await;
+        }
 
-        let resp = match (method.as_str(), path.as_str()) {
-            ("GET", "/.well-known/oauth-authorization-server") => {
-                let origin = st.config.origin.clone();
-                let control = st.config.control.clone();
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "issuer": origin,
-                        "device_authorization_endpoint": format!("{origin}/oauth/device"),
-                        "token_endpoint": format!("{origin}/oauth/token"),
-                        "runewarp_control": control,
-                        "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"]
-                    })
-                    .to_string(),
-                )
-            }
-            ("POST", "/oauth/device") => {
-                let origin = st.config.origin.clone();
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "device_code": SECRET_DEVICE_CODE,
-                        "user_code": "LOGN-1111",
-                        "verification_uri": format!("{origin}/device"),
-                        "expires_in": 600,
-                        "interval": 1
-                    })
-                    .to_string(),
-                )
-            }
-            ("POST", "/oauth/token") => {
-                if st.config.device_token_ok {
-                    json_response(
+        let mut post_delay: Option<Duration> = None;
+        let resp = {
+            let mut st = state.lock().unwrap();
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/oauth-authorization-server") => {
+                    let origin = st.config.origin.clone();
+                    let control = st.config.control.clone();
+                    Ok(json_response(
                         StatusCode::OK,
                         json!({
-                            "access_token": SECRET_ACCESS_TOKEN,
-                            "token_type": "Bearer",
-                            "scope": "management:read management:write",
-                            "session_id": "sess_login_01",
-                            "user_id": "usr_test_01",
-                            "account_id": "acct_test_01",
-                            "created_at": "2026-12-27T02:00:00Z"
+                            "issuer": origin,
+                            "device_authorization_endpoint": format!("{origin}/oauth/device"),
+                            "token_endpoint": format!("{origin}/oauth/token"),
+                            "runewarp_control": control,
+                            "grant_types_supported": ["urn:ietf:params:oauth:grant-type:device_code"]
                         })
                         .to_string(),
-                    )
-                } else {
-                    json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "access_denied" }).to_string(),
-                    )
+                    ))
                 }
-            }
-            ("GET", "/v1/account") => {
-                let owner = st.config.default_owner.clone();
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "account": { "id": owner["account_id"], "name": owner["account_name"] },
-                        "user": { "id": owner["user_id"], "email": owner["user_email"], "name": owner["user_name"] },
-                        "session_id": "sess_login_01"
-                    })
-                    .to_string(),
-                )
-            }
-            ("POST", "/v1/enrollments/challenges") => {
-                if headers.contains_key(header::AUTHORIZATION) {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "unexpected_authorization_header" }).to_string(),
-                    ));
+                ("POST", "/oauth/device") => {
+                    let origin = st.config.origin.clone();
+                    Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "device_code": SECRET_DEVICE_CODE,
+                            "user_code": "LOGN-1111",
+                            "verification_uri": format!("{origin}/device"),
+                            "expires_in": 600,
+                            "interval": 1
+                        })
+                        .to_string(),
+                    ))
                 }
-                let Ok(parsed): Result<Value, _> = serde_json::from_slice(&raw_bytes) else {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "invalid_json" }).to_string(),
-                    ));
-                };
-                let purpose = parsed["purpose"].as_str().unwrap_or_default().to_owned();
-                let claimed_id = parsed["endpoint_identity"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let spki_b64 = parsed["public_key_spki_b64"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let Ok(spki_der) = base64::engine::general_purpose::STANDARD.decode(&spki_b64)
-                else {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "invalid_spki" }).to_string(),
-                    ));
-                };
-                let Ok((derived_rw1, point)) = independent_rw1_from_spki(&spki_der) else {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "invalid_spki" }).to_string(),
-                    ));
-                };
-                if derived_rw1 != claimed_id {
-                    return Ok(json_response(
-                        StatusCode::BAD_REQUEST,
-                        json!({ "error": "key_mismatch" }).to_string(),
-                    ));
-                }
-                st.next_challenge_seq += 1;
-                let seq = st.next_challenge_seq;
-                let challenge_id = format!("chg_{seq:04}");
-                let nonce = format!("nonce_unique_value_{seq:012}");
-                let ttl = st.config.challenge_ttl_secs;
-                st.challenges.insert(
-                    challenge_id.clone(),
-                    IssuedChallenge {
-                        purpose: purpose.clone(),
-                        nonce: nonce.clone(),
-                        endpoint_identity: derived_rw1,
-                        spki_b64,
-                        public_point: point,
-                        expires_at: Instant::now() + Duration::from_secs(ttl),
-                        used: false,
-                    },
-                );
-                json_response(
-                    StatusCode::OK,
-                    json!({
-                        "challenge_id": challenge_id,
-                        "purpose": purpose,
-                        "nonce": nonce,
-                        "expires_in": ttl
-                    })
-                    .to_string(),
-                )
-            }
-            ("POST", "/v1/enrollments") => {
-                let challenge = match verify_request_proof(
-                    &mut st,
-                    "POST",
-                    "/v1/enrollments",
-                    &headers,
-                    &raw_bytes,
-                    "enrollment.start",
-                ) {
-                    Ok(c) => c,
-                    Err(resp) => return Ok(*resp),
-                };
-                let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
-                let name = parsed["installation_name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let enrollment_id = "enr_test_01".to_owned();
-                st.enrollment = Some(ActiveEnrollment {
-                    enrollment_id: enrollment_id.clone(),
-                    handle: SECRET_ENROLLMENT_HANDLE.to_owned(),
-                    endpoint_identity: challenge.endpoint_identity,
-                    spki_b64: challenge.spki_b64,
-                    public_point: challenge.public_point,
-                    installation_name: name.clone(),
-                    approved_name: None,
-                    approved_owner: None,
-                    committed_installation_id: None,
-                });
-                let origin = st.config.origin.clone();
-                let user_code = st.config.user_code.clone();
-                let expires_in = st.config.enrollment_expires_in;
-                let interval = st.config.enrollment_interval;
-                json_response(
-                    StatusCode::CREATED,
-                    json!({
-                        "enrollment_id": enrollment_id,
-                        "enrollment_handle": SECRET_ENROLLMENT_HANDLE,
-                        "user_code": user_code,
-                        "verification_uri": format!("{origin}/enroll"),
-                        "verification_uri_complete": format!("{origin}/enroll?user_code={user_code}"),
-                        "installation_name": name,
-                        "expires_in": expires_in,
-                        "interval": interval
-                    })
-                    .to_string(),
-                )
-            }
-            ("POST", "/v1/enrollments/status") => {
-                let challenge = match verify_request_proof(
-                    &mut st,
-                    "POST",
-                    "/v1/enrollments/status",
-                    &headers,
-                    &raw_bytes,
-                    "enrollment.poll",
-                ) {
-                    Ok(c) => c,
-                    Err(resp) => return Ok(*resp),
-                };
-                let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
-                let handle = parsed["enrollment_handle"].as_str().unwrap_or_default();
-                let Some(enr) = st.enrollment.as_ref() else {
-                    return Ok(json_response(
-                        StatusCode::NOT_FOUND,
-                        json!({ "error": "not_found" }).to_string(),
-                    ));
-                };
-                if enr.handle != handle || enr.endpoint_identity != challenge.endpoint_identity {
-                    return Ok(json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": "invalid_proof" }).to_string(),
-                    ));
-                }
-
-                let next = st
-                    .config
-                    .poll_replies
-                    .pop_front()
-                    .unwrap_or(ScriptedPollReply::Pending);
-                match next {
-                    ScriptedPollReply::Pending => {
-                        json_response(StatusCode::OK, json!({ "status": "pending" }).to_string())
-                    }
-                    ScriptedPollReply::SlowDown => {
-                        json_response(StatusCode::OK, json!({ "status": "slow_down" }).to_string())
-                    }
-                    ScriptedPollReply::Denied => {
-                        json_response(StatusCode::OK, json!({ "status": "denied" }).to_string())
-                    }
-                    ScriptedPollReply::Expired => {
-                        json_response(StatusCode::OK, json!({ "status": "expired" }).to_string())
-                    }
-                    ScriptedPollReply::CustomError { status, body } => json_response(status, body),
-                    ScriptedPollReply::Approved {
-                        installation_name,
-                        owner,
-                    } => {
-                        let enr = st.enrollment.as_mut().unwrap();
-                        let approved_name =
-                            installation_name.unwrap_or_else(|| enr.installation_name.clone());
-                        enr.approved_name = Some(approved_name.clone());
-                        enr.approved_owner = Some(owner.clone());
-                        let enrollment_id = enr.enrollment_id.clone();
-                        json_response(
+                ("POST", "/oauth/token") => {
+                    if st.config.device_token_ok {
+                        Ok(json_response(
                             StatusCode::OK,
                             json!({
-                                "status": "approved",
-                                "enrollment_id": enrollment_id,
-                                "installation_name": approved_name,
-                                "approving_identity": owner
+                                "access_token": SECRET_ACCESS_TOKEN,
+                                "token_type": "Bearer",
+                                "scope": "management:read management:write",
+                                "session_id": "sess_login_01",
+                                "user_id": "usr_test_01",
+                                "account_id": "acct_test_01",
+                                "created_at": "2026-12-27T02:00:00Z"
                             })
                             .to_string(),
-                        )
+                        ))
+                    } else {
+                        Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "access_denied" }).to_string(),
+                        ))
                     }
                 }
-            }
-            ("POST", "/v1/enrollments/finalize") => {
-                let challenge = match verify_request_proof(
-                    &mut st,
-                    "POST",
-                    "/v1/enrollments/finalize",
-                    &headers,
-                    &raw_bytes,
-                    "enrollment.finalize",
-                ) {
-                    Ok(c) => c,
-                    Err(resp) => return Ok(*resp),
-                };
-                let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
-                let handle = parsed["enrollment_handle"].as_str().unwrap_or_default();
-                let enrollment_id = parsed["enrollment_id"].as_str().unwrap_or_default();
-                let inst_name = parsed["installation_name"].as_str().unwrap_or_default();
-                let owner_account_id = parsed["owner"]["account_id"].as_str().unwrap_or_default();
-                let owner_user_id = parsed["owner"]["user_id"].as_str().unwrap_or_default();
-                let consent_sig_b64 = parsed["consent_signature"].as_str().unwrap_or_default();
-
-                let origin = st.config.origin.clone();
-                let control = st.config.control.clone();
-                let (expected_point, expected_spki_b64, expected_id, expected_handle) = {
+                ("GET", "/v1/account") => {
+                    let expected_auth = format!("Bearer {SECRET_ACCESS_TOKEN}");
+                    let provided = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if provided != Some(expected_auth.as_str()) {
+                        Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_token" }).to_string(),
+                        ))
+                    } else {
+                        let owner = st.config.default_owner.clone();
+                        Ok(json_response(
+                            StatusCode::OK,
+                            json!({
+                                "account": { "id": owner["account_id"], "name": owner["account_name"] },
+                                "user": { "id": owner["user_id"], "email": owner["user_email"], "name": owner["user_name"] },
+                                "session_id": "sess_login_01"
+                            })
+                            .to_string(),
+                        ))
+                    }
+                }
+                ("POST", "/v1/enrollments/challenges") => {
+                    if headers.contains_key(header::AUTHORIZATION) {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "unexpected_authorization_header" }).to_string(),
+                        ));
+                    }
+                    let Ok(parsed): Result<Value, _> = serde_json::from_slice(&raw_bytes) else {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_json" }).to_string(),
+                        ));
+                    };
+                    let purpose = parsed["purpose"].as_str().unwrap_or_default().to_owned();
+                    let claimed_id = parsed["endpoint_identity"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let spki_b64 = parsed["public_key_spki_b64"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let Ok(spki_der) = base64::engine::general_purpose::STANDARD.decode(&spki_b64)
+                    else {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_spki" }).to_string(),
+                        ));
+                    };
+                    let Ok((derived_rw1, point)) = independent_rw1_from_spki(&spki_der) else {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "invalid_spki" }).to_string(),
+                        ));
+                    };
+                    if derived_rw1 != claimed_id {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "key_mismatch" }).to_string(),
+                        ));
+                    }
+                    st.next_challenge_seq += 1;
+                    let seq = st.next_challenge_seq;
+                    let mut challenge_id = format!("chg_{seq:04}");
+                    let mut nonce = format!("nonce_unique_value_{seq:012}");
+                    if let Some((target_purpose, field)) = &st.config.reflect_handle_in_challenge
+                        && target_purpose == &purpose
+                    {
+                        match field {
+                            ChallengeReflection::ChallengeId => {
+                                challenge_id = SECRET_ENROLLMENT_HANDLE.to_owned();
+                            }
+                            ChallengeReflection::Nonce => {
+                                nonce = SECRET_ENROLLMENT_HANDLE.to_owned();
+                            }
+                        }
+                    }
+                    let ttl = st.config.challenge_ttl_secs;
+                    st.challenges.insert(
+                        challenge_id.clone(),
+                        IssuedChallenge {
+                            purpose: purpose.clone(),
+                            nonce: nonce.clone(),
+                            endpoint_identity: derived_rw1,
+                            spki_b64,
+                            public_point: point,
+                            expires_at: Instant::now() + Duration::from_secs(ttl),
+                            used: false,
+                        },
+                    );
+                    Ok(json_response(
+                        StatusCode::OK,
+                        json!({
+                            "challenge_id": challenge_id,
+                            "purpose": purpose,
+                            "nonce": nonce,
+                            "expires_in": ttl
+                        })
+                        .to_string(),
+                    ))
+                }
+                ("POST", "/v1/enrollments") => {
+                    let challenge = match verify_request_proof(
+                        &mut st,
+                        "POST",
+                        "/v1/enrollments",
+                        &headers,
+                        &raw_bytes,
+                        "enrollment.start",
+                    ) {
+                        Ok(c) => c,
+                        Err(resp) => return Ok(*resp),
+                    };
+                    let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+                    let name = parsed["installation_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let enrollment_id = "enr_test_01".to_owned();
+                    st.enrollment = Some(ActiveEnrollment {
+                        enrollment_id: enrollment_id.clone(),
+                        handle: SECRET_ENROLLMENT_HANDLE.to_owned(),
+                        endpoint_identity: challenge.endpoint_identity,
+                        spki_b64: challenge.spki_b64,
+                        public_point: challenge.public_point,
+                        installation_name: name.clone(),
+                        approved_name: None,
+                        approved_owner: None,
+                        committed_installation_id: None,
+                    });
+                    let origin = st.config.origin.clone();
+                    let user_code = st.config.user_code.clone();
+                    let expires_in = st.config.enrollment_expires_in;
+                    let interval = st.config.enrollment_interval;
+                    Ok(json_response(
+                        StatusCode::CREATED,
+                        json!({
+                            "enrollment_id": enrollment_id,
+                            "enrollment_handle": SECRET_ENROLLMENT_HANDLE,
+                            "user_code": user_code,
+                            "verification_uri": format!("{origin}/enroll"),
+                            "verification_uri_complete": format!("{origin}/enroll?user_code={user_code}"),
+                            "installation_name": name,
+                            "expires_in": expires_in,
+                            "interval": interval
+                        })
+                        .to_string(),
+                    ))
+                }
+                ("POST", "/v1/enrollments/status") => {
+                    let challenge = match verify_request_proof(
+                        &mut st,
+                        "POST",
+                        "/v1/enrollments/status",
+                        &headers,
+                        &raw_bytes,
+                        "enrollment.poll",
+                    ) {
+                        Ok(c) => c,
+                        Err(resp) => return Ok(*resp),
+                    };
+                    let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+                    let handle = parsed["enrollment_handle"].as_str().unwrap_or_default();
                     let Some(enr) = st.enrollment.as_ref() else {
                         return Ok(json_response(
                             StatusCode::NOT_FOUND,
                             json!({ "error": "not_found" }).to_string(),
                         ));
                     };
-                    (
-                        enr.public_point.clone(),
-                        enr.spki_b64.clone(),
-                        enr.endpoint_identity.clone(),
-                        enr.handle.clone(),
-                    )
-                };
-                if handle != expected_handle || challenge.endpoint_identity != expected_id {
-                    return Ok(json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": "invalid_proof" }).to_string(),
-                    ));
-                }
-
-                // Independently verify final consent signature binding request, owner, name, and full key.
-                let canonical_consent = format!(
-                    "runewarp-enrollment-consent-v1\norigin={origin}\ncontrol={control}\nenrollment_id={enrollment_id}\nowner_account_id={owner_account_id}\nowner_user_id={owner_user_id}\ninstallation_name={}:{inst_name}\nendpoint_identity={expected_id}\npublic_key_spki_b64={expected_spki_b64}\n",
-                    inst_name.len()
-                );
-                let Ok(consent_sig) =
-                    base64::engine::general_purpose::STANDARD.decode(consent_sig_b64)
-                else {
-                    return Ok(json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": "invalid_consent" }).to_string(),
-                    ));
-                };
-                let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &expected_point);
-                if verifier
-                    .verify(canonical_consent.as_bytes(), &consent_sig)
-                    .is_err()
-                {
-                    return Ok(json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": "invalid_consent" }).to_string(),
-                    ));
-                }
-                st.verified_consent_count += 1;
-
-                let action = st
-                    .config
-                    .finalize_replies
-                    .pop_front()
-                    .unwrap_or(ScriptedFinalizeReply::CommitAndReturn);
-                match action {
-                    ScriptedFinalizeReply::UncertainHttp503 => {
-                        // Simulate server committing the installation before the reply is lost (503).
-                        let enr = st.enrollment.as_mut().unwrap();
-                        enr.committed_installation_id = Some("inst_test_01".to_owned());
-                        json_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            json!({ "error": "temporarily_unavailable" }).to_string(),
-                        )
-                    }
-                    ScriptedFinalizeReply::UncertainTcpDropAfterCommit => {
-                        let enr = st.enrollment.as_mut().unwrap();
-                        enr.committed_installation_id = Some("inst_test_01".to_owned());
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::ConnectionReset,
-                            "simulated lost reply after server commit",
+                    if enr.handle != handle || enr.endpoint_identity != challenge.endpoint_identity
+                    {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_proof" }).to_string(),
                         ));
                     }
-                    ScriptedFinalizeReply::OwnerMismatchError => json_response(
-                        StatusCode::CONFLICT,
-                        json!({ "error": "owner_mismatch" }).to_string(),
-                    ),
-                    ScriptedFinalizeReply::MismatchedOwnerIn200 {
-                        account_id,
-                        user_id,
-                    } => json_response(
-                        StatusCode::OK,
-                        json!({
-                            "enrollment_id": enrollment_id,
-                            "installation_id": "inst_test_01",
-                            "installation_name": inst_name,
-                            "endpoint_identity": expected_id,
-                            "control": control,
-                            "origin": origin,
-                            "owner": {
-                                "account_id": account_id,
-                                "user_id": user_id
-                            }
-                        })
-                        .to_string(),
-                    ),
-                    ScriptedFinalizeReply::ProofReplayedError => json_response(
-                        StatusCode::CONFLICT,
-                        json!({ "error": "proof_replayed" }).to_string(),
-                    ),
-                    ScriptedFinalizeReply::ChallengeExpiredError => json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": "challenge_expired" }).to_string(),
-                    ),
-                    ScriptedFinalizeReply::DeniedError => json_response(
-                        StatusCode::FORBIDDEN,
-                        json!({ "error": "enrollment_denied" }).to_string(),
-                    ),
-                    ScriptedFinalizeReply::ExpiredError => json_response(
-                        StatusCode::GONE,
-                        json!({ "error": "enrollment_expired" }).to_string(),
-                    ),
-                    ScriptedFinalizeReply::CommitAndReturn => {
-                        let enr = st.enrollment.as_mut().unwrap();
-                        let inst_id = enr
-                            .committed_installation_id
-                            .get_or_insert_with(|| "inst_test_01".to_owned())
-                            .clone();
-                        let owner = enr
-                            .approved_owner
-                            .clone()
-                            .unwrap_or_else(|| st.config.default_owner.clone());
-                        json_response(
+
+                    let next = st
+                        .config
+                        .poll_replies
+                        .pop_front()
+                        .unwrap_or(ScriptedPollReply::Pending);
+                    match next {
+                        ScriptedPollReply::Pending => Ok(json_response(
+                            StatusCode::OK,
+                            json!({ "status": "pending" }).to_string(),
+                        )),
+                        ScriptedPollReply::SlowDown => Ok(json_response(
+                            StatusCode::OK,
+                            json!({ "status": "slow_down" }).to_string(),
+                        )),
+                        ScriptedPollReply::Delayed(delay) => {
+                            post_delay = Some(delay);
+                            Ok(json_response(
+                                StatusCode::OK,
+                                json!({ "status": "pending" }).to_string(),
+                            ))
+                        }
+                        ScriptedPollReply::Denied => Ok(json_response(
+                            StatusCode::OK,
+                            json!({ "status": "denied" }).to_string(),
+                        )),
+                        ScriptedPollReply::Expired => Ok(json_response(
+                            StatusCode::OK,
+                            json!({ "status": "expired" }).to_string(),
+                        )),
+                        ScriptedPollReply::CustomError { status, body } => {
+                            Ok(json_response(status, body))
+                        }
+                        ScriptedPollReply::Approved {
+                            installation_name,
+                            owner,
+                        } => {
+                            let enr = st.enrollment.as_mut().unwrap();
+                            let approved_name =
+                                installation_name.unwrap_or_else(|| enr.installation_name.clone());
+                            enr.approved_name = Some(approved_name.clone());
+                            enr.approved_owner = Some(owner.clone());
+                            let enrollment_id = enr.enrollment_id.clone();
+                            Ok(json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "status": "approved",
+                                    "enrollment_id": enrollment_id,
+                                    "installation_name": approved_name,
+                                    "approving_identity": owner
+                                })
+                                .to_string(),
+                            ))
+                        }
+                    }
+                }
+                ("POST", "/v1/enrollments/finalize") => {
+                    let challenge = match verify_request_proof(
+                        &mut st,
+                        "POST",
+                        "/v1/enrollments/finalize",
+                        &headers,
+                        &raw_bytes,
+                        "enrollment.finalize",
+                    ) {
+                        Ok(c) => c,
+                        Err(resp) => return Ok(*resp),
+                    };
+                    let parsed: Value = serde_json::from_slice(&raw_bytes).unwrap();
+                    let handle = parsed["enrollment_handle"].as_str().unwrap_or_default();
+                    let submitted_enrollment_id =
+                        parsed["enrollment_id"].as_str().unwrap_or_default();
+                    let submitted_name = parsed["installation_name"].as_str().unwrap_or_default();
+                    let submitted_owner_account =
+                        parsed["owner"]["account_id"].as_str().unwrap_or_default();
+                    let submitted_owner_user =
+                        parsed["owner"]["user_id"].as_str().unwrap_or_default();
+                    let submitted_identity =
+                        parsed["endpoint_identity"].as_str().unwrap_or_default();
+                    let submitted_spki = parsed["public_key_spki_b64"].as_str().unwrap_or_default();
+                    let submitted_control = parsed["control"].as_str().unwrap_or_default();
+                    let consent_sig_b64 = parsed["consent_signature"].as_str().unwrap_or_default();
+
+                    let origin = st.config.origin.clone();
+                    let control = st.config.control.clone();
+                    let (
+                        expected_enrollment_id,
+                        expected_name,
+                        expected_owner_account,
+                        expected_owner_user,
+                        expected_point,
+                        expected_spki_b64,
+                        expected_id,
+                        expected_handle,
+                    ) = {
+                        let Some(enr) = st.enrollment.as_ref() else {
+                            return Ok(json_response(
+                                StatusCode::NOT_FOUND,
+                                json!({ "error": "not_found" }).to_string(),
+                            ));
+                        };
+                        let (Some(approved_name), Some(approved_owner)) =
+                            (enr.approved_name.as_ref(), enr.approved_owner.as_ref())
+                        else {
+                            return Ok(json_response(
+                                StatusCode::CONFLICT,
+                                json!({ "error": "not_approved" }).to_string(),
+                            ));
+                        };
+                        (
+                            enr.enrollment_id.clone(),
+                            approved_name.clone(),
+                            approved_owner["account_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            approved_owner["user_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                            enr.public_point.clone(),
+                            enr.spki_b64.clone(),
+                            enr.endpoint_identity.clone(),
+                            enr.handle.clone(),
+                        )
+                    };
+                    if handle != expected_handle || challenge.endpoint_identity != expected_id {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_proof" }).to_string(),
+                        ));
+                    }
+
+                    // Independently compare submitted fields against stored approval before
+                    // verifying the consent signature over the stored approval values.
+                    if submitted_owner_account != expected_owner_account
+                        || submitted_owner_user != expected_owner_user
+                    {
+                        return Ok(json_response(
+                            StatusCode::CONFLICT,
+                            json!({ "error": "owner_mismatch" }).to_string(),
+                        ));
+                    }
+                    if submitted_enrollment_id != expected_enrollment_id
+                        || submitted_name != expected_name
+                        || submitted_identity != expected_id
+                        || submitted_spki != expected_spki_b64
+                        || submitted_control != control
+                    {
+                        return Ok(json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": "enrollment_mismatch" }).to_string(),
+                        ));
+                    }
+
+                    let canonical_consent = format!(
+                        "runewarp-enrollment-consent-v1\norigin={origin}\ncontrol={control}\nenrollment_id={expected_enrollment_id}\nowner_account_id={expected_owner_account}\nowner_user_id={expected_owner_user}\ninstallation_name={}:{expected_name}\nendpoint_identity={expected_id}\npublic_key_spki_b64={expected_spki_b64}\n",
+                        expected_name.len()
+                    );
+                    let Ok(consent_sig) =
+                        base64::engine::general_purpose::STANDARD.decode(consent_sig_b64)
+                    else {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_consent" }).to_string(),
+                        ));
+                    };
+                    let verifier =
+                        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &expected_point);
+                    if verifier
+                        .verify(canonical_consent.as_bytes(), &consent_sig)
+                        .is_err()
+                    {
+                        return Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "invalid_consent" }).to_string(),
+                        ));
+                    }
+                    st.verified_consent_count += 1;
+
+                    let action = st
+                        .config
+                        .finalize_replies
+                        .pop_front()
+                        .unwrap_or(ScriptedFinalizeReply::CommitAndReturn);
+                    match action {
+                        ScriptedFinalizeReply::UncertainHttp503 => {
+                            let enr = st.enrollment.as_mut().unwrap();
+                            enr.committed_installation_id = Some("inst_test_01".to_owned());
+                            Ok(json_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                json!({ "error": "temporarily_unavailable" }).to_string(),
+                            ))
+                        }
+                        ScriptedFinalizeReply::UncertainTcpDropAfterCommit => {
+                            let enr = st.enrollment.as_mut().unwrap();
+                            enr.committed_installation_id = Some("inst_test_01".to_owned());
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "simulated lost reply after server commit",
+                            ))
+                        }
+                        ScriptedFinalizeReply::StallAfterCommit(delay) => {
+                            let enr = st.enrollment.as_mut().unwrap();
+                            enr.committed_installation_id = Some("inst_test_01".to_owned());
+                            post_delay = Some(delay);
+                            let owner = enr
+                                .approved_owner
+                                .clone()
+                                .unwrap_or_else(|| st.config.default_owner.clone());
+                            Ok(json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "enrollment_id": expected_enrollment_id,
+                                    "installation_id": "inst_test_01",
+                                    "installation_name": expected_name,
+                                    "endpoint_identity": expected_id,
+                                    "control": control,
+                                    "origin": origin,
+                                    "owner": owner,
+                                    "enrolled_at": "2026-12-27T02:05:00Z"
+                                })
+                                .to_string(),
+                            ))
+                        }
+                        ScriptedFinalizeReply::OwnerMismatchError => Ok(json_response(
+                            StatusCode::CONFLICT,
+                            json!({ "error": "owner_mismatch" }).to_string(),
+                        )),
+                        ScriptedFinalizeReply::MismatchedOwnerIn200 {
+                            account_id,
+                            user_id,
+                        } => Ok(json_response(
                             StatusCode::OK,
                             json!({
-                                "enrollment_id": enrollment_id,
-                                "installation_id": inst_id,
-                                "installation_name": inst_name,
+                                "enrollment_id": expected_enrollment_id,
+                                "installation_id": "inst_test_01",
+                                "installation_name": expected_name,
                                 "endpoint_identity": expected_id,
                                 "control": control,
                                 "origin": origin,
-                                "owner": owner,
-                                "enrolled_at": "2026-12-27T02:05:00Z"
+                                "owner": {
+                                    "account_id": account_id,
+                                    "user_id": user_id
+                                }
                             })
                             .to_string(),
-                        )
+                        )),
+                        ScriptedFinalizeReply::ProofReplayedError => Ok(json_response(
+                            StatusCode::CONFLICT,
+                            json!({ "error": "proof_replayed" }).to_string(),
+                        )),
+                        ScriptedFinalizeReply::ChallengeExpiredError => Ok(json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "error": "challenge_expired" }).to_string(),
+                        )),
+                        ScriptedFinalizeReply::DeniedError => Ok(json_response(
+                            StatusCode::FORBIDDEN,
+                            json!({ "error": "enrollment_denied" }).to_string(),
+                        )),
+                        ScriptedFinalizeReply::ExpiredError => Ok(json_response(
+                            StatusCode::GONE,
+                            json!({ "error": "enrollment_expired" }).to_string(),
+                        )),
+                        ScriptedFinalizeReply::CommitAndReturn => {
+                            let enr = st.enrollment.as_mut().unwrap();
+                            let inst_id = enr
+                                .committed_installation_id
+                                .get_or_insert_with(|| "inst_test_01".to_owned())
+                                .clone();
+                            let owner = enr
+                                .approved_owner
+                                .clone()
+                                .unwrap_or_else(|| st.config.default_owner.clone());
+                            Ok(json_response(
+                                StatusCode::OK,
+                                json!({
+                                    "enrollment_id": expected_enrollment_id,
+                                    "installation_id": inst_id,
+                                    "installation_name": expected_name,
+                                    "endpoint_identity": expected_id,
+                                    "control": control,
+                                    "origin": origin,
+                                    "owner": owner,
+                                    "enrolled_at": "2026-12-27T02:05:00Z"
+                                })
+                                .to_string(),
+                            ))
+                        }
                     }
                 }
+                _ => Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": "not_found" }).to_string(),
+                )),
             }
-            _ => json_response(
-                StatusCode::NOT_FOUND,
-                json!({ "error": "not_found" }).to_string(),
-            ),
         };
-        Ok(resp)
+
+        if let Some(delay) = post_delay {
+            tokio::time::sleep(delay).await;
+        }
+        resp
     }
 
     fn runewarp_cmd(tempdir: &Path, server: &EnrollmentFixtureServer, args: &[&str]) -> Command {
@@ -907,6 +1245,21 @@ mod cli_enroll_fixture_tests {
         cmd
     }
 
+    fn init_key(dir: &Path, name: &str) -> TestResult<PathBuf> {
+        let key_path = dir.join(name);
+        Command::cargo_bin("runewarp")?
+            .current_dir(dir)
+            .args([
+                "identity",
+                "init",
+                "--identity-key",
+                key_path.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        Ok(key_path)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn headless_enroll_proves_possession_displays_all_details_confirms_owner_and_stores_no_human_token()
     -> TestResult {
@@ -918,24 +1271,13 @@ mod cli_enroll_fixture_tests {
         .await?;
 
         let tempdir = tempfile::tempdir()?;
-        let key_path = tempdir.path().join("endpoint.key");
-        Command::cargo_bin("runewarp")?
-            .current_dir(tempdir.path())
-            .args([
-                "identity",
-                "init",
-                "--identity-key",
-                key_path.to_str().unwrap(),
-            ])
-            .assert()
-            .success();
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
         let original_key_bytes = std::fs::read(&key_path)?;
         let identity = IdentityKey::read(&key_path)?.endpoint_identity();
         let comparison_fp = identity.comparison_fingerprint();
         let cloud_arg = format!("{host}:{}", server.port());
 
-        // Interactive editable installation name + explicit terminal confirmation.
-        let output = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &server,
             &[
@@ -946,18 +1288,31 @@ mod cli_enroll_fixture_tests {
                 "--identity-key",
                 key_path.to_str().unwrap(),
             ],
-        )
-        .write_stdin("edge-rack-07\ny\n")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
+            &[],
+        )?;
 
-        let stdout = String::from_utf8(output.stdout)?;
-        let stderr = String::from_utf8(output.stderr)?;
+        // Wait for editable installation name prompt, then type name.
+        proc.wait_for_stdout("Installation name [", Duration::from_secs(5))?;
+        proc.write_tty("edge-rack-07\n")?;
 
-        // Must display environment, approving identity, editable installation name, code,
-        // comparison fingerprint, full identity, and confirmation prompt.
+        // Wait until approval details and confirmation prompt are displayed before confirming.
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        assert_eq!(
+            server.state.lock().unwrap().verified_consent_count,
+            0,
+            "finalize must not run before interactive confirmation"
+        );
+        proc.write_tty("y\n")?;
+
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(
+            status.success(),
+            "enroll failed: status={status} stderr={stderr}"
+        );
+
         assert!(
             stdout.contains(&format!("https://{host}:{}", server.port())),
             "{stdout}"
@@ -977,12 +1332,9 @@ mod cli_enroll_fixture_tests {
         assert!(stdout.contains("inst_test_01"), "{stdout}");
         assert!(stdout.contains("Confirm"), "{stdout}");
 
-        // Private handle must never appear in stdout, stderr, URLs, or headers.
         assert!(!stdout.contains(SECRET_ENROLLMENT_HANDLE), "{stdout}");
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE), "{stderr}");
 
-        // Independent fixture server verified all proofs and consent, with zero bearer auth and
-        // distinct nonces on every request.
         let st = server.state.lock().unwrap();
         assert!(
             st.verified_proof_count >= 4,
@@ -1009,7 +1361,6 @@ mod cli_enroll_fixture_tests {
         }
         drop(st);
 
-        // No human token stored on host, no durable binding written, identity key untouched.
         assert!(
             !tempdir
                 .path()
@@ -1022,19 +1373,208 @@ mod cli_enroll_fixture_tests {
         Ok(())
     }
 
-    fn init_key(dir: &Path, name: &str) -> TestResult<PathBuf> {
-        let key_path = dir.join(name);
-        Command::cargo_bin("runewarp")?
-            .current_dir(dir)
-            .args([
-                "identity",
-                "init",
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_rejects_non_tty_piped_stdin_and_pre_supplied_tty_input_without_finalizing()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+
+        // Case 1: Piped non-TTY stdin is refused before any network request.
+        let pipe_server = EnrollmentFixtureServer::start(host, |port| {
+            FixtureConfig::valid_for(host, control_host, port)
+        })
+        .await?;
+        let pipe_out = runewarp_cmd(
+            tempdir.path(),
+            &pipe_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", pipe_server.port()),
                 "--identity-key",
                 key_path.to_str().unwrap(),
-            ])
-            .assert()
-            .success();
-        Ok(key_path)
+                "--name",
+                "edge-piped",
+            ],
+        )
+        .write_stdin("y\n")
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+        let pipe_stderr = String::from_utf8(pipe_out.stderr)?;
+        assert!(
+            pipe_stderr.contains("interactive terminal"),
+            "{pipe_stderr}"
+        );
+        assert!(
+            pipe_server.state.lock().unwrap().requests.is_empty(),
+            "non-TTY stdin must abort before any network request"
+        );
+
+        // Case 2: Preloaded second line (`name\ny\n`) on a real PTY is rejected before finalizing.
+        let preload_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &preload_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", preload_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout("Installation name [", Duration::from_secs(5))?;
+        proc.write_tty("edge-preloaded\ny\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("pre-supplied"), "{stderr}");
+        assert!(
+            !preload_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "pre-supplied second line must send zero finalize requests"
+        );
+
+        // Case 3: Type-ahead `y\n` sent while waiting for approval is rejected before finalizing.
+        let typeahead_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([
+                ScriptedPollReply::Delayed(Duration::from_millis(150)),
+                ScriptedPollReply::Approved {
+                    installation_name: None,
+                    owner: cfg.default_owner.clone(),
+                },
+            ]);
+            cfg
+        })
+        .await?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &typeahead_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", typeahead_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-typeahead",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout("Waiting for approval", Duration::from_secs(5))?;
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("pre-supplied"), "{stderr}");
+        assert!(
+            !typeahead_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "type-ahead during polling must send zero finalize requests"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_aborts_before_network_on_name_prompt_eof_and_accepts_explicit_blank_line()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+
+        // Case 1: EOF at name prompt aborts with zero network requests.
+        let eof_server = EnrollmentFixtureServer::start(host, |port| {
+            FixtureConfig::valid_for(host, control_host, port)
+        })
+        .await?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &eof_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", eof_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout("Installation name [", Duration::from_secs(5))?;
+        proc.close_tty();
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("terminal input closed"), "{stderr}");
+        assert!(
+            eof_server.state.lock().unwrap().requests.is_empty(),
+            "EOF at name prompt must make zero network requests"
+        );
+
+        // Case 2: Explicit blank line (`\n`) chooses default hostname and succeeds after confirm.
+        let blank_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &blank_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", blank_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+            ],
+            &[("HOSTNAME", "default-box-01")],
+        )?;
+        proc.wait_for_stdout(
+            "Installation name [default-box-01]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("\n")?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
+        assert!(stdout.contains("default-box-01"), "{stdout}");
+
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1059,7 +1599,7 @@ mod cli_enroll_fixture_tests {
         let identity = IdentityKey::read(&key_path)?.endpoint_identity();
         let cloud_arg = format!("{host}:{}", server.port());
 
-        let output = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &server,
             &[
@@ -1073,17 +1613,17 @@ mod cli_enroll_fixture_tests {
                 "initial-box",
                 "--json",
             ],
-        )
-        .write_stdin("yes\n")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
+            &[],
+        )?;
+        proc.wait_for_stderr(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("yes\n")?;
 
-        let stdout = String::from_utf8(output.stdout)?;
-        let stderr = String::from_utf8(output.stderr)?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
 
-        // Prompts and remote name edit notice go to stderr in --json mode.
         assert!(stderr.contains("prod-rack-09"), "{stderr}");
         assert!(
             stderr.contains("edited remotely from initial-box"),
@@ -1092,7 +1632,6 @@ mod cli_enroll_fixture_tests {
         assert!(stderr.contains("Confirm approving identity"), "{stderr}");
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE), "{stderr}");
 
-        // stdout is strictly one secret-free JSON object.
         let parsed: Value = serde_json::from_str(&stdout)?;
         assert_eq!(parsed["installation_id"].as_str(), Some("inst_test_01"));
         assert_eq!(parsed["installation_name"].as_str(), Some("prod-rack-09"));
@@ -1126,7 +1665,7 @@ mod cli_enroll_fixture_tests {
     -> TestResult {
         let host = "cloud.example.test";
         let control_host = "control.example.test";
-        for reply in ["n\n", "\n", ""] {
+        for reply in [Some("n\n"), Some("\n"), None] {
             let server = EnrollmentFixtureServer::start(host, |port| {
                 let mut cfg = FixtureConfig::valid_for(host, control_host, port);
                 cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -1141,7 +1680,7 @@ mod cli_enroll_fixture_tests {
             let key_path = init_key(tempdir.path(), "endpoint.key")?;
             let cloud_arg = format!("{host}:{}", server.port());
 
-            let output = runewarp_cmd(
+            let mut proc = PtyProcess::spawn(
                 tempdir.path(),
                 &server,
                 &[
@@ -1154,14 +1693,18 @@ mod cli_enroll_fixture_tests {
                     "--name",
                     "edge-01",
                 ],
-            )
-            .write_stdin(reply)
-            .assert()
-            .failure()
-            .get_output()
-            .clone();
-
-            let stderr = String::from_utf8(output.stderr)?;
+                &[],
+            )?;
+            proc.wait_for_stdout(
+                "Confirm approving identity and complete enrollment? [y/N]: ",
+                Duration::from_secs(5),
+            )?;
+            match reply {
+                Some(input) => proc.write_tty(input)?,
+                None => proc.close_tty(),
+            }
+            let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+            assert!(!status.success());
             assert!(
                 stderr.contains("not confirmed on the originating terminal"),
                 "reply={reply:?} stderr={stderr}"
@@ -1184,9 +1727,280 @@ mod cli_enroll_fixture_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_expires_during_idle_confirmation_without_sending_finalize() -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            // With POLL_SCALE_MS=10, expires_in=25 means 250ms total deadline from start.
+            cfg.enrollment_expires_in = 25;
+            cfg.enrollment_interval = 1;
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+        let proc = PtyProcess::spawn(
+            tempdir.path(),
+            &server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-idle",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        // Stay completely idle at the confirmation prompt until enrollment expires.
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("expired"), "{stderr}");
+        assert!(
+            !server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize"),
+            "idle expiry during confirmation must send zero finalize requests"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_honors_sigint_during_stalled_discovery_and_start() -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+
+        // Case 1: Stalled discovery is cancelled promptly by SIGINT before starting enrollment.
+        let disc_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.discovery_delay = Some(Duration::from_secs(10));
+            cfg
+        })
+        .await?;
+        let proc = PtyProcess::spawn(
+            tempdir.path(),
+            &disc_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", disc_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-cancel-disc",
+            ],
+            &[],
+        )?;
+        // Wait until the discovery request reaches the fixture server.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !disc_server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.path == "/.well-known/oauth-authorization-server")
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "discovery request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = Instant::now();
+        proc.send_sigint()?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(3))?;
+        assert!(!status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SIGINT must interrupt stalled discovery promptly"
+        );
+        assert!(stderr.contains("cancelled"), "{stderr}");
+        assert!(
+            !disc_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments"),
+            "cancelled discovery must never send enrollment start"
+        );
+
+        // Case 2: Stalled start is cancelled promptly by SIGINT before polling.
+        let start_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.start_delay = Some(Duration::from_secs(10));
+            cfg
+        })
+        .await?;
+        let proc = PtyProcess::spawn(
+            tempdir.path(),
+            &start_server,
+            &[
+                "cloud",
+                "enroll",
+                "--cloud",
+                &format!("{host}:{}", start_server.port()),
+                "--identity-key",
+                key_path.to_str().unwrap(),
+                "--name",
+                "edge-cancel-start",
+            ],
+            &[],
+        )?;
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !start_server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.path == "/v1/enrollments")
+        {
+            assert!(
+                Instant::now() < wait_deadline,
+                "start request never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = Instant::now();
+        proc.send_sigint()?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(3))?;
+        assert!(!status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "SIGINT must interrupt stalled start promptly"
+        );
+        assert!(stderr.contains("cancelled"), "{stderr}");
+        assert!(
+            !start_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/status"),
+            "cancelled start must never send poll requests"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_rejects_reflected_handle_in_poll_and_finalize_challenges_before_signing()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+
+        for (purpose, field, forbidden_path) in [
+            (
+                "enrollment.poll",
+                ChallengeReflection::ChallengeId,
+                "/v1/enrollments/status",
+            ),
+            (
+                "enrollment.poll",
+                ChallengeReflection::Nonce,
+                "/v1/enrollments/status",
+            ),
+            (
+                "enrollment.finalize",
+                ChallengeReflection::ChallengeId,
+                "/v1/enrollments/finalize",
+            ),
+            (
+                "enrollment.finalize",
+                ChallengeReflection::Nonce,
+                "/v1/enrollments/finalize",
+            ),
+        ] {
+            let server = EnrollmentFixtureServer::start(host, |port| {
+                let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+                cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                    installation_name: None,
+                    owner: cfg.default_owner.clone(),
+                }]);
+                cfg.reflect_handle_in_challenge = Some((purpose.to_owned(), field));
+                cfg
+            })
+            .await?;
+
+            let mut proc = PtyProcess::spawn(
+                tempdir.path(),
+                &server,
+                &[
+                    "cloud",
+                    "enroll",
+                    "--cloud",
+                    &format!("{host}:{}", server.port()),
+                    "--identity-key",
+                    key_path.to_str().unwrap(),
+                    "--name",
+                    "edge-reflect",
+                ],
+                &[],
+            )?;
+            if purpose == "enrollment.finalize" {
+                proc.wait_for_stdout(
+                    "Confirm approving identity and complete enrollment? [y/N]: ",
+                    Duration::from_secs(5),
+                )?;
+                proc.write_tty("y\n")?;
+            }
+            let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+            assert!(!status.success(), "purpose={purpose} should fail");
+            assert!(
+                stderr.contains("reflected the private enrollment handle"),
+                "purpose={purpose} stderr={stderr}"
+            );
+            assert!(!stdout.contains(SECRET_ENROLLMENT_HANDLE));
+            assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
+
+            let st = server.state.lock().unwrap();
+            assert!(
+                !st.requests.iter().any(|r| r.path == forbidden_path),
+                "reflected challenge for {purpose} must never send signed request to {forbidden_path}"
+            );
+            for req in &st.requests {
+                assert_ne!(
+                    req.proof_challenge_id.as_deref(),
+                    Some(SECRET_ENROLLMENT_HANDLE)
+                );
+                assert_ne!(req.proof_nonce.as_deref(), Some(SECRET_ENROLLMENT_HANDLE));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn enroll_handles_denial_and_expiry_without_retrying() -> TestResult {
         let host = "cloud.example.test";
         let control_host = "control.example.test";
+        let tempdir = tempfile::tempdir()?;
+        let key_path = init_key(tempdir.path(), "endpoint.key")?;
 
         // 1. Denial during poll
         let deny_server = EnrollmentFixtureServer::start(host, |port| {
@@ -1195,9 +2009,7 @@ mod cli_enroll_fixture_tests {
             cfg
         })
         .await?;
-        let tempdir = tempfile::tempdir()?;
-        let key_path = init_key(tempdir.path(), "endpoint.key")?;
-        let output = runewarp_cmd(
+        let proc = PtyProcess::spawn(
             tempdir.path(),
             &deny_server,
             &[
@@ -1210,12 +2022,10 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "edge-deny",
             ],
-        )
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("denied"), "{stderr}");
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
         assert_eq!(
@@ -1237,7 +2047,7 @@ mod cli_enroll_fixture_tests {
             cfg
         })
         .await?;
-        let output = runewarp_cmd(
+        let proc = PtyProcess::spawn(
             tempdir.path(),
             &exp_server,
             &[
@@ -1250,16 +2060,14 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "edge-exp",
             ],
-        )
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("expired"), "{stderr}");
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
 
-        // 3. Challenge expired on finalize (also exercises DeniedError & ExpiredError variants)
+        // 3. Terminal errors during finalize
         for (reply, expected_msg) in [
             (ScriptedFinalizeReply::ChallengeExpiredError, "expired"),
             (ScriptedFinalizeReply::DeniedError, "denied"),
@@ -1275,7 +2083,7 @@ mod cli_enroll_fixture_tests {
                 cfg
             })
             .await?;
-            let output = runewarp_cmd(
+            let mut proc = PtyProcess::spawn(
                 tempdir.path(),
                 &fin_server,
                 &[
@@ -1288,14 +2096,27 @@ mod cli_enroll_fixture_tests {
                     "--name",
                     "edge-fin-err",
                 ],
-            )
-            .write_stdin("y\n")
-            .assert()
-            .failure()
-            .get_output()
-            .clone();
-            let stderr = String::from_utf8(output.stderr)?;
+                &[],
+            )?;
+            proc.wait_for_stdout(
+                "Confirm approving identity and complete enrollment? [y/N]: ",
+                Duration::from_secs(5),
+            )?;
+            proc.write_tty("y\n")?;
+            let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+            assert!(!status.success());
             assert!(stderr.contains(expected_msg), "{stderr}");
+            assert_eq!(
+                fin_server
+                    .state
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .iter()
+                    .filter(|r| r.path == "/v1/enrollments/finalize")
+                    .count(),
+                1
+            );
         }
 
         Ok(())
@@ -1315,8 +2136,7 @@ mod cli_enroll_fixture_tests {
         })
         .await?;
 
-        // A. Direct replay test against fixture server: reusing a single-use challenge/proof is
-        // refused with 409 proof_replayed.
+        // A. Direct replay check against fixture server verifier: second use returns 409.
         let key = IdentityKey::generate()?;
         let origin =
             runewarp::cloud::ManagementOrigin::parse(&format!("{host}:{}", server.port()))?;
@@ -1344,7 +2164,6 @@ mod cli_enroll_fixture_tests {
             &raw_body,
             Instant::now(),
         )?;
-        // First use succeeds, second use with exact same challenge/nonce must be rejected as replay.
         let replay_check = |attempt: usize| -> TestResult<StatusCode> {
             let mut st = server.state.lock().unwrap();
             let mut map = http::HeaderMap::new();
@@ -1388,7 +2207,7 @@ mod cli_enroll_fixture_tests {
         // B. CLI stops immediately on server-reported proof_replayed (on poll and on finalize).
         let tempdir = tempfile::tempdir()?;
         let key_path = init_key(tempdir.path(), "endpoint.key")?;
-        let output = runewarp_cmd(
+        let proc = PtyProcess::spawn(
             tempdir.path(),
             &server,
             &[
@@ -1401,12 +2220,10 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "edge-replay",
             ],
-        )
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("replayed"), "{stderr}");
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
 
@@ -1420,7 +2237,7 @@ mod cli_enroll_fixture_tests {
             cfg
         })
         .await?;
-        let output = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &fin_replay_server,
             &[
@@ -1433,13 +2250,15 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "edge-replay-fin",
             ],
-        )
-        .write_stdin("y\n")
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("replayed"), "{stderr}");
         assert_eq!(
             fin_replay_server
@@ -1458,13 +2277,14 @@ mod cli_enroll_fixture_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn enroll_rejects_owner_mismatch_from_error_and_from_mismatched_200_response()
+    async fn enroll_rejects_owner_mismatch_and_fixture_rejects_unapproved_consent_fields()
     -> TestResult {
         let host = "cloud.example.test";
         let control_host = "control.example.test";
         let tempdir = tempfile::tempdir()?;
         let key_path = init_key(tempdir.path(), "endpoint.key")?;
 
+        // 1. CLI rejects owner_mismatch error and mismatched owner in 200 response.
         for reply in [
             ScriptedFinalizeReply::OwnerMismatchError,
             ScriptedFinalizeReply::MismatchedOwnerIn200 {
@@ -1483,7 +2303,7 @@ mod cli_enroll_fixture_tests {
             })
             .await?;
 
-            let output = runewarp_cmd(
+            let mut proc = PtyProcess::spawn(
                 tempdir.path(),
                 &server,
                 &[
@@ -1496,14 +2316,15 @@ mod cli_enroll_fixture_tests {
                     "--name",
                     "edge-owner",
                 ],
-            )
-            .write_stdin("y\n")
-            .assert()
-            .failure()
-            .get_output()
-            .clone();
-
-            let stderr = String::from_utf8(output.stderr)?;
+                &[],
+            )?;
+            proc.wait_for_stdout(
+                "Confirm approving identity and complete enrollment? [y/N]: ",
+                Duration::from_secs(5),
+            )?;
+            proc.write_tty("y\n")?;
+            let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+            assert!(!status.success());
             assert!(stderr.contains("owner"), "{stderr}");
             assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
             assert_eq!(
@@ -1519,6 +2340,134 @@ mod cli_enroll_fixture_tests {
             );
         }
 
+        // 2. Fixture independently rejects validly signed finalize requests whose owner, name,
+        //    or enrollment_id deviate from the stored approval.
+        let server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: Some("approved-name".to_owned()),
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let key = IdentityKey::read(&key_path)?;
+        let origin =
+            runewarp::cloud::ManagementOrigin::parse(&format!("{host}:{}", server.port()))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(server.ca_path.clone()),
+                connect_addr: Some(server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client
+            .start_enrollment(&origin, &key, "initial-name")
+            .await?;
+        let poll_options = runewarp::cloud::DevicePollOptions {
+            second_unit: Duration::from_millis(10),
+        };
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+
+        // Tampered owner (validly signed by the key, but disagrees with stored approval) -> rejected.
+        let mut wrong_owner = approved.clone();
+        wrong_owner.owner.account_id = "acct_spoofed".to_owned();
+        let err = client
+            .finalize_enrollment_once(
+                &origin,
+                &metadata,
+                &key,
+                &wrong_owner,
+                &started.enrollment_handle,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            runewarp::cloud::EnrollmentError::OwnerMismatch
+        ));
+
+        // Tampered installation name -> rejected with 400 enrollment_mismatch.
+        let mut wrong_name = approved.clone();
+        wrong_name.installation_name = "spoofed-name".to_owned();
+        let err = client
+            .finalize_enrollment_once(
+                &origin,
+                &metadata,
+                &key,
+                &wrong_name,
+                &started.enrollment_handle,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            runewarp::cloud::EnrollmentError::Transport(_)
+        ));
+
+        // Tampered enrollment_id -> rejected with 400 enrollment_mismatch.
+        let mut wrong_id = approved.clone();
+        wrong_id.enrollment_id = "enr_spoofed".to_owned();
+        let err = client
+            .finalize_enrollment_once(
+                &origin,
+                &metadata,
+                &key,
+                &wrong_id,
+                &started.enrollment_handle,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            runewarp::cloud::EnrollmentError::Transport(_)
+        ));
+
+        // Tampered Control address -> rejected with 400 enrollment_mismatch.
+        let mut wrong_meta = metadata.clone();
+        wrong_meta.runewarp_control = runewarp::ControlAddress::parse("control.wrong.test:8443")?;
+        let err = client
+            .finalize_enrollment_once(
+                &origin,
+                &wrong_meta,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            runewarp::cloud::EnrollmentError::Transport(_)
+        ));
+
+        // Wrong signing key -> rejected with 401 invalid_proof.
+        let other_key = IdentityKey::generate()?;
+        let err = client
+            .finalize_enrollment_once(
+                &origin,
+                &metadata,
+                &other_key,
+                &approved,
+                &started.enrollment_handle,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            runewarp::cloud::EnrollmentError::InvalidProof
+        ));
+
+        assert_eq!(server.state.lock().unwrap().verified_consent_count, 0);
+
         Ok(())
     }
 
@@ -1533,8 +2482,6 @@ mod cli_enroll_fixture_tests {
                 installation_name: None,
                 owner: cfg.default_owner.clone(),
             }]);
-            // First finalize commits then drops TCP connection; second returns 503; third returns
-            // the committed verified result.
             cfg.finalize_replies = VecDeque::from([
                 ScriptedFinalizeReply::UncertainTcpDropAfterCommit,
                 ScriptedFinalizeReply::UncertainHttp503,
@@ -1547,7 +2494,7 @@ mod cli_enroll_fixture_tests {
         let tempdir = tempfile::tempdir()?;
         let key_path = init_key(tempdir.path(), "endpoint.key")?;
 
-        let output = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &server,
             &[
@@ -1561,20 +2508,20 @@ mod cli_enroll_fixture_tests {
                 "edge-recover",
                 "--json",
             ],
-        )
-        .write_stdin("y\n")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
+            &[],
+        )?;
+        proc.wait_for_stderr(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
 
-        let stdout = String::from_utf8(output.stdout)?;
         let parsed: Value = serde_json::from_str(&stdout)?;
         assert_eq!(parsed["installation_id"].as_str(), Some("inst_test_01"));
         assert_eq!(parsed["installation_name"].as_str(), Some("edge-recover"));
 
-        // Verify all 3 finalize attempts sent the exact same original private handle with 3
-        // strictly distinct fresh challenges/nonces, all independently verified!
         {
             let st = server.state.lock().unwrap();
             let fin_reqs: Vec<&RecordedRequest> = st
@@ -1608,7 +2555,7 @@ mod cli_enroll_fixture_tests {
             assert_eq!(st.verified_consent_count, 3);
         }
 
-        // Exhausted uncertain replies must exit non-zero and never claim success.
+        // Exhausted uncertain replies must exit non-zero and preserve uncertainty.
         let exhaust_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -1624,7 +2571,7 @@ mod cli_enroll_fixture_tests {
             cfg
         })
         .await?;
-        let output = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir.path(),
             &exhaust_server,
             &[
@@ -1637,14 +2584,195 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "edge-exhaust",
             ],
-        )
-        .write_stdin("y\n")
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("uncertain reply"), "{stderr}");
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finalize_recovery_preserves_uncertain_outcome_near_deadline_and_distinguishes_pre_send_expiry()
+    -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
+        let key = IdentityKey::generate()?;
+        let poll_options = runewarp::cloud::DevicePollOptions {
+            second_unit: Duration::from_millis(20),
+        };
+
+        // Case 1: Pre-send expiry (deadline already elapsed before finalize) -> Expired, 0 requests.
+        let pre_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let origin =
+            runewarp::cloud::ManagementOrigin::parse(&format!("{host}:{}", pre_server.port()))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(pre_server.ca_path.clone()),
+                connect_addr: Some(pre_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client.start_enrollment(&origin, &key, "edge-pre").await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() - Duration::from_millis(1),
+                poll_options,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, runewarp::cloud::EnrollmentError::Expired));
+        assert!(
+            !pre_server
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.path == "/v1/enrollments/finalize")
+        );
+
+        // Case 2: In-flight finalize commits on server then stalls past deadline -> UncertainReply.
+        let stall_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg.finalize_replies = VecDeque::from([ScriptedFinalizeReply::StallAfterCommit(
+                Duration::from_millis(600),
+            )]);
+            cfg
+        })
+        .await?;
+        let origin =
+            runewarp::cloud::ManagementOrigin::parse(&format!("{host}:{}", stall_server.port()))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(stall_server.ca_path.clone()),
+                connect_addr: Some(stall_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client.start_enrollment(&origin, &key, "edge-stall").await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() + Duration::from_millis(150),
+                poll_options,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, runewarp::cloud::EnrollmentError::UncertainReply),
+            "expected UncertainReply after committed stall hit deadline, got {err:?}"
+        );
+        assert!(
+            stall_server
+                .state
+                .lock()
+                .unwrap()
+                .enrollment
+                .as_ref()
+                .and_then(|e| e.committed_installation_id.as_ref())
+                .is_some(),
+            "server must have committed before deadline fired"
+        );
+
+        // Case 3: 503 after commit with insufficient deadline remaining for retry backoff -> UncertainReply.
+        let tight_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg.finalize_replies = VecDeque::from([ScriptedFinalizeReply::UncertainHttp503]);
+            cfg
+        })
+        .await?;
+        let origin =
+            runewarp::cloud::ManagementOrigin::parse(&format!("{host}:{}", tight_server.port()))?;
+        let client =
+            runewarp::cloud::ManagementClient::new(runewarp::cloud::ManagementClientConfig {
+                trust: runewarp::ControlTrust::CaFile(tight_server.ca_path.clone()),
+                connect_addr: Some(tight_server.addr),
+                ..Default::default()
+            });
+        let metadata = client.discover_metadata(&origin).await?;
+        let started = client.start_enrollment(&origin, &key, "edge-tight").await?;
+        let (approved, _) = client
+            .poll_enrollment_status(
+                &origin,
+                &key,
+                &started,
+                poll_options,
+                std::future::pending(),
+            )
+            .await?;
+        // Backoff is 1 * 2000ms = 2s, exceeding the 500ms deadline after the 503 arrives.
+        let slow_options = runewarp::cloud::DevicePollOptions {
+            second_unit: Duration::from_secs(2),
+        };
+        let err = client
+            .finalize_enrollment_with_recovery(
+                &origin,
+                &metadata,
+                &key,
+                &approved,
+                &started.enrollment_handle,
+                Instant::now() + Duration::from_millis(500),
+                slow_options,
+                std::future::pending(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, runewarp::cloud::EnrollmentError::UncertainReply),
+            "expected UncertainReply when retry backoff exceeds deadline after 503, got {err:?}"
+        );
 
         Ok(())
     }
@@ -1707,12 +2835,12 @@ mod cli_enroll_fixture_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn login_with_enroll_completes_both_and_preserves_login_when_enrollment_fails()
+    async fn login_with_enroll_completes_both_and_preserves_authenticated_login_on_denial_and_decline()
     -> TestResult {
         let host = "cloud.example.test";
         let control_host = "control.example.test";
 
-        // Case 1: Login succeeds, enrollment is denied -> exits non-zero, login session preserved!
+        // Case 1: Login succeeds, remote enrollment denied -> fails, authenticated login preserved!
         let deny_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Denied]);
@@ -1723,7 +2851,7 @@ mod cli_enroll_fixture_tests {
         let key_path = init_key(tempdir.path(), "endpoint.key")?;
         let cloud_arg = format!("{host}:{}", deny_server.port());
 
-        let output = runewarp_cmd(
+        let proc = PtyProcess::spawn(
             tempdir.path(),
             &deny_server,
             &[
@@ -1737,18 +2865,16 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "laptop-01",
             ],
-        )
-        .assert()
-        .failure()
-        .get_output()
-        .clone();
-        let stderr = String::from_utf8(output.stderr)?;
+            &[],
+        )?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
         assert!(stderr.contains("login session preserved"), "{stderr}");
         assert!(stderr.contains("denied"), "{stderr}");
         assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
         assert!(!stderr.contains(SECRET_ENROLLMENT_HANDLE));
 
-        // Verify login session is genuinely intact and usable via `runewarp cloud status --json`.
+        // `/v1/account` requires the exact issued SECRET_ACCESS_TOKEN bearer header.
         let status_out = runewarp_cmd(
             tempdir.path(),
             &deny_server,
@@ -1762,7 +2888,61 @@ mod cli_enroll_fixture_tests {
         assert_eq!(status_json["status"].as_str(), Some("signed_in"));
         assert_eq!(status_json["account"]["id"].as_str(), Some("acct_test_01"));
 
-        // Case 2: Both login and enrollment succeed.
+        // Case 2: Login succeeds, local confirmation declined -> fails, authenticated login preserved!
+        let decline_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let tempdir_decline = tempfile::tempdir()?;
+        let key_path_decline = init_key(tempdir_decline.path(), "endpoint.key")?;
+        let cloud_arg_decline = format!("{host}:{}", decline_server.port());
+
+        let mut proc = PtyProcess::spawn(
+            tempdir_decline.path(),
+            &decline_server,
+            &[
+                "cloud",
+                "login",
+                "--cloud",
+                &cloud_arg_decline,
+                "--enroll",
+                "--identity-key",
+                key_path_decline.to_str().unwrap(),
+                "--name",
+                "laptop-decline",
+            ],
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("n\n")?;
+        let (status, _, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(!status.success());
+        assert!(stderr.contains("login session preserved"), "{stderr}");
+        assert!(
+            stderr.contains("not confirmed on the originating terminal"),
+            "{stderr}"
+        );
+        let status_out = runewarp_cmd(
+            tempdir_decline.path(),
+            &decline_server,
+            &["cloud", "status", "--cloud", &cloud_arg_decline, "--json"],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+        let status_json: Value = serde_json::from_slice(&status_out.stdout)?;
+        assert_eq!(status_json["status"].as_str(), Some("signed_in"));
+
+        // Case 3: Both login and PTY-confirmed enrollment succeed.
         let ok_server = EnrollmentFixtureServer::start(host, |port| {
             let mut cfg = FixtureConfig::valid_for(host, control_host, port);
             cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
@@ -1776,7 +2956,7 @@ mod cli_enroll_fixture_tests {
         let key_path2 = init_key(tempdir2.path(), "endpoint.key")?;
         let cloud_arg2 = format!("{host}:{}", ok_server.port());
 
-        let ok_out = runewarp_cmd(
+        let mut proc = PtyProcess::spawn(
             tempdir2.path(),
             &ok_server,
             &[
@@ -1790,20 +2970,21 @@ mod cli_enroll_fixture_tests {
                 "--name",
                 "laptop-02",
             ],
-        )
-        .write_stdin("y\n")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-        let ok_stdout = String::from_utf8(ok_out.stdout)?;
+            &[],
+        )?;
+        proc.wait_for_stdout(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, ok_stdout, ok_stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={ok_stderr}");
         assert!(ok_stdout.contains("Signed in to"), "{ok_stdout}");
         assert!(ok_stdout.contains("Enrollment verified:"), "{ok_stdout}");
         assert!(ok_stdout.contains("inst_test_01"), "{ok_stdout}");
         assert!(!ok_stdout.contains(SECRET_ACCESS_TOKEN));
         assert!(!ok_stdout.contains(SECRET_ENROLLMENT_HANDLE));
 
-        // Enrollment requests sent ZERO bearer auth even during `login --enroll`.
         let st = ok_server.state.lock().unwrap();
         for req in st
             .requests
@@ -1819,48 +3000,137 @@ mod cli_enroll_fixture_tests {
         Ok(())
     }
 
-    #[test]
-    fn static_and_independent_control_config_resolution_remain_unchanged_with_cloud_env()
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn static_and_independent_control_enroll_selected_key_without_altering_configs()
     -> TestResult {
+        let host = "cloud.example.test";
+        let control_host = "control.example.test";
         let tempdir = tempfile::tempdir()?;
-        let key_path = init_key(tempdir.path(), "endpoint.key")?;
+        let static_key_path = init_key(tempdir.path(), "static.key")?;
+        let control_key_path = init_key(tempdir.path(), "control.key")?;
+        let static_identity = IdentityKey::read(&static_key_path)?.endpoint_identity();
+        let control_identity = IdentityKey::read(&control_key_path)?.endpoint_identity();
 
-        // Static config stays static even with RUNEWARP_CLOUD exported.
-        let static_cfg = tempdir.path().join("static.toml");
-        std::fs::write(
-            &static_cfg,
-            format!(
-                "identity-key = \"{}\"\nrelays = [\"relay.static.example\"]\n",
-                key_path.display()
-            ),
+        let static_cfg_path = tempdir.path().join("static.toml");
+        let static_cfg_text = format!(
+            "identity-key = \"{}\"\nrelays = [\"relay.static.example\"]\n",
+            static_key_path.display()
+        );
+        std::fs::write(&static_cfg_path, &static_cfg_text)?;
+
+        let control_cfg_path = tempdir.path().join("control.toml");
+        let control_cfg_text = format!(
+            "identity-key = \"{}\"\ncontrol = \"control.selfhosted.example:8443\"\n",
+            control_key_path.display()
+        );
+        std::fs::write(&control_cfg_path, &control_cfg_text)?;
+
+        // 1. Run `cloud enroll` with `--config static.toml` and `RUNEWARP_CLOUD` set.
+        let static_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let cloud_env_static = format!("{host}:{}", static_server.port());
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &static_server,
+            &[
+                "--config",
+                static_cfg_path.to_str().unwrap(),
+                "cloud",
+                "enroll",
+                "--name",
+                "static-node",
+                "--json",
+            ],
+            &[("RUNEWARP_CLOUD", &cloud_env_static)],
         )?;
+        proc.wait_for_stderr(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
+        let parsed: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(
+            parsed["endpoint_identity"].as_str(),
+            Some(static_identity.to_string().as_str())
+        );
+
+        // 2. Run `cloud enroll` with `--config control.toml` and `RUNEWARP_CLOUD` set.
+        let control_server = EnrollmentFixtureServer::start(host, |port| {
+            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
+            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+                installation_name: None,
+                owner: cfg.default_owner.clone(),
+            }]);
+            cfg
+        })
+        .await?;
+        let cloud_env_control = format!("{host}:{}", control_server.port());
+        let mut proc = PtyProcess::spawn(
+            tempdir.path(),
+            &control_server,
+            &[
+                "--config",
+                control_cfg_path.to_str().unwrap(),
+                "cloud",
+                "enroll",
+                "--name",
+                "control-node",
+                "--json",
+            ],
+            &[("RUNEWARP_CLOUD", &cloud_env_control)],
+        )?;
+        proc.wait_for_stderr(
+            "Confirm approving identity and complete enrollment? [y/N]: ",
+            Duration::from_secs(5),
+        )?;
+        proc.write_tty("y\n")?;
+        let (status, stdout, stderr) = proc.wait_exit(Duration::from_secs(5))?;
+        assert!(status.success(), "stderr={stderr}");
+        let parsed: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(
+            parsed["endpoint_identity"].as_str(),
+            Some(control_identity.to_string().as_str())
+        );
+
+        // Config files are byte-for-byte unchanged, no human token stored, and runtime config
+        // resolution stays strictly Static and independent Control respectively.
+        assert_eq!(std::fs::read_to_string(&static_cfg_path)?, static_cfg_text);
+        assert_eq!(
+            std::fs::read_to_string(&control_cfg_path)?,
+            control_cfg_text
+        );
+        assert!(
+            !tempdir
+                .path()
+                .join("xdg-state/runewarp/management")
+                .exists()
+        );
+
         let resolved_static = runewarp::resolve_selected_endpoint_config(
-            runewarp::SelectedEndpointConfig::Explicit(static_cfg),
-            &runewarp::EndpointRuntimeArgs::default()
-                .env("RUNEWARP_CLOUD", "cloud.example.test:8443"),
+            runewarp::SelectedEndpointConfig::Explicit(static_cfg_path),
+            &runewarp::EndpointRuntimeArgs::default().env("RUNEWARP_CLOUD", &cloud_env_static),
             &runewarp::EndpointConfigResolutionDefaults {
-                identity_key: key_path.clone(),
+                identity_key: static_key_path,
             },
         )?;
         assert!(resolved_static.control.is_none());
         assert_eq!(resolved_static.relay_addresses.len(), 1);
         assert!(resolved_static.overrides.unknown_environment.is_empty());
 
-        // Independent Control config stays pinned to its explicit Control address.
-        let control_cfg = tempdir.path().join("control.toml");
-        std::fs::write(
-            &control_cfg,
-            format!(
-                "identity-key = \"{}\"\ncontrol = \"control.selfhosted.example:8443\"\n",
-                key_path.display()
-            ),
-        )?;
         let resolved_control = runewarp::resolve_selected_endpoint_config(
-            runewarp::SelectedEndpointConfig::Explicit(control_cfg),
-            &runewarp::EndpointRuntimeArgs::default()
-                .env("RUNEWARP_CLOUD", "cloud.example.test:8443"),
+            runewarp::SelectedEndpointConfig::Explicit(control_cfg_path),
+            &runewarp::EndpointRuntimeArgs::default().env("RUNEWARP_CLOUD", &cloud_env_control),
             &runewarp::EndpointConfigResolutionDefaults {
-                identity_key: key_path,
+                identity_key: control_key_path,
             },
         )?;
         assert_eq!(

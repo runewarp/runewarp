@@ -145,10 +145,13 @@ impl ManagedSessionConnection {
     ) -> Result<Self, ConnectionError> {
         let host = address.hostname().as_str();
         let port = address.port();
-        let socket_addrs: Vec<_> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(ConnectionError::Dns)?
-            .collect();
+        let socket_addrs: Vec<_> = match test_control_connect_ip() {
+            Some(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            None => tokio::net::lookup_host((host, port))
+                .await
+                .map_err(ConnectionError::Dns)?
+                .collect(),
+        };
         if socket_addrs.is_empty() {
             return Err(ConnectionError::Dns(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -400,4 +403,17 @@ fn session_id(headers: &http::HeaderMap) -> Option<http::HeaderValue> {
         return None;
     }
     Some(value.clone())
+}
+
+#[cfg(debug_assertions)]
+fn test_control_connect_ip() -> Option<std::net::IpAddr> {
+    std::env::var("RUNEWARP_TEST_CONTROL_CONNECT_IP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse().ok())
+}
+
+#[cfg(not(debug_assertions))]
+fn test_control_connect_ip() -> Option<std::net::IpAddr> {
+    None
 }

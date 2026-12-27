@@ -100,6 +100,16 @@ pub fn default_management_session_dir() -> Result<PathBuf, XdgPathError> {
     default_management_session_dir_with(|var| env::var_os(var))
 }
 
+/// Default owner-only directory for the verified Endpoint installation binding
+/// (`runewarp cloud enroll` / `runewarp cloud login --enroll`).
+///
+/// Kept strictly separate from human management sessions (`XDG_STATE_HOME/runewarp/management/`),
+/// Endpoint identity keys (`XDG_DATA_HOME/runewarp/`), and service configuration files
+/// (`XDG_CONFIG_HOME/runewarp/`).
+pub fn default_installation_binding_dir() -> Result<PathBuf, XdgPathError> {
+    default_installation_binding_dir_with(|var| env::var_os(var))
+}
+
 fn default_config_path_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
@@ -170,6 +180,12 @@ fn default_management_session_dir_with(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, XdgPathError> {
     Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("management"))
+}
+
+fn default_installation_binding_dir_with(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, XdgPathError> {
+    Ok(runewarp_dir_with(XdgDirectory::State, lookup)?.join("installation"))
 }
 
 fn runewarp_dir_with(
@@ -257,6 +273,10 @@ mod tests {
             default_management_session_dir_with(&env).unwrap(),
             PathBuf::from("/xdg/state/runewarp/management")
         );
+        assert_eq!(
+            default_installation_binding_dir_with(&env).unwrap(),
+            PathBuf::from("/xdg/state/runewarp/installation")
+        );
     }
 
     #[test]
@@ -298,6 +318,10 @@ mod tests {
         assert_eq!(
             default_management_session_dir_with(&env).unwrap(),
             PathBuf::from("/home/alice/.local/state/runewarp/management")
+        );
+        assert_eq!(
+            default_installation_binding_dir_with(&env).unwrap(),
+            PathBuf::from("/home/alice/.local/state/runewarp/installation")
         );
     }
 }

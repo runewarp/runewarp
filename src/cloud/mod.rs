@@ -5,8 +5,10 @@ mod api;
 mod client;
 mod device;
 mod enrollment;
+mod installation;
 mod metadata;
 mod origin;
+mod protected_fs;
 mod session;
 mod token;
 
@@ -38,6 +40,11 @@ pub use enrollment::{
     canonical_proof_message, check_challenge_handle_not_reflected, classify_enrollment_error,
     parse_challenge_response, parse_finalize_response, parse_poll_response, parse_start_response,
     validate_installation_name,
+};
+pub use installation::{
+    INSTALLATION_BINDING_FILENAME, INSTALLATION_LOCK_FILENAME, INSTALLATION_SCHEMA_VERSION,
+    InstallationBinding, InstallationLockGuard, InstallationStore, InstallationStoreError,
+    MAX_INSTALLATION_FILE_BYTES,
 };
 pub use metadata::{MetadataValidationError, VerifiedMetadata, parse_and_verify_metadata};
 pub use origin::{

@@ -18,7 +18,9 @@ use runewarp::cloud::{
     StoredSession, validate_session_id,
 };
 #[cfg(unix)]
-use runewarp::cloud::{EnrollmentOwner, validate_installation_name};
+use runewarp::cloud::{
+    EnrollmentOwner, InstallationBinding, InstallationStore, validate_installation_name,
+};
 use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
 use serde::Serialize;
 
@@ -351,6 +353,41 @@ async fn run_enroll(
     let identity = key.endpoint_identity();
     let comparison_fp = identity.comparison_fingerprint();
 
+    let installation_store = InstallationStore::open_default()?;
+    if let Some(existing) = installation_store.load()? {
+        if existing.endpoint_identity != identity {
+            return Err(format!(
+                "refusing to replace existing installation binding at {}: already bound to Endpoint identity {} (installation {}, environment {}); Runewarp never silently replaces a bound identity",
+                installation_store.binding_path().display(),
+                existing.endpoint_identity,
+                existing.installation_id,
+                existing.origin
+            )
+            .into());
+        }
+        if existing.origin != origin.authority()
+            || &existing.control != origin.expected_control_address()
+        {
+            return Err(format!(
+                "refusing to move existing installation binding at {} from {} (Control {}) to {}; Runewarp never silently moves an existing binding",
+                installation_store.binding_path().display(),
+                existing.origin,
+                existing.control,
+                origin.authority()
+            )
+            .into());
+        }
+        return Err(format!(
+            "refusing to replace existing installation binding at {}: Endpoint identity {} is already enrolled as installation {} for {} (Control {}); remove only the binding file if recovering missing metadata",
+            installation_store.binding_path().display(),
+            existing.endpoint_identity,
+            existing.installation_id,
+            existing.origin,
+            existing.control
+        )
+        .into());
+    }
+
     ensure_interactive_stdin()?;
 
     let cancel = login_cancelled()?;
@@ -521,6 +558,11 @@ async fn run_enroll(
         )
         .await?;
 
+    let binding = InstallationBinding::from_verified(&verified)?;
+    let binding_path = installation_store
+        .save_if_unchanged_with_cancel(None, &binding, &mut cancel)
+        .await?;
+
     if args.json {
         write_json_stdout(&verified)?;
     } else {
@@ -562,6 +604,11 @@ async fn run_enroll(
         if let Some(enrolled_at) = &verified.enrolled_at {
             writeln!(stdout, "  Enrolled at:            {enrolled_at}")?;
         }
+        writeln!(
+            stdout,
+            "  Binding saved:          {}",
+            binding_path.display()
+        )?;
         stdout.flush()?;
     }
 

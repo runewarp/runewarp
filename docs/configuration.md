@@ -172,7 +172,7 @@ The compact grammar mirrors every key of its table. A list-valued option continu
 
 Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-file`, `key-file`, `acme.directory-ca-file`, `acme.state-dir`) resolve relative to that file's parent directory. Paths from flags and environment variables (such as `--ca-file`, `--identity-key`, `RUNEWARP_RELAY_CERT_FILE`, and the `cert-file` and `key-file` options of `--service` and `RUNEWARP_SERVICES` items) resolve relative to the current working directory. Omitted paths use the XDG defaults below.
 
-`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rw1...`). An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
+`runewarp run`, and `runewarp relay` in Managed mode, create a missing identity key at its default path on first start, after the rest of the config validates, and log its path and fingerprint (`endpoint identity key created at ...: rw1...`), except when `runewarp run` or `runewarp connect` resolves Control from an enrolled installation binding (`binding.json`), where a missing key is always refused. An `identity-key` set by the file, a flag or a variable is never created: a missing explicit path is an error, so a typo never mints a new identity.
 
 | Purpose | Default location |
 | --- | --- |
@@ -185,6 +185,7 @@ Explicit paths inside a selected TOML file (`ca-file`, `identity-key`, `cert-fil
 | Endpoint identity key | `$XDG_DATA_HOME/runewarp/identity.key` or `~/.local/share/runewarp/identity.key` |
 | ACME state (Relay and Endpoint) | `$XDG_STATE_HOME/runewarp/acme/` or `~/.local/state/runewarp/acme/` |
 | Management sessions (`runewarp cloud`) | `$XDG_STATE_HOME/runewarp/management/` or `~/.local/state/runewarp/management/` |
+| Enrolled Endpoint installation binding (`runewarp cloud enroll`) | `$XDG_STATE_HOME/runewarp/installation/binding.json` or `~/.local/state/runewarp/installation/binding.json` |
 
 Every Relay creates `relay-transport.key` on first start and reads it on later ones, in Static and Managed mode. No setting moves it. The Relay refuses to start when the file can't be read, parsed or created, so its data directory must be writable on first start. Never copy the file to another Relay instance, and give each Relay on one host its own `XDG_DATA_HOME`. See [Relay transport keys](security.md#relay-transport-keys).
 

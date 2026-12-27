@@ -909,6 +909,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         acme,
         unknown_field_messages,
         control,
+        installation_binding,
         extra_messages,
         error_detail,
         ..
@@ -977,13 +978,35 @@ pub(crate) fn validate_prepared_endpoint_config(
         None => Some(crate::trust::RelayTrust::System),
     };
     let mut identity_key_to_create = None;
+    let mut loaded_identity = None;
     let identity_key = identity_key.into_option(&mut messages).filter(|path| {
         if identity_key_defaulted && create_missing_identity_key && is_missing(path) {
             identity_key_to_create = Some(path.clone());
             return true;
         }
-        validate_identity_key_file("identity-key", path, &mut messages).is_some()
+        match validate_identity_key_file("identity-key", path, &mut messages) {
+            Some(key) => {
+                loaded_identity = Some(key.endpoint_identity());
+                true
+            }
+            None => false,
+        }
     });
+    if let (Some(binding), Some(actual)) = (installation_binding.as_ref(), loaded_identity.as_ref())
+        && actual != &binding.endpoint_identity
+    {
+        let message = match error_detail {
+            ConfigErrorDetail::Detailed => format!(
+                "selected identity-key fingerprint {actual} does not match enrolled installation binding {} for {} (installation {}); select the bound key or recover the installation binding",
+                binding.endpoint_identity, binding.origin, binding.installation_id
+            ),
+            ConfigErrorDetail::Redacted => {
+                "selected identity-key fingerprint does not match the enrolled installation binding"
+                    .to_owned()
+            }
+        };
+        messages.push(message);
+    }
 
     let catch_all_services = services
         .iter()

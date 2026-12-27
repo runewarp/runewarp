@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::cloud::{InstallationBinding, InstallationStore, InstallationStoreError};
 use crate::config::endpoint::{
     EndpointConfigResolutionError, EndpointRuntimeArgs, SelectedEndpointConfig,
 };
@@ -55,6 +56,7 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) acme: Option<PreparedAcmeConfig>,
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
+    pub(crate) installation_binding: Option<InstallationBinding>,
     pub(crate) extra_messages: Vec<String>,
     pub(crate) error_detail: ConfigErrorDetail,
 }
@@ -93,7 +95,7 @@ pub(crate) fn select_endpoint_config_from_cli(
     Ok((selected, config_from_environment))
 }
 
-/// Prepare the selected `config.toml` with `runtime`, as `runewarp run` does.
+/// Prepare the selected `config.toml` with `runtime`, as `runewarp run` and `runewarp connect` do.
 pub(crate) fn prepare_endpoint_config_from_cli(
     selected_config: SelectedEndpointConfig,
     config_from_environment: bool,
@@ -104,6 +106,7 @@ pub(crate) fn prepare_endpoint_config_from_cli(
         selected_config,
         runtime,
         &default_identity_key_path,
+        &load_default_installation_binding,
         error_detail,
     )?;
     if config_from_environment {
@@ -117,6 +120,11 @@ pub(crate) fn prepare_endpoint_config_from_cli(
         );
     }
     Ok(prepared)
+}
+
+fn load_default_installation_binding() -> Result<Option<InstallationBinding>, InstallationStoreError>
+{
+    InstallationStore::open_default()?.load()
 }
 
 pub(crate) fn select_endpoint_config(
@@ -165,6 +173,10 @@ pub(crate) fn prepare_selected_endpoint_config(
     selected_config: SelectedEndpointConfig,
     runtime: &EndpointRuntimeArgs,
     default_identity_key: &dyn Fn() -> Result<PathBuf, XdgPathError>,
+    load_installation_binding: &dyn Fn() -> Result<
+        Option<InstallationBinding>,
+        InstallationStoreError,
+    >,
     error_detail: ConfigErrorDetail,
 ) -> Result<PreparedEndpointConfig, EndpointConfigResolutionError> {
     let (path, mut document) = match selected_config {
@@ -198,6 +210,32 @@ pub(crate) fn prepare_selected_endpoint_config(
         .get_or_insert_with(|| layer.default_log_level());
     let (pins, forwards) = (raw.peers.clone(), raw.forward.clone());
 
+    // When neither relays nor control is explicitly configured, consult the persisted
+    // installation binding directly without management origin rediscovery or a human bearer.
+    let mut installation_binding = None;
+    if raw.relays.is_none() && raw.control.is_none() {
+        match load_installation_binding() {
+            Ok(Some(binding)) => {
+                raw.control = Some(binding.control.to_string());
+                installation_binding = Some(binding);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let mut messages = applied.messages;
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => {
+                        format!("installation binding could not be loaded: {error}")
+                    }
+                    ConfigErrorDetail::Redacted => {
+                        "installation binding could not be loaded".to_owned()
+                    }
+                };
+                messages.push(message);
+                return Err(EndpointConfigResolutionError::Validation { path, messages });
+            }
+        }
+    }
+
     // Without a file, report what is missing before anything else, with any bad values.
     let missing_dialing = raw.relays.is_none() && raw.control.is_none();
     if path.is_none() && missing_dialing {
@@ -212,6 +250,7 @@ pub(crate) fn prepare_selected_endpoint_config(
         });
     }
 
+    let has_installation_binding = installation_binding.is_some();
     let mut prepared = prepare_raw_endpoint_config(
         path,
         raw,
@@ -219,6 +258,7 @@ pub(crate) fn prepare_selected_endpoint_config(
         applied.messages,
         default_identity_key,
     );
+    prepared.installation_binding = installation_binding;
     prepared.overrides = applied.report;
     prepared.override_sources = applied.sources;
     prepared.error_detail = error_detail;
@@ -227,7 +267,8 @@ pub(crate) fn prepare_selected_endpoint_config(
         apply_service_items(role, &mut prepared, services.items, error_detail);
     }
     layer.apply(&mut prepared, pins, forwards);
-    prepared.create_missing_identity_key = true;
+    // Never auto-create a missing identity key for enrolled operation.
+    prepared.create_missing_identity_key = !has_installation_binding;
     Ok(prepared)
 }
 
@@ -359,6 +400,7 @@ fn prepare_raw_endpoint_config_with_defaults(
         }),
         unknown_field_messages,
         control: raw.control,
+        installation_binding: None,
         extra_messages,
         error_detail: ConfigErrorDetail::Detailed,
     }
@@ -535,6 +577,7 @@ mod tests {
                 .flag("ca-file", "relay.crt")
                 .service("*=tcp://backend.internal:443"),
             &|| Ok(identity_key.clone()),
+            &|| Ok(None),
             super::ConfigErrorDetail::Detailed,
         )?;
 

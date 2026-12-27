@@ -1479,15 +1479,19 @@ pub fn classify_enrollment_error(status: StatusCode, body: &[u8]) -> EnrollmentE
     }
 }
 
-/// Classifies a non-2xx `POST /v1/enrollments/finalize` response, additionally mapping generic
-/// optimistic-concurrency conflicts (`409`/`412` or `version_conflict`/`stale_version`/
-/// `precondition_failed`) to [`EnrollmentError::StaleCallerSelection`] only when callers were
-/// selected.
+/// Classifies a non-2xx `POST /v1/enrollments/finalize` response, preserving all explicitly
+/// recognized enrollment errors (such as `proof_replayed` or `owner_mismatch`) before mapping
+/// generic optimistic-concurrency conflicts (`409`/`412` or `version_conflict`/`stale_version`/
+/// `precondition_failed`) to [`EnrollmentError::StaleCallerSelection`] when callers were selected.
 pub(crate) fn classify_finalize_enrollment_error(
     status: StatusCode,
     body: &[u8],
     has_selected_callers: bool,
 ) -> EnrollmentError {
+    let base = classify_enrollment_error(status, body);
+    if !matches!(base, EnrollmentError::Transport(_)) {
+        return base;
+    }
     if has_selected_callers {
         if let Ok(parsed) = serde_json::from_slice::<RawEnrollmentErrorBody>(body) {
             let code = parsed.error.as_deref().or(parsed.code.as_deref());
@@ -1505,7 +1509,7 @@ pub(crate) fn classify_finalize_enrollment_error(
             return EnrollmentError::StaleCallerSelection;
         }
     }
-    classify_enrollment_error(status, body)
+    base
 }
 
 /// Polls enrollment status until remote approval arrives, a terminal error occurs, `deadline`
@@ -2140,6 +2144,32 @@ mod tests {
         // Generic 409 without selected callers must NOT be misclassified as StaleCallerSelection.
         assert!(!matches!(
             classify_enrollment_error(StatusCode::CONFLICT, br#"{"error":"already_exists"}"#),
+            EnrollmentError::StaleCallerSelection
+        ));
+        // With selected callers, explicit errors like 409 proof_replayed must still be preserved,
+        // while an unspecified 409 maps to StaleCallerSelection.
+        assert!(matches!(
+            super::classify_finalize_enrollment_error(
+                StatusCode::CONFLICT,
+                br#"{"error":"proof_replayed"}"#,
+                true
+            ),
+            EnrollmentError::ProofReplayed
+        ));
+        assert!(matches!(
+            super::classify_finalize_enrollment_error(
+                StatusCode::CONFLICT,
+                br#"{"error":"owner_mismatch"}"#,
+                true
+            ),
+            EnrollmentError::OwnerMismatch
+        ));
+        assert!(matches!(
+            super::classify_finalize_enrollment_error(StatusCode::CONFLICT, br#"{}"#, true),
+            EnrollmentError::StaleCallerSelection
+        ));
+        assert!(!matches!(
+            super::classify_finalize_enrollment_error(StatusCode::CONFLICT, br#"{}"#, false),
             EnrollmentError::StaleCallerSelection
         ));
     }

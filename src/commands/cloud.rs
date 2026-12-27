@@ -479,6 +479,20 @@ async fn run_enroll(
         result = client.start_enrollment(&origin, &key, &requested_name) => result?,
     };
 
+    check_enrollment_token_not_reflected(
+        &[
+            Some(started.enrollment_id.as_str()),
+            Some(started.installation_name.as_str()),
+            Some(started.user_code.as_str()),
+            Some(started.verification_uri.as_str()),
+            started
+                .verification_uri_complete
+                .as_ref()
+                .map(|u| u.as_str()),
+        ],
+        active_login_token,
+    )?;
+
     let mut prompt_block = String::new();
     {
         use std::fmt::Write as _;
@@ -764,6 +778,11 @@ async fn run_enroll(
         &[
             Some(verified.installation_id.as_str()),
             Some(verified.installation_name.as_str()),
+            Some(verified.owner.account_id.as_str()),
+            verified.owner.account_name.as_deref(),
+            Some(verified.owner.user_id.as_str()),
+            verified.owner.user_email.as_deref(),
+            verified.owner.user_name.as_deref(),
             verified.enrolled_at.as_deref(),
         ],
         active_login_token,

@@ -887,15 +887,21 @@ pub(crate) fn is_uncertain_grant_reply(error: &ManagementClientError) -> bool {
     )
 }
 
-/// Returns `true` when `error` represents an unverified post-dispatch response (malformed or
-/// oversized reply) where the server may have already applied the grant change.
+/// Returns `true` when `error` represents an unverified post-dispatch response (malformed,
+/// oversized, reflected-secret, or unexpected 2xx reply such as 204) where the server may have
+/// already applied the grant change.
 fn is_unverified_dispatched_reply(error: &ManagementClientError) -> bool {
     matches!(
         error,
         ManagementClientError::ResponseTooLarge { .. }
             | ManagementClientError::GrantApi(
-                GrantApiError::InvalidResponseJson | GrantApiError::InvalidGrantResponse(_)
+                GrantApiError::InvalidResponseJson
+                    | GrantApiError::InvalidGrantResponse(_)
+                    | GrantApiError::ReflectedSecret
             )
+    ) || matches!(
+        error,
+        ManagementClientError::UnexpectedStatus { status } if status.is_success()
     )
 }
 

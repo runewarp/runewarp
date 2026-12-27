@@ -162,6 +162,16 @@ mod cli_grant_fixture_tests {
         fail_create_with_403_after_503: bool,
         /// Return malformed 201 JSON on `POST /v1/grants` when true.
         malformed_create_201: bool,
+        /// Return 201 with reflected bearer token on `POST /v1/grants` when true.
+        reflect_secret_in_create_201: bool,
+        /// Return unexpected 204 No Content on `POST /v1/grants` when true.
+        create_returns_204: bool,
+        /// Reflect login bearer token in `POST /v1/enrollments` start `user_code` when true.
+        reflect_token_in_enroll_start: bool,
+        /// Reflect login bearer token in `POST /v1/enrollments/finalize` `owner.account_name` when true.
+        reflect_token_in_enroll_finalize_owner: bool,
+        /// Return 409 `proof_replayed` on `POST /v1/enrollments/finalize` when true.
+        enroll_finalize_proof_replayed: bool,
         /// Optional enrollment available callers offered in `POST /v1/enrollments/status`.
         enroll_available_callers: Vec<FixtureEndpoint>,
         /// When true, `POST /v1/enrollments/finalize` with selected callers fails with 409 stale.
@@ -234,6 +244,11 @@ mod cli_grant_fixture_tests {
                 ignore_list_filters: false,
                 fail_create_with_403_after_503: false,
                 malformed_create_201: false,
+                reflect_secret_in_create_201: false,
+                create_returns_204: false,
+                reflect_token_in_enroll_start: false,
+                reflect_token_in_enroll_finalize_owner: false,
+                enroll_finalize_proof_replayed: false,
                 enroll_available_callers: Vec::new(),
                 enroll_stale_callers: false,
                 fail_enroll_finalize_with_503: 0,
@@ -462,12 +477,17 @@ mod cli_grant_fixture_tests {
                 .unwrap_or_default()
                 .to_owned();
             let issuer = guard.origin_https();
+            let user_code = if guard.reflect_token_in_enroll_start {
+                guard.expected_token.clone()
+            } else {
+                "ENRL-1234".to_owned()
+            };
             return Ok(json_response(
                 StatusCode::CREATED,
                 json!({
                     "enrollment_id": guard.enroll_id,
                     "enrollment_handle": guard.enroll_handle,
-                    "user_code": "ENRL-1234",
+                    "user_code": user_code,
                     "verification_uri": format!("{issuer}/enroll"),
                     "installation_name": guard.enroll_name,
                     "expires_in": 300,
@@ -571,6 +591,12 @@ mod cli_grant_fixture_tests {
                 guard.verified_caller_consent_count += 1;
             }
 
+            if guard.enroll_finalize_proof_replayed {
+                return Ok(json_response(
+                    StatusCode::CONFLICT,
+                    json!({ "error": "proof_replayed" }),
+                ));
+            }
             if !selected.is_empty() && guard.enroll_stale_callers {
                 return Ok(json_response(
                     StatusCode::CONFLICT,
@@ -614,6 +640,11 @@ mod cli_grant_fixture_tests {
             }
             let control = guard.control_addr();
             let origin = guard.origin_https();
+            let account_name = if guard.reflect_token_in_enroll_finalize_owner {
+                format!("Acme {}", guard.expected_token)
+            } else {
+                "Acme".to_owned()
+            };
             return Ok(json_response(
                 StatusCode::CREATED,
                 json!({
@@ -625,7 +656,7 @@ mod cli_grant_fixture_tests {
                     "origin": origin,
                     "owner": {
                         "account_id": "acct_01",
-                        "account_name": "Acme",
+                        "account_name": account_name,
                         "user_id": "usr_01",
                         "user_email": "ops@example.test",
                     },
@@ -713,6 +744,44 @@ mod cli_grant_fixture_tests {
                     .status(StatusCode::CREATED)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Full::new(Bytes::from("{not-valid-json")))
+                    .unwrap());
+            }
+            if guard.reflect_secret_in_create_201 {
+                guard.reflect_secret_in_create_201 = false;
+                let parsed: Value = serde_json::from_str(&body_text).unwrap_or_default();
+                let req_id = parsed["request_id"].as_str().unwrap_or_default();
+                return Ok(json_response(
+                    StatusCode::CREATED,
+                    json!({
+                        "request_id": req_id,
+                        "outcome": "created",
+                        "grant": {
+                            "id": "gr_refl",
+                            "version": 1,
+                            "direction": "caller_to_host",
+                            "caller": {
+                                "id": "inst_laptop",
+                                "name": format!("laptop {}", guard.expected_token),
+                                "version": 2,
+                                "endpoint_identity": KEY_LAPTOP,
+                            },
+                            "host": {
+                                "id": "inst_home_new",
+                                "name": "home",
+                                "version": 1,
+                                "endpoint_identity": guard.endpoints["inst_home_new"].endpoint_identity,
+                            },
+                            "lifecycle": "active",
+                            "enforcement": "enforced",
+                        }
+                    }),
+                ));
+            }
+            if guard.create_returns_204 {
+                guard.create_returns_204 = false;
+                return Ok(Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Full::new(Bytes::new()))
                     .unwrap());
             }
             let parsed: Value = serde_json::from_str(&body_text).unwrap_or_default();
@@ -1480,6 +1549,13 @@ mod cli_grant_fixture_tests {
                 assert_eq!(req.idempotency_key.as_deref(), Some(orig_req_id.as_str()));
                 let body: Value = serde_json::from_str(&req.body)?;
                 assert_eq!(body["request_id"], orig_req_id);
+                assert_eq!(body["direction"], "caller_to_host");
+                assert_eq!(body["caller_endpoint_id"], "inst_laptop");
+                assert_eq!(body["caller_expected_version"], 2);
+                assert_eq!(body["caller_expected_identity"], KEY_LAPTOP);
+                assert_eq!(body["host_endpoint_id"], "inst_home_old");
+                assert_eq!(body["host_expected_version"], 2);
+                assert_eq!(body["host_expected_identity"], KEY_HOME_OLD);
             }
         }
 
@@ -1640,6 +1716,63 @@ mod cli_grant_fixture_tests {
             stderr.contains("--request-id req_malformed_201"),
             "{stderr}"
         );
+
+        // 7. Dispatched POST returning 201 with reflected bearer token preserves uncertainty and request_id without leaking token.
+        server.state.lock().unwrap().reflect_secret_in_create_201 = true;
+        let mut refl_201 = PtyChild::spawn(
+            &env,
+            &server,
+            origin_arg,
+            &[
+                "grant",
+                "create",
+                "--caller",
+                "inst_laptop",
+                "--host",
+                "inst_home_new",
+                "--request-id",
+                "req_refl_201",
+                "--json",
+            ],
+            None,
+        )?;
+        refl_201
+            .stderr
+            .wait_for("Confirm directional Caller grant", Duration::from_secs(5))?;
+        refl_201.write_line("y")?;
+        let (status, stdout, stderr) = refl_201.wait()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
+        assert!(stderr.contains("--request-id req_refl_201"), "{stderr}");
+
+        // 8. Dispatched POST returning unexpected 204 No Content preserves uncertainty and original request_id.
+        server.state.lock().unwrap().create_returns_204 = true;
+        let mut status_204 = PtyChild::spawn(
+            &env,
+            &server,
+            origin_arg,
+            &[
+                "grant",
+                "create",
+                "--caller",
+                "inst_laptop",
+                "--host",
+                "inst_home_new",
+                "--request-id",
+                "req_status_204",
+                "--json",
+            ],
+            None,
+        )?;
+        status_204
+            .stderr
+            .wait_for("Confirm directional Caller grant", Duration::from_secs(5))?;
+        status_204.write_line("y")?;
+        let (status, stdout, stderr) = status_204.wait()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("--request-id req_status_204"), "{stderr}");
 
         Ok(())
     }
@@ -1908,6 +2041,122 @@ mod cli_grant_fixture_tests {
             assert!(stderr.contains("login session preserved"), "{stderr}");
             assert!(env.session_store().load(&origin)?.is_some());
             assert!(env.installation_store().load()?.is_none());
+            // Restore clean caller name for subsequent cases.
+            server.state.lock().unwrap().enroll_available_callers[0].name = "laptop".to_owned();
+        }
+
+        // Case 6: `cloud login --enroll` when start response reflects login token in user_code -> fails closed without printing token.
+        {
+            server.state.lock().unwrap().reflect_token_in_enroll_start = true;
+            let env = CleanMachineEnv::new_signed_out()?;
+            let key_path = env.create_identity_key()?;
+            let login_enroll = PtyChild::spawn(
+                &env,
+                &server,
+                origin_arg,
+                &[
+                    "login",
+                    "--enroll",
+                    "--identity-key",
+                    key_path.to_str().unwrap(),
+                    "--name",
+                    "edge-refl-start",
+                ],
+                None,
+            )?;
+            let (status, stdout, stderr) = login_enroll.wait()?;
+            assert!(!status.success());
+            assert!(!stdout.contains(SECRET_ACCESS_TOKEN));
+            assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
+            assert!(stderr.contains("login session preserved"), "{stderr}");
+            assert!(env.session_store().load(&origin)?.is_some());
+            assert!(env.installation_store().load()?.is_none());
+            server.state.lock().unwrap().reflect_token_in_enroll_start = false;
+        }
+
+        // Case 7: `cloud login --enroll` when finalize response reflects login token in owner.account_name -> fails closed without printing or saving binding.
+        {
+            server
+                .state
+                .lock()
+                .unwrap()
+                .reflect_token_in_enroll_finalize_owner = true;
+            let env = CleanMachineEnv::new_signed_out()?;
+            let key_path = env.create_identity_key()?;
+            let mut login_enroll = PtyChild::spawn(
+                &env,
+                &server,
+                origin_arg,
+                &[
+                    "login",
+                    "--enroll",
+                    "--identity-key",
+                    key_path.to_str().unwrap(),
+                    "--name",
+                    "edge-refl-fin",
+                ],
+                None,
+            )?;
+            login_enroll
+                .stdout
+                .wait_for("Confirm approving identity", Duration::from_secs(5))?;
+            login_enroll.write_line("y")?;
+            login_enroll
+                .stdout
+                .wait_for("Select existing callers by number", Duration::from_secs(5))?;
+            login_enroll.write_line("")?;
+            let (status, stdout, stderr) = login_enroll.wait()?;
+            assert!(!status.success());
+            assert!(!stdout.contains(SECRET_ACCESS_TOKEN));
+            assert!(!stderr.contains(SECRET_ACCESS_TOKEN));
+            assert!(stderr.contains("login session preserved"), "{stderr}");
+            assert!(env.session_store().load(&origin)?.is_some());
+            assert!(env.installation_store().load()?.is_none());
+            server
+                .state
+                .lock()
+                .unwrap()
+                .reflect_token_in_enroll_finalize_owner = false;
+        }
+
+        // Case 8: Selected-caller finalize returning 409 `proof_replayed` preserves ProofReplayed (does NOT misreport stale callers).
+        {
+            server.state.lock().unwrap().enroll_finalize_proof_replayed = true;
+            let env = CleanMachineEnv::new_signed_out()?;
+            let key_path = env.create_identity_key()?;
+            let mut enroll = PtyChild::spawn(
+                &env,
+                &server,
+                origin_arg,
+                &[
+                    "enroll",
+                    "--identity-key",
+                    key_path.to_str().unwrap(),
+                    "--name",
+                    "edge-replay",
+                    "--json",
+                ],
+                None,
+            )?;
+            enroll
+                .stderr
+                .wait_for("Confirm approving identity", Duration::from_secs(5))?;
+            enroll.write_line("y")?;
+            enroll
+                .stderr
+                .wait_for("Select existing callers by number", Duration::from_secs(5))?;
+            enroll.write_line("1")?;
+            enroll.stderr.wait_for(
+                "Confirm granting directional caller access",
+                Duration::from_secs(5),
+            )?;
+            enroll.write_line("y")?;
+            let (status, stdout, stderr) = enroll.wait()?;
+            assert!(!status.success());
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("replayed"), "{stderr}");
+            assert!(!stderr.contains("stale selection"), "{stderr}");
+            server.state.lock().unwrap().enroll_finalize_proof_replayed = false;
         }
 
         // Verify ZERO Authorization headers were ever sent to any /v1/enrollments* endpoint across all 4 cases.

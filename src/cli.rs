@@ -100,6 +100,10 @@ Examples:
   runewarp cloud enroll --identity-key ~/.local/share/runewarp/identity.key
   runewarp cloud status
   runewarp cloud account show --json
+  runewarp cloud endpoint list
+  runewarp cloud endpoint show <ID> --json
+  runewarp cloud endpoint rename <ID> <NAME> --expected-version <VERSION>
+  runewarp cloud endpoint retire <ID>
   runewarp cloud session list
   runewarp cloud session revoke <ID>
   runewarp cloud logout
@@ -343,6 +347,8 @@ pub enum CloudSubcommand {
     Status(CloudJsonArgs),
     /// Inspect the signed-in account and user identity.
     Account(CloudAccountArgs),
+    /// Inspect, rename, and retire enrolled Endpoints.
+    Endpoint(CloudEndpointArgs),
     /// Inspect and revoke management sessions.
     Session(CloudSessionArgs),
     /// Sign out of the current management session, or all sessions with --all.
@@ -405,6 +411,75 @@ pub struct CloudAccountArgs {
 pub enum CloudAccountSubcommand {
     /// Show the current Account and User identity.
     Show(CloudJsonArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Inspect, rename, and retire enrolled Endpoints",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = CLOUD_EXAMPLES
+)]
+pub struct CloudEndpointArgs {
+    #[command(subcommand)]
+    pub command: CloudEndpointSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudEndpointSubcommand {
+    /// List enrolled Endpoints for the signed-in account.
+    List(CloudJsonArgs),
+    /// Show details, full fingerprint, and a copyable local Peer entry for one enrolled Endpoint.
+    Show(CloudEndpointShowArgs),
+    /// Rename an enrolled Endpoint by immutable ID with an expected version.
+    Rename(CloudEndpointRenameArgs),
+    /// Permanently retire an enrolled Endpoint by immutable ID after interactive confirmation.
+    Retire(CloudEndpointRetireArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudEndpointShowArgs {
+    /// Immutable enrolled Endpoint ID.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Emit a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudEndpointRenameArgs {
+    /// Immutable enrolled Endpoint ID.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// New display name for the Endpoint.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Expected current version of the Endpoint for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: u64,
+    /// Emit the updated Endpoint as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = CLOUD_EXAMPLES)]
+pub struct CloudEndpointRetireArgs {
+    /// Immutable enrolled Endpoint ID to retire.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version to verify before prompting and retiring.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Emit the retired Endpoint as a single secret-free JSON value on stdout (prompts go to
+    /// stderr).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

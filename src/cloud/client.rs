@@ -24,6 +24,12 @@ use super::device::{
     VerifiedDeviceAuthorization, encode_device_authorization_request_body,
     parse_and_verify_device_authorization,
 };
+use super::endpoints::{
+    ENDPOINTS_PATH, EndpointApiError, ManagedEndpoint, classify_endpoint_error,
+    encode_rename_endpoint_request_body, encode_retire_endpoint_request_body,
+    parse_endpoint_response_checked, parse_endpoints_list_response_checked,
+    parse_retire_endpoint_response_checked, validate_endpoint_id,
+};
 use super::enrollment::{
     ApprovedEnrollment, ENROLLMENT_CHALLENGES_PATH, ENROLLMENT_FINALIZE_PATH,
     ENROLLMENT_START_PATH, ENROLLMENT_STATUS_PATH, EnrollmentChallenge, EnrollmentError,
@@ -43,7 +49,7 @@ use super::token::{
     poll_device_token_with,
 };
 use crate::tls_material::load_certificate_chain;
-use crate::{ControlTrust, IdentityKey};
+use crate::{ControlTrust, EndpointIdentity, IdentityKey};
 
 /// Maximum response body accepted from management discovery and device endpoints (64 KiB).
 pub const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 64 * 1024;
@@ -298,6 +304,149 @@ impl ManagementClient {
             StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(ManagementClientError::Api(
                 classify_auth_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/endpoints` with bearer auth to list enrolled Endpoints.
+    pub async fn list_endpoints(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<Vec<ManagedEndpoint>, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, ENDPOINTS_PATH, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => parse_endpoints_list_response_checked(body.as_slice(), Some(token))
+                .map_err(ManagementClientError::EndpointApi),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(ManagementClientError::EndpointApi(classify_endpoint_error(
+                    status,
+                    body.as_slice(),
+                )))
+            }
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/endpoints/<id>` with bearer auth to inspect one enrolled Endpoint by
+    /// immutable ID.
+    pub async fn get_endpoint(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        endpoint_id: &str,
+    ) -> Result<ManagedEndpoint, ManagementClientError> {
+        let valid_id =
+            validate_endpoint_id(endpoint_id).map_err(ManagementClientError::EndpointApi)?;
+        let path = format!("{ENDPOINTS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_endpoint_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                    .map_err(ManagementClientError::EndpointApi)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                Err(ManagementClientError::EndpointApi(classify_endpoint_error(
+                    status,
+                    body.as_slice(),
+                )))
+            }
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends `PATCH /v1/endpoints/<id>` with bearer auth to rename an enrolled Endpoint by
+    /// immutable ID with an optimistic-concurrency `expected_version`.
+    pub async fn rename_endpoint(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        endpoint_id: &str,
+        name: &str,
+        expected_version: u64,
+    ) -> Result<ManagedEndpoint, ManagementClientError> {
+        let valid_id =
+            validate_endpoint_id(endpoint_id).map_err(ManagementClientError::EndpointApi)?;
+        let req_body = encode_rename_endpoint_request_body(name, expected_version)
+            .map_err(ManagementClientError::EndpointApi)?;
+        let path = format!("{ENDPOINTS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::PATCH,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &[],
+                None,
+            )
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_endpoint_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                    .map_err(ManagementClientError::EndpointApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::EndpointApi(
+                classify_endpoint_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends `POST /v1/endpoints/<id>/retire` with bearer auth bound to the rechecked immutable
+    /// ID, expected version, exact current name, and full `rw1...` identity.
+    pub async fn retire_endpoint(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        endpoint_id: &str,
+        expected_version: u64,
+        expected_name: &str,
+        expected_identity: &EndpointIdentity,
+    ) -> Result<ManagedEndpoint, ManagementClientError> {
+        let valid_id =
+            validate_endpoint_id(endpoint_id).map_err(ManagementClientError::EndpointApi)?;
+        let req_body =
+            encode_retire_endpoint_request_body(expected_version, expected_name, expected_identity)
+                .map_err(ManagementClientError::EndpointApi)?;
+        let path = format!("{ENDPOINTS_PATH}/{valid_id}/retire");
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &[],
+                None,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_retire_endpoint_response_checked(
+                body.as_slice(),
+                status,
+                valid_id,
+                expected_identity,
+                Some(token),
+            )
+            .map_err(ManagementClientError::EndpointApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::EndpointApi(
+                classify_endpoint_error(status, body.as_slice()),
             )),
             _ => Err(ManagementClientError::UnexpectedStatus { status }),
         }
@@ -888,6 +1037,7 @@ pub enum ManagementClientError {
     DeviceAuthorization(DeviceAuthorizationValidationError),
     TokenPoll(TokenPollError),
     Api(ManagementApiError),
+    EndpointApi(EndpointApiError),
 }
 
 impl fmt::Display for ManagementClientError {
@@ -929,6 +1079,7 @@ impl fmt::Display for ManagementClientError {
             Self::DeviceAuthorization(error) => write!(formatter, "{error}"),
             Self::TokenPoll(error) => write!(formatter, "{error}"),
             Self::Api(error) => write!(formatter, "{error}"),
+            Self::EndpointApi(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -942,6 +1093,7 @@ impl std::error::Error for ManagementClientError {
             Self::DeviceAuthorization(error) => Some(error),
             Self::TokenPoll(error) => Some(error),
             Self::Api(error) => Some(error),
+            Self::EndpointApi(error) => Some(error),
             Self::Trust(_)
             | Self::ServerName(_)
             | Self::InvalidRequestUri(_)

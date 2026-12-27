@@ -13,20 +13,21 @@ use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
     AccountIdentity, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    EnrollmentError, ManagementApiError, ManagementClient, ManagementClientConfig,
-    ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
-    StoredSession, validate_session_id,
+    EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError, ManagedEndpoint,
+    ManagementApiError, ManagementClient, ManagementClientConfig, ManagementClientError,
+    ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore, StoredSession,
+    validate_endpoint_id, validate_expected_version, validate_installation_name,
+    validate_session_id,
 };
 #[cfg(unix)]
-use runewarp::cloud::{
-    EnrollmentOwner, InstallationBinding, InstallationStore, validate_installation_name,
-};
+use runewarp::cloud::{EnrollmentOwner, InstallationBinding, InstallationStore};
 use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
 use serde::Serialize;
 
 use super::CommandResult;
 use crate::cli::{
-    CloudAccountSubcommand, CloudArgs, CloudEnrollArgs, CloudJsonArgs, CloudLoginArgs,
+    CloudAccountSubcommand, CloudArgs, CloudEndpointRenameArgs, CloudEndpointRetireArgs,
+    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudJsonArgs, CloudLoginArgs,
     CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
 };
 
@@ -41,6 +42,20 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
         CloudSubcommand::Account(account) => match account.command {
             CloudAccountSubcommand::Show(opts) => {
                 run_account_show(origin, explicit_cloud, opts).await
+            }
+        },
+        CloudSubcommand::Endpoint(endpoint) => match endpoint.command {
+            CloudEndpointSubcommand::List(opts) => {
+                run_endpoint_list(origin, explicit_cloud, opts).await
+            }
+            CloudEndpointSubcommand::Show(opts) => {
+                run_endpoint_show(origin, explicit_cloud, opts).await
+            }
+            CloudEndpointSubcommand::Rename(opts) => {
+                run_endpoint_rename(origin, explicit_cloud, opts).await
+            }
+            CloudEndpointSubcommand::Retire(opts) => {
+                run_endpoint_retire(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Session(session) => match session.command {
@@ -664,6 +679,18 @@ struct SessionListJson {
     sessions: Vec<ManagementSession>,
 }
 
+#[derive(Serialize)]
+struct EndpointListJson {
+    origin: String,
+    endpoints: Vec<ManagedEndpoint>,
+}
+
+#[derive(Serialize)]
+struct EndpointShowJson {
+    origin: String,
+    endpoint: ManagedEndpoint,
+}
+
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
     let secret = session.access_token.expose_secret();
     session
@@ -966,6 +993,545 @@ fn format_revoke_retry_command(
     } else {
         format!("{base} {id}")
     }
+}
+
+fn format_endpoint_id_arg(id: &str) -> String {
+    if id.starts_with('-') {
+        format!("-- {id}")
+    } else {
+        id.to_owned()
+    }
+}
+
+fn format_rename_retry_command(
+    id: &str,
+    name: &str,
+    expected_version: u64,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let base = format_cloud_command("runewarp cloud endpoint rename", origin, explicit_cloud);
+    let quoted_name = if name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        name.to_owned()
+    } else {
+        format!("'{}'", name.replace('\'', "'\\''"))
+    };
+    if id.starts_with('-') || name.starts_with('-') {
+        format!("{base} --expected-version {expected_version} -- {id} {quoted_name}")
+    } else {
+        format!("{base} --expected-version {expected_version} {id} {quoted_name}")
+    }
+}
+
+fn format_endpoint_lifecycle_label(endpoint: &ManagedEndpoint) -> &'static str {
+    match (endpoint.lifecycle, endpoint.enforcement) {
+        (EndpointLifecycle::Active, _) => "active",
+        (EndpointLifecycle::Retired, Some(EndpointEnforcement::Pending)) => {
+            "retired (enforcement pending)"
+        }
+        (EndpointLifecycle::Retired, Some(EndpointEnforcement::Enforced)) => "retired (enforced)",
+        (EndpointLifecycle::Retired, None) => "retired",
+    }
+}
+
+fn write_endpoint_detail_human(
+    stdout: &mut impl Write,
+    origin: &str,
+    endpoint: &ManagedEndpoint,
+) -> io::Result<()> {
+    writeln!(stdout, "Origin:                 {origin}")?;
+    writeln!(stdout, "Endpoint ID:            {}", endpoint.id)?;
+    writeln!(stdout, "Name:                   {}", endpoint.name)?;
+    writeln!(stdout, "Version:                {}", endpoint.version)?;
+    writeln!(
+        stdout,
+        "Lifecycle:              {}",
+        endpoint.lifecycle.as_str()
+    )?;
+    if let Some(enforcement) = endpoint.enforcement {
+        match enforcement {
+            EndpointEnforcement::Pending => writeln!(
+                stdout,
+                "Enforcement:            pending (server is applying retirement to live sessions)"
+            )?,
+            EndpointEnforcement::Enforced => {
+                writeln!(stdout, "Enforcement:            enforced")?;
+            }
+        }
+    }
+    writeln!(
+        stdout,
+        "Comparison fingerprint: {}",
+        endpoint.comparison_fingerprint
+    )?;
+    writeln!(
+        stdout,
+        "Endpoint identity:      {}",
+        endpoint.endpoint_identity
+    )?;
+    writeln!(
+        stdout,
+        "Connection:             {}",
+        endpoint.connection.state.display_label()
+    )?;
+    if let Some(detail) = &endpoint.connection.detail {
+        writeln!(stdout, "Connection detail:      {detail}")?;
+    }
+    if let Some(last_seen) = &endpoint.connection.last_seen_at {
+        writeln!(stdout, "Last seen:              {last_seen}")?;
+    }
+    let services_text = if endpoint.last_known_inventory.services.is_empty() {
+        "(none)".to_owned()
+    } else {
+        endpoint.last_known_inventory.services.join(", ")
+    };
+    writeln!(stdout, "Last-known inventory:   {services_text}")?;
+    writeln!(
+        stdout,
+        "Inventory freshness:    {}",
+        endpoint.last_known_inventory.freshness.as_str()
+    )?;
+    if let Some(reported_at) = &endpoint.last_known_inventory.reported_at {
+        writeln!(stdout, "Inventory reported:     {reported_at}")?;
+    }
+    if let Some(enrolled_at) = &endpoint.enrolled_at {
+        writeln!(stdout, "Enrolled at:            {enrolled_at}")?;
+    }
+    if let Some(retired_at) = &endpoint.retired_at {
+        writeln!(stdout, "Retired at:             {retired_at}")?;
+    }
+    if let Some(local_peer) = &endpoint.local_peer {
+        writeln!(
+            stdout,
+            "Local Peer entry (copy manually into config.toml; Runewarp never edits local pins):"
+        )?;
+        for line in local_peer.toml.lines() {
+            writeln!(stdout, "  {line}")?;
+        }
+        writeln!(stdout, "  CLI flag: {}", local_peer.flag)?;
+    }
+    Ok(())
+}
+
+fn map_endpoint_client_error(
+    error: ManagementClientError,
+    action: &str,
+    retry_cmd: &str,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> Box<dyn std::error::Error> {
+    let login_hint = format_login_hint(origin, explicit_cloud);
+    match error {
+        ManagementClientError::EndpointApi(EndpointApiError::RecentVerificationRequired) => {
+            format!(
+                "{action} requires recent verification (expired proof); run `{login_hint}` and then explicitly retry `{retry_cmd}`"
+            )
+            .into()
+        }
+        ManagementClientError::EndpointApi(EndpointApiError::Unauthorized { status }) => format!(
+            "management session for {} is unauthorized or revoked (HTTP {status}); run `{login_hint}` to sign in again",
+            origin.authority()
+        )
+        .into(),
+        other => other.into(),
+    }
+}
+
+async fn run_endpoint_list(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    opts: CloudJsonArgs,
+) -> CommandResult {
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_cloud_command("runewarp cloud endpoint list", &origin, explicit_cloud);
+    let endpoints = client
+        .list_endpoints(&origin, &session.access_token)
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                "listing Endpoints",
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if opts.json {
+        write_json_stdout(&EndpointListJson {
+            origin: session.origin,
+            endpoints,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    if endpoints.is_empty() {
+        writeln!(stdout, "No enrolled Endpoints for {}.", session.origin)?;
+        return Ok(());
+    }
+
+    writeln!(
+        stdout,
+        "ID  NAME  VER  LIFECYCLE  CONNECTION  LAST_KNOWN_INVENTORY  FRESHNESS  FINGERPRINT"
+    )?;
+    for ep in &endpoints {
+        let services = if ep.last_known_inventory.services.is_empty() {
+            "-".to_owned()
+        } else {
+            ep.last_known_inventory.services.join(",")
+        };
+        writeln!(
+            stdout,
+            "{}  {}  {}  {}  {}  {services}  {}  {}",
+            ep.id,
+            ep.name,
+            ep.version,
+            format_endpoint_lifecycle_label(ep),
+            ep.connection.state.display_label(),
+            ep.last_known_inventory.freshness.as_str(),
+            ep.comparison_fingerprint
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_endpoint_show(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudEndpointShowArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.id)?;
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format!(
+        "{} {}",
+        format_cloud_command("runewarp cloud endpoint show", &origin, explicit_cloud),
+        format_endpoint_id_arg(&args.id)
+    );
+    let endpoint = client
+        .get_endpoint(&origin, &session.access_token, &args.id)
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                &format!("inspecting Endpoint `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&EndpointShowJson {
+            origin: session.origin,
+            endpoint,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    write_endpoint_detail_human(&mut stdout, &session.origin, &endpoint)?;
+    Ok(())
+}
+
+async fn run_endpoint_rename(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudEndpointRenameArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.id)?;
+    let valid_name =
+        validate_installation_name(&args.name).map_err(|_| EndpointApiError::InvalidName)?;
+    validate_expected_version(args.expected_version)?;
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_rename_retry_command(
+        &args.id,
+        &valid_name,
+        args.expected_version,
+        &origin,
+        explicit_cloud,
+    );
+    let endpoint = client
+        .rename_endpoint(
+            &origin,
+            &session.access_token,
+            &args.id,
+            &valid_name,
+            args.expected_version,
+        )
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                &format!("renaming Endpoint `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&EndpointShowJson {
+            origin: session.origin,
+            endpoint,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "Renamed Endpoint {} to {} (version {}).",
+        endpoint.id, endpoint.name, endpoint.version
+    )?;
+    writeln!(stdout, "Endpoint identity: {}", endpoint.endpoint_identity)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_endpoint_retire(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudEndpointRetireArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.id)?;
+    if let Some(expected_version) = args.expected_version {
+        validate_expected_version(expected_version)?;
+    }
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin()?;
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = match args.expected_version {
+        Some(ver) => format!(
+            "{} --expected-version {ver} {}",
+            format_cloud_command("runewarp cloud endpoint retire", &origin, explicit_cloud),
+            format_endpoint_id_arg(&args.id)
+        ),
+        None => format!(
+            "{} {}",
+            format_cloud_command("runewarp cloud endpoint retire", &origin, explicit_cloud),
+            format_endpoint_id_arg(&args.id)
+        ),
+    };
+
+    let fetched = client
+        .get_endpoint(&origin, &session.access_token, &args.id)
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                &format!("retiring Endpoint `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if fetched.lifecycle == EndpointLifecycle::Retired {
+        return Err(EndpointApiError::AlreadyRetired.into());
+    }
+    if let Some(expected_version) = args.expected_version
+        && fetched.version != expected_version
+    {
+        return Err(EndpointApiError::VersionConflict.into());
+    }
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to permanently retire this enrolled Endpoint:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(prompt_block, "  Endpoint ID:            {}", fetched.id);
+        let _ = writeln!(prompt_block, "  Current name:           {}", fetched.name);
+        let _ = writeln!(
+            prompt_block,
+            "  Version:                {}",
+            fetched.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Comparison fingerprint: {}",
+            fetched.comparison_fingerprint
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Endpoint identity:      {}",
+            fetched.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "Retirement is permanent and never rotates keys or modifies local config or Peer pins."
+        );
+    }
+    write_prompt(args.json, &prompt_block)?;
+
+    reject_pre_supplied_confirmation()?;
+
+    write_prompt(
+        args.json,
+        &format!(
+            "Type the exact current name ({}) to confirm retirement: ",
+            fetched.name
+        ),
+    )?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let typed = match read_terminal_line(None, &mut cancel).await? {
+        TerminalLineOutcome::Line(line) => line,
+        TerminalLineOutcome::Eof => {
+            return Err("retirement cancelled: terminal input closed".into());
+        }
+    };
+    if typed != fetched.name {
+        return Err(
+            "retirement cancelled: typed name did not match the Endpoint's exact current name"
+                .into(),
+        );
+    }
+
+    // Recheck immutable ID, version, name, and identity before committing retirement.
+    let rechecked = client
+        .get_endpoint(&origin, &session.access_token, &fetched.id)
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                &format!("retiring Endpoint `{}`", fetched.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if rechecked.lifecycle == EndpointLifecycle::Retired {
+        return Err(EndpointApiError::AlreadyRetired.into());
+    }
+    if rechecked.id != fetched.id
+        || rechecked.version != fetched.version
+        || rechecked.name != fetched.name
+        || rechecked.endpoint_identity != fetched.endpoint_identity
+    {
+        return Err(
+            "retirement aborted: Endpoint changed while confirming (ID, version, name, or identity no longer matches); inspect the Endpoint again before retrying"
+                .into(),
+        );
+    }
+
+    let retired = client
+        .retire_endpoint(
+            &origin,
+            &session.access_token,
+            &rechecked.id,
+            rechecked.version,
+            &rechecked.name,
+            &rechecked.endpoint_identity,
+        )
+        .await
+        .map_err(|error| {
+            map_endpoint_client_error(
+                error,
+                &format!("retiring Endpoint `{}`", rechecked.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&EndpointShowJson {
+            origin: session.origin,
+            endpoint: retired,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout)?;
+    writeln!(
+        stdout,
+        "Retired Endpoint {} ({}, version {}).",
+        retired.id, retired.name, retired.version
+    )?;
+    writeln!(stdout, "Endpoint identity: {}", retired.endpoint_identity)?;
+    match retired.enforcement {
+        Some(EndpointEnforcement::Pending) => writeln!(
+            stdout,
+            "Enforcement: pending (live tunnel disconnection and grant revocation are applied by the server)."
+        )?,
+        Some(EndpointEnforcement::Enforced) => {
+            writeln!(stdout, "Enforcement: enforced.")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_endpoint_retire(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudEndpointRetireArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.id)?;
+    if let Some(expected_version) = args.expected_version {
+        validate_expected_version(expected_version)?;
+    }
+    Err(EnrollmentError::InteractiveTerminalRequired.into())
 }
 
 async fn run_session_revoke(

@@ -4,6 +4,7 @@
 mod api;
 mod client;
 mod device;
+mod endpoints;
 mod enrollment;
 mod installation;
 mod metadata;
@@ -17,6 +18,14 @@ pub use api::{
     classify_auth_error, parse_account_response, parse_account_response_checked,
     parse_sessions_response, parse_sessions_response_checked, sanitize_display_text,
     validate_session_id,
+};
+pub use endpoints::{
+    ENDPOINTS_PATH, EndpointApiError, EndpointConnectionState, EndpointConnectionStatus,
+    EndpointEnforcement, EndpointInventory, EndpointLifecycle, InventoryFreshness, LocalPeerEntry,
+    MAX_ENDPOINT_ID_LEN, ManagedEndpoint, build_local_peer_entry, classify_endpoint_error,
+    parse_endpoint_response_checked, parse_endpoints_list_response_checked,
+    parse_retire_endpoint_response_checked, suggest_local_peer_name, validate_endpoint_id,
+    validate_expected_version,
 };
 
 pub use client::{

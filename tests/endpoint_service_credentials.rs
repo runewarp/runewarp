@@ -397,10 +397,16 @@ impl TestControlServer {
 }
 
 fn spawn_stderr_collector(child: &mut Child) -> Arc<Mutex<String>> {
+    spawn_stderr_collector_with_handle(child).0
+}
+
+fn spawn_stderr_collector_with_handle(
+    child: &mut Child,
+) -> (Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
     let mut stderr = child.stderr.take().expect("piped stderr");
     let buf = Arc::new(Mutex::new(String::new()));
     let buf_clone = Arc::clone(&buf);
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
         loop {
             match stderr.read(&mut chunk) {
@@ -414,7 +420,7 @@ fn spawn_stderr_collector(child: &mut Child) -> Arc<Mutex<String>> {
             }
         }
     });
-    buf
+    (buf, handle)
 }
 
 async fn wait_for_log(logs: &Arc<Mutex<String>>, needle: &str, timeout: Duration) -> bool {
@@ -1027,8 +1033,8 @@ async fn enrolled_service_credentials_support_concurrent_callers_and_independent
     };
     let mut caller_a = spawn_caller()?;
     let mut caller_b = spawn_caller()?;
-    let caller_a_logs = spawn_stderr_collector(&mut caller_a);
-    let caller_b_logs = spawn_stderr_collector(&mut caller_b);
+    let (caller_a_logs, caller_a_reader) = spawn_stderr_collector_with_handle(&mut caller_a);
+    let (caller_b_logs, caller_b_reader) = spawn_stderr_collector_with_handle(&mut caller_b);
 
     let overlap_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < overlap_deadline {
@@ -1050,15 +1056,30 @@ async fn enrolled_service_credentials_support_concurrent_callers_and_independent
 
     control.release_held_callers();
 
-    let wait_caller = |mut child: Child| async move {
-        let wait_task = tokio::task::spawn_blocking(move || child.wait());
-        tokio::time::timeout(Duration::from_secs(10), wait_task)
+    let wait_caller = |mut child: Child, reader: std::thread::JoinHandle<()>| async move {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("caller try_wait succeeded") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+                panic!("caller did not exit within bounded timeout");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        tokio::task::spawn_blocking(move || reader.join())
             .await
-            .expect("caller exited within bounded timeout")
-            .expect("wait task joined")
-            .expect("caller wait succeeded")
+            .expect("stderr collector join task succeeded")
+            .expect("stderr collector thread did not panic");
+        status
     };
-    let (status_a, status_b) = tokio::join!(wait_caller(caller_a), wait_caller(caller_b));
+    let (status_a, status_b) = tokio::join!(
+        wait_caller(caller_a, caller_a_reader),
+        wait_caller(caller_b, caller_b_reader)
+    );
     assert!(
         !status_a.success(),
         "caller A should exit nonzero for unresolved peer"

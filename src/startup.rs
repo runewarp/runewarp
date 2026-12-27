@@ -505,8 +505,12 @@ impl EndpointInstancePrep {
         } = load_termination_tls_configs(config)
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
+        let expected_identity = config
+            .control
+            .as_ref()
+            .and_then(|control| control.expected_identity.as_ref());
         let (chain, key, process_identity) =
-            load_endpoint_identity_material_with_expected(&config.identity_key, None)?;
+            load_endpoint_identity_material_with_expected(&config.identity_key, expected_identity)?;
         let credentials = crate::endpoint::peer::Credentials { chain, key };
         let metrics = crate::metrics::EndpointMetrics::new(
             config.admission == crate::EndpointAdmission::Managed,
@@ -675,13 +679,7 @@ impl ServiceTlsSources {
     }
 }
 
-pub(crate) fn load_endpoint_quic_client_config(
-    config: &EndpointConfig,
-) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
-    load_endpoint_quic_client_config_for_identity(config, None)
-}
-
-fn load_endpoint_quic_client_config_for_identity(
+pub(crate) fn load_endpoint_quic_client_config_for_identity(
     config: &EndpointConfig,
     expected_identity: Option<&EndpointIdentity>,
 ) -> Result<(quinn::ClientConfig, usize), EndpointStartupError> {
@@ -1314,7 +1312,8 @@ fn load_root_store(
     })
 }
 
-pub(crate) fn load_endpoint_identity_material(
+#[cfg(test)]
+fn load_endpoint_identity_material(
     identity_key: &std::path::Path,
 ) -> Result<
     (
@@ -1328,7 +1327,7 @@ pub(crate) fn load_endpoint_identity_material(
     Ok((cert_chain, private_key))
 }
 
-fn load_endpoint_identity_material_with_expected(
+pub(crate) fn load_endpoint_identity_material_with_expected(
     identity_key: &std::path::Path,
     expected_identity: Option<&EndpointIdentity>,
 ) -> Result<
@@ -2724,6 +2723,7 @@ mod tests {
             control: Some(ControlConfig {
                 address: ControlAddress::parse("control.example.test").unwrap(),
                 trust: ControlTrust::System,
+                expected_identity: None,
             }),
             admission: crate::EndpointAdmission::Managed,
             overrides: Default::default(),

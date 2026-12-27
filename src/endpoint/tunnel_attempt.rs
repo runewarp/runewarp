@@ -1473,6 +1473,7 @@ backend = "tcp://127.0.0.1:443"
         settings.control = Some(crate::ControlConfig {
             address: crate::ControlAddress::parse("control.example.test").unwrap(),
             trust: crate::ControlTrust::System,
+            expected_identity: None,
         });
         fixture.settings = Arc::new(settings);
         fixture.instance = EndpointInstancePrep::prepare(&fixture.settings)

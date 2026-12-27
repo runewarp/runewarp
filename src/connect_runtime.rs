@@ -25,8 +25,8 @@ use crate::endpoint::dial::{
 use crate::endpoint::peer::{Credentials, LinkTransport, PeerAuthenticator, PeerTiming};
 use crate::endpoint::peer::{FlowError, SharedEndpoint};
 use crate::startup::{
-    classify_endpoint_connect_error, load_endpoint_identity_material,
-    load_endpoint_quic_client_config,
+    classify_endpoint_connect_error, load_endpoint_identity_material_with_expected,
+    load_endpoint_quic_client_config_for_identity,
 };
 use crate::tunnel::{Availability, EndpointTunnel, LinkRefusal};
 use crate::{
@@ -97,12 +97,15 @@ pub async fn run_connect(
 ) -> Result<(), ConnectError> {
     let startup = |error: Box<dyn Error + Send + Sync>| ConnectError::Startup(error);
     let (one_shot, role) = OneShot::configured(config).ok_or(ConnectError::NoTarget)?;
-    let startup_identity = crate::IdentityKey::read(&config.identity_key)
-        .map_err(|e| startup(e.into()))?
-        .endpoint_identity();
-    let (quic, _) = load_endpoint_quic_client_config(config).map_err(|e| startup(e.into()))?;
-    let (chain, key) =
-        load_endpoint_identity_material(&config.identity_key).map_err(|e| startup(e.into()))?;
+    let expected_identity = config
+        .control
+        .as_ref()
+        .and_then(|control| control.expected_identity.as_ref());
+    let (chain, key, startup_identity) =
+        load_endpoint_identity_material_with_expected(&config.identity_key, expected_identity)
+            .map_err(|e| startup(e.into()))?;
+    let (quic, _) = load_endpoint_quic_client_config_for_identity(config, Some(&startup_identity))
+        .map_err(|e| startup(e.into()))?;
     let endpoint = SharedEndpoint::new(Credentials { chain, key }, LinkTransport::default())
         .map_err(|e| startup(e.into()))?;
     let caller = PeerAuthenticator::caller(endpoint, PeerTiming::default(), Arc::default());

@@ -27,7 +27,7 @@ use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
 use super::client::MAX_MANAGEMENT_RESPONSE_BYTES;
-use super::enrollment::{MAX_ENROLLMENT_ID_LEN, VerifiedEnrollmentResult};
+use super::enrollment::{VerifiedEnrollmentResult, is_clean_id};
 use super::origin::ManagementOrigin;
 use super::protected_fs::{ProtectedFsError, read_bounded};
 #[cfg(not(unix))]
@@ -481,21 +481,13 @@ fn validate_binding(
             reason: "Control address does not match paired management origin",
         });
     }
-    if !is_valid_installation_id(&binding.installation_id) {
+    if !is_clean_id(&binding.installation_id) {
         return Err(InstallationStoreError::InvalidBinding {
             path: path.to_path_buf(),
             reason: "invalid installation_id",
         });
     }
     Ok(())
-}
-
-fn is_valid_installation_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_ENROLLMENT_ID_LEN
-        && value
-            .bytes()
-            .all(|b| b.is_ascii() && !b.is_ascii_whitespace() && !b.is_ascii_control())
 }
 
 /// Errors returned by [`InstallationStore`].
@@ -960,6 +952,57 @@ mod tests {
         assert!(matches!(
             store.load().unwrap_err(),
             InstallationStoreError::InvalidBinding { .. }
+        ));
+    }
+
+    #[test]
+    fn accepts_clean_unicode_installation_id_matching_enrollment_validator() {
+        let dir = tempdir().unwrap();
+        let store = InstallationStore::new(dir.path().join("installation"));
+        let key = generate_endpoint_identity().unwrap();
+        let binding = InstallationBinding::from_verified(&sample_verified(
+            "cloud.example.test",
+            "inst_é_α",
+            &key.endpoint_identity,
+        ))
+        .unwrap();
+
+        store.save_if_unchanged(None, &binding).unwrap();
+        assert_eq!(store.load().unwrap(), Some(binding));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_runewarp_parent_directory_on_load_and_save() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real_parent = dir.path().join("real-runewarp");
+        fs::create_dir(&real_parent).unwrap();
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let real_inst = real_parent.join("installation");
+        fs::create_dir(&real_inst).unwrap();
+        fs::set_permissions(&real_inst, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link_parent = dir.path().join("runewarp");
+        symlink(&real_parent, &link_parent).unwrap();
+
+        let store = InstallationStore::new(link_parent.join("installation"));
+        let key = generate_endpoint_identity().unwrap();
+        let binding = InstallationBinding::from_verified(&sample_verified(
+            "cloud.example.test",
+            "inst_parent_link",
+            &key.endpoint_identity,
+        ))
+        .unwrap();
+
+        assert!(matches!(
+            store.load().unwrap_err(),
+            InstallationStoreError::SymlinkNotAllowed { .. }
+        ));
+        assert!(matches!(
+            store.save_if_unchanged(None, &binding).unwrap_err(),
+            InstallationStoreError::SymlinkNotAllowed { .. }
         ));
     }
 }

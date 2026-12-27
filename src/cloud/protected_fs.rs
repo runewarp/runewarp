@@ -190,9 +190,43 @@ pub(super) fn open_existing_protected_directory_unix(
 ) -> Result<Option<File>, ProtectedFsError> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
 
-    match openat(
+    let (parent, child_name) = match (
+        dir.parent().filter(|p| !p.as_os_str().is_empty()),
+        dir.file_name(),
+    ) {
+        (Some(parent), Some(child)) => (parent, child),
+        _ => {
+            return match openat(
+                CWD,
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let file = File::from(fd);
+                    verify_dir_fd_permissions(dir, &file)?;
+                    Ok(Some(file))
+                }
+                Err(errno) if errno == rustix::io::Errno::NOENT => Ok(None),
+                Err(errno) => Err(classify_dir_open_error(dir, errno)),
+            };
+        }
+    };
+
+    let parent_fd = match openat(
         CWD,
-        dir,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(errno) if errno == rustix::io::Errno::NOENT => return Ok(None),
+        Err(errno) => return Err(classify_dir_open_error(parent, errno)),
+    };
+
+    match openat(
+        &parent_fd,
+        child_name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -210,36 +244,98 @@ pub(super) fn open_existing_protected_directory_unix(
 pub(super) fn ensure_and_open_protected_directory_unix(
     dir: &Path,
 ) -> Result<File, ProtectedFsError> {
-    use rustix::fs::{CWD, Mode, OFlags, fchmod, openat};
-    use std::os::unix::fs::DirBuilderExt;
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, mkdirat, openat};
 
     if let Some(existing) = open_existing_protected_directory_unix(dir)? {
         return Ok(existing);
     }
 
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| ProtectedFsError::Io {
-            path: parent.to_path_buf(),
+    let (parent, child_name) = match (
+        dir.parent().filter(|p| !p.as_os_str().is_empty()),
+        dir.file_name(),
+    ) {
+        (Some(parent), Some(child)) => (parent, child),
+        _ => {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = DirBuilder::new();
+            builder.mode(PRIVATE_DIRECTORY_MODE);
+            let created_by_us = match builder.create(dir) {
+                Ok(()) => true,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+                Err(source) => {
+                    return Err(ProtectedFsError::Io {
+                        path: dir.to_path_buf(),
+                        source,
+                    });
+                }
+            };
+            let fd = openat(
+                CWD,
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| classify_dir_open_error(dir, errno))?;
+            if created_by_us {
+                fchmod(&fd, Mode::from_raw_mode(PRIVATE_DIRECTORY_MODE as _)).map_err(|errno| {
+                    ProtectedFsError::Io {
+                        path: dir.to_path_buf(),
+                        source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                    }
+                })?;
+            }
+            let file = File::from(fd);
+            verify_dir_fd_permissions(dir, &file)?;
+            return Ok(file);
+        }
+    };
+
+    if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(grandparent).map_err(|source| ProtectedFsError::Io {
+            path: grandparent.to_path_buf(),
             source,
         })?;
     }
 
-    let mut builder = DirBuilder::new();
-    builder.mode(PRIVATE_DIRECTORY_MODE);
-    let created_by_us = match builder.create(dir) {
-        Ok(()) => true,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+    match DirBuilder::new().create(parent) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(source) => {
             return Err(ProtectedFsError::Io {
-                path: dir.to_path_buf(),
+                path: parent.to_path_buf(),
                 source,
+            });
+        }
+    }
+
+    // Open the application-owned parent directory with O_NOFOLLOW so a symlink at
+    // `$XDG_STATE_HOME/runewarp` cannot redirect protected reads or writes.
+    let parent_fd = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| classify_dir_open_error(parent, errno))?;
+
+    let created_by_us = match mkdirat(
+        &parent_fd,
+        child_name,
+        Mode::from_raw_mode(PRIVATE_DIRECTORY_MODE as _),
+    ) {
+        Ok(()) => true,
+        Err(errno) if errno == rustix::io::Errno::EXIST => false,
+        Err(errno) => {
+            return Err(ProtectedFsError::Io {
+                path: dir.to_path_buf(),
+                source: io::Error::from_raw_os_error(errno.raw_os_error()),
             });
         }
     };
 
     let fd = openat(
-        CWD,
-        dir,
+        &parent_fd,
+        child_name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )

@@ -418,15 +418,19 @@ fn validate_opaque_token(value: &str, min_len: usize, max_len: usize) -> Option<
     Some(value.to_owned())
 }
 
+pub(super) fn is_clean_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ENROLLMENT_ID_LEN
+        && value.trim() == value
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_control(ch) || ch.is_whitespace())
+}
+
 fn require_clean_id(value: Option<String>) -> Option<String> {
     let raw = value?;
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_ENROLLMENT_ID_LEN
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || is_bidi_control(ch) || ch.is_whitespace())
-    {
+    if !is_clean_id(trimmed) {
         return None;
     }
     Some(trimmed.to_owned())

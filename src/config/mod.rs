@@ -66,6 +66,8 @@ pub(crate) enum ConfigErrorDetail {
 pub struct ControlConfig {
     pub address: ControlAddress,
     pub trust: ControlTrust,
+    /// Pinned Endpoint identity required when Control comes from a persisted installation binding.
+    pub expected_identity: Option<EndpointIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -804,7 +806,11 @@ fn validate_prepared_relay_config(
         let address = control
             .and_then(|address| validate_control_address_field("control", address, &mut messages));
         match (address, validated_trust) {
-            (Some(address), Some(trust)) => Some(ControlConfig { address, trust }),
+            (Some(address), Some(trust)) => Some(ControlConfig {
+                address,
+                trust,
+                expected_identity: None,
+            }),
             _ => None,
         }
     } else {
@@ -1069,10 +1075,14 @@ pub(crate) fn validate_prepared_endpoint_config(
     let control_config = if managed {
         let address = control
             .and_then(|address| validate_control_address_field("control", address, &mut messages));
+        let expected_identity = installation_binding
+            .as_ref()
+            .map(|binding| binding.endpoint_identity.clone());
         match (address, relay_trust.clone()) {
             (Some(address), Some(trust)) => Some(ControlConfig {
                 address,
                 trust: trust.into(),
+                expected_identity,
             }),
             _ => None,
         }

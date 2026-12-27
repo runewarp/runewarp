@@ -556,6 +556,11 @@ mod cli_enroll_fixture_tests {
         fn port(&self) -> u16 {
             self.addr.port()
         }
+
+        async fn stop(mut self) {
+            self.task.abort();
+            let _ = (&mut self.task).await;
+        }
     }
 
     fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
@@ -4090,9 +4095,9 @@ mod cli_enroll_fixture_tests {
             "logout must remove human session file"
         );
 
-        // Stop the management server completely and bind a pure mTLS Control server on the exact
-        // recorded port: zero discovery endpoints exist on this server.
-        drop(server);
+        // Stop the management server and await listener release before binding a pure mTLS Control
+        // server on the exact recorded port: zero discovery endpoints exist on this server.
+        server.stop().await;
         let control_server =
             DisposableControlServer::start_on_port(control_host, recorded_port).await?;
         let control_ca_path = tempdir.path().join("control-ca.pem");
@@ -4229,27 +4234,149 @@ mod cli_enroll_fixture_tests {
         std::fs::write(&default_key_path, &backup_key)?;
         std::fs::set_permissions(&default_key_path, std::fs::Permissions::from_mode(0o600))?;
 
-        // 6. Independent Static (`--relays`) still resolves with another key even while
-        //    `binding.json` exists on disk.
-        let static_cfg_path = tempdir.path().join("static.toml");
-        std::fs::write(
-            &static_cfg_path,
-            format!(
-                "relays = [\"relay.static.invalid\"]\nidentity-key = \"{}\"\n",
-                other_key_path.display()
-            ),
-        )?;
-        let static_env = runewarp::ConfigEnvironment::default();
-        let static_source = runewarp::EndpointConfigSource::from_cli(
-            Some(static_cfg_path),
-            runewarp::EndpointRuntimeArgs {
-                environment: static_env,
-                ..Default::default()
-            },
-        )?;
-        let static_resolved = static_source.resolve()?;
-        assert!(static_resolved.control.is_none());
-        assert_eq!(static_resolved.relay_addresses.len(), 1);
+        // 6. Independent Static (`--relays`) and independent Control (`--control`) still work
+        //    through real CLI subprocesses even while `binding.json` exists in `XDG_STATE_HOME`
+        //    for a different key.
+        let ind_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let ind_port = ind_listener.local_addr()?.port();
+        drop(ind_listener);
+        let ind_control_host = "control.selfhosted.test";
+        let ind_control =
+            DisposableControlServer::start_on_port(ind_control_host, ind_port).await?;
+        let ind_ca_path = tempdir.path().join("ind-control-ca.pem");
+        std::fs::write(&ind_ca_path, &ind_control.ca_pem)?;
+
+        let mut ind_child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .env("RUNEWARP_TEST_CONTROL_CONNECT_IP", "127.0.0.1")
+            .args([
+                "run",
+                "--control",
+                &format!("{ind_control_host}:{ind_port}"),
+                "--ca-file",
+                ind_ca_path.to_str().unwrap(),
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ind_control.obs.lock().unwrap().state_puts >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "independent `--control` CLI subprocess must bypass enrolled binding and connect with other key"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let ind_pid = Pid::from_raw(ind_child.id() as i32).expect("valid child pid");
+        let _ = kill_process(ind_pid, Signal::TERM);
+        let _ = ind_child.wait()?;
+        {
+            let obs = ind_control.obs.lock().unwrap();
+            assert!(
+                obs.identities_seen.iter().any(|id| {
+                    id == &IdentityKey::read(&other_key_path)
+                        .unwrap()
+                        .endpoint_identity()
+                        .to_string()
+                }),
+                "independent Control must authenticate with the explicitly selected key"
+            );
+        }
+        ind_control.stop().await;
+
+        // Explicit Static (`--relays`) CLI subprocess with the enrolled XDG_STATE_HOME and
+        // `other_key_path` must start in Static mode (refusing nothing about `binding.json`).
+        let mut static_child = StdCommand::new(assert_cmd::cargo::cargo_bin!("runewarp"))
+            .env("HOME", tempdir.path())
+            .env("XDG_CONFIG_HOME", tempdir.path().join("xdg-config"))
+            .env("XDG_DATA_HOME", tempdir.path().join("xdg-data"))
+            .env("XDG_STATE_HOME", tempdir.path().join("xdg-state"))
+            .args([
+                "run",
+                "--relays",
+                "127.0.0.1.invalid:443",
+                "--identity-key",
+                other_key_path.to_str().unwrap(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            static_child.try_wait()?.is_none(),
+            "explicit Static `runewarp run --relays` must stay running instead of failing on enrolled binding"
+        );
+        let static_pid = Pid::from_raw(static_child.id() as i32).expect("valid child pid");
+        let _ = kill_process(static_pid, Signal::TERM);
+        let static_out = static_child.wait_with_output()?;
+        let static_stderr = String::from_utf8_lossy(&static_out.stderr);
+        assert!(
+            !static_stderr.contains("installation binding"),
+            "Static mode must not consult or fail on installation binding: {static_stderr}"
+        );
+
+        // 7. Runtime startup rejects a key replaced AFTER config resolution (TOCTOU guard) on
+        //    both `EndpointRuntime::prepare` (hosting) and `run_connect` (caller).
+        let mut resolved_for_run = runewarp::EndpointConfigSource::from_cli(
+            None,
+            runewarp::EndpointRuntimeArgs::default()
+                .flag("control", format!("{control_host}:{recorded_port}"))
+                .flag("ca-file", control_ca_path.to_str().unwrap())
+                .flag("identity-key", default_key_path.to_str().unwrap()),
+        )?
+        .resolve()?;
+        resolved_for_run
+            .control
+            .as_mut()
+            .expect("control present")
+            .expected_identity = Some(enrolled_identity.clone());
+        let mut resolved_for_connect = runewarp::EndpointConfigSource::from_cli(
+            None,
+            runewarp::EndpointRuntimeArgs::connect("peer/ssh")
+                .flag("control", format!("{control_host}:{recorded_port}"))
+                .flag("ca-file", control_ca_path.to_str().unwrap())
+                .flag("identity-key", default_key_path.to_str().unwrap()),
+        )?
+        .resolve()?;
+        resolved_for_connect
+            .control
+            .as_mut()
+            .expect("control present")
+            .expected_identity = Some(enrolled_identity.clone());
+
+        // Swap the key file on disk AFTER config resolution.
+        std::fs::copy(&other_key_path, &default_key_path)?;
+        let run_err = runewarp::EndpointRuntime::prepare(
+            &resolved_for_run,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .err()
+        .expect("EndpointRuntime::prepare must reject key swapped after config resolution");
+        assert!(
+            run_err.to_string().contains("identity fingerprint changed"),
+            "unexpected prepare error: {run_err}"
+        );
+        let connect_err =
+            runewarp::run_connect(&resolved_for_connect, std::future::pending::<()>())
+                .await
+                .expect_err("run_connect must reject key swapped after config resolution");
+        assert!(
+            connect_err
+                .to_string()
+                .contains("identity fingerprint changed"),
+            "unexpected connect error: {connect_err}"
+        );
+        std::fs::write(&default_key_path, &backup_key)?;
+        std::fs::set_permissions(&default_key_path, std::fs::Permissions::from_mode(0o600))?;
 
         control_server.stop().await;
         Ok(())
@@ -4378,35 +4505,83 @@ mod cli_enroll_fixture_tests {
         assert!(!run_without_meta.status.success());
         assert!(!binding_path.exists());
 
-        // 4. Recovery refusal cases: different owner, retired identity, different key in finalize.
-        for (reply, expected_err) in [
-            (ScriptedFinalizeReply::OwnerMismatchError, "owner"),
-            (ScriptedFinalizeReply::IdentityRetiredError, "retired"),
+        // 4. Recovery refusal cases against the SAME stateful server (same port, same origin,
+        //    retaining the original installation ID `inst_test_01`, active key, and owner):
+        //    (a) Different key (`other_key_path`) submits a genuinely different key -> server
+        //        sees `other_identity` and rejects; no `binding.json` written.
+        //    (b) Same key approved by a different owner -> server rejects with `owner_mismatch`;
+        //        no `binding.json` written.
+        //    (c) Same key when marked retired on the server -> server rejects with
+        //        `identity_retired`; no `binding.json` written.
+        //    (d) Server returning a different key in finalize 200 -> client rejects; no
+        //        `binding.json` written.
+        let original_port = server.port();
+        let original_binding_id = "inst_test_01";
+        let different_owner = json!({
+            "account_id": "acc_other_999",
+            "account_name": "Other Org",
+            "user_id": "usr_other_999",
+            "user_email": "other@example.test",
+            "user_name": "Other"
+        });
+        let orig_owner = server.state.lock().unwrap().config.default_owner.clone();
+
+        let recovery_rejections: [(&Path, Value, ScriptedFinalizeReply, &str, String); 4] = [
             (
+                &other_key_path,
+                orig_owner.clone(),
+                ScriptedFinalizeReply::DeniedError,
+                "denied",
+                other_identity.to_string(),
+            ),
+            (
+                &key_path,
+                different_owner,
+                ScriptedFinalizeReply::OwnerMismatchError,
+                "owner",
+                active_identity.to_string(),
+            ),
+            (
+                &key_path,
+                orig_owner.clone(),
+                ScriptedFinalizeReply::IdentityRetiredError,
+                "retired",
+                active_identity.to_string(),
+            ),
+            (
+                &key_path,
+                orig_owner.clone(),
                 ScriptedFinalizeReply::MismatchedKeyIn200 {
                     endpoint_identity: other_identity.to_string(),
                 },
                 "endpoint_identity",
+                active_identity.to_string(),
             ),
-        ] {
-            let reject_server = EnrollmentFixtureServer::start(host, |port| {
-                let mut cfg = FixtureConfig::valid_for(host, control_host, port);
-                cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+        ];
+
+        for (selected_key, poll_owner, reply, expected_err, expected_submitted_key) in
+            recovery_rejections
+        {
+            let req_start = {
+                let mut st = server.state.lock().unwrap();
+                st.enrollment = None;
+                st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
                     installation_name: None,
-                    owner: cfg.default_owner.clone(),
+                    owner: poll_owner,
                 }]);
-                cfg.finalize_replies = VecDeque::from([reply.clone()]);
-                cfg
-            })
-            .await?;
+                st.config.finalize_replies = VecDeque::from([reply]);
+                st.requests.len()
+            };
             let mut proc = PtyProcess::spawn(
                 tempdir.path(),
-                &reject_server,
+                &server,
                 &[
                     "cloud",
                     "enroll",
                     "--cloud",
-                    &format!("{host}:{}", reject_server.port()),
+                    &format!("{host}:{original_port}"),
+                    "--identity-key",
+                    selected_key.to_str().unwrap(),
                     "--name",
                     "host-recover-fail",
                 ],
@@ -4430,26 +4605,35 @@ mod cli_enroll_fixture_tests {
                 !binding_path.exists(),
                 "failed recovery must never write binding.json"
             );
+            let st = server.state.lock().unwrap();
+            assert!(
+                st.requests[req_start..]
+                    .iter()
+                    .any(|r| r.proof_key_id.as_deref() == Some(expected_submitted_key.as_str())),
+                "expected stateful server to receive proof from {expected_submitted_key}"
+            );
         }
 
-        // 5. Fresh same-active-key approval recovers binding.json cleanly.
-        let recover_server = EnrollmentFixtureServer::start(host, |port| {
-            let mut cfg = FixtureConfig::valid_for(host, control_host, port);
-            cfg.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
+        // 5. Fresh same-active-key approval with the original owner against the SAME stateful
+        //    server recovers `binding.json` with the exact original installation ID, origin, and
+        //    Control address.
+        {
+            let mut st = server.state.lock().unwrap();
+            st.enrollment = None;
+            st.config.poll_replies = VecDeque::from([ScriptedPollReply::Approved {
                 installation_name: None,
-                owner: cfg.default_owner.clone(),
+                owner: orig_owner,
             }]);
-            cfg
-        })
-        .await?;
+            st.config.finalize_replies = VecDeque::from([ScriptedFinalizeReply::CommitAndReturn]);
+        }
         let mut proc = PtyProcess::spawn(
             tempdir.path(),
-            &recover_server,
+            &server,
             &[
                 "cloud",
                 "enroll",
                 "--cloud",
-                &format!("{host}:{}", recover_server.port()),
+                &format!("{host}:{original_port}"),
                 "--name",
                 "host-a",
             ],
@@ -4464,12 +4648,15 @@ mod cli_enroll_fixture_tests {
         assert!(status.success(), "recovery failed: {stderr}");
         assert!(binding_path.is_file());
         let recovered: Value = serde_json::from_str(&std::fs::read_to_string(&binding_path)?)?;
+        assert_eq!(recovered["installation_id"], original_binding_id);
+        assert_eq!(recovered["origin"], format!("{host}:{original_port}"));
         assert_eq!(recovered["endpoint_identity"], active_identity.to_string());
         assert_eq!(
             recovered["control"],
-            format!("{control_host}:{}", recover_server.port())
+            format!("{control_host}:{original_port}")
         );
 
+        server.stop().await;
         Ok(())
     }
 
@@ -4591,7 +4778,7 @@ mod cli_enroll_fixture_tests {
         std::fs::set_permissions(&inst_dir, std::fs::Permissions::from_mode(0o500))?;
 
         let port = server.port();
-        drop(server);
+        server.stop().await;
         let control_server = DisposableControlServer::start_on_port(control_host, port).await?;
         let control_ca_path = tempdir.path().join("control-ca.pem");
         std::fs::write(&control_ca_path, &control_server.ca_pem)?;

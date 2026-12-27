@@ -181,6 +181,26 @@ mod tests {
     }
 
     #[test]
+    fn keeps_410_gone_and_auth_statuses_as_retryable_without_guessing_retirement() {
+        let mut with_contract = HeaderMap::new();
+        with_contract.insert("runewarp-contract", HeaderValue::from_static("2"));
+        for status in [
+            StatusCode::GONE,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            assert_eq!(
+                classify_sse_response(status, &HeaderMap::new()),
+                SseResponseClass::RetryableFailure
+            );
+            assert_eq!(
+                classify_sse_response(status, &with_contract),
+                SseResponseClass::RetryableFailure
+            );
+        }
+    }
+
+    #[test]
     fn rejects_wrong_or_missing_media_types() {
         assert_eq!(
             classify_sse_response(

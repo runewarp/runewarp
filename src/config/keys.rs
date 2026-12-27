@@ -431,6 +431,13 @@ pub const ENDPOINT_KEYS: &[ConfigKey] = &[
         "PATH",
         "Endpoint identity key file",
     ),
+    key(
+        "installation-binding",
+        KeyKind::Path,
+        KeyGroup::Trust,
+        "PATH",
+        "Enrolled installation binding file; mutually exclusive with relays and control",
+    ),
     ACME,
     ACME_EMAIL,
     ACME_DIRECTORY,

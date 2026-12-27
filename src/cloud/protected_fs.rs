@@ -435,14 +435,14 @@ pub(super) fn open_protected_lock_file_unix(
 #[cfg(unix)]
 pub(super) fn open_existing_protected_file_unix(
     dir_file: &File,
-    filename: &str,
+    filename: impl AsRef<std::ffi::OsStr>,
     path: &Path,
 ) -> Result<Option<File>, ProtectedFsError> {
     use rustix::fs::{Mode, OFlags, openat};
 
     match openat(
         dir_file,
-        filename,
+        filename.as_ref(),
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {

@@ -449,7 +449,18 @@ fn endpoint_restart_only_keys(
             .as_ref()
             .map(|c| (c.address.clone(), c.expected_identity.clone()))
     };
+    let binding_path = |config: &EndpointConfig| {
+        config
+            .control
+            .as_ref()
+            .and_then(|c| c.installation_binding.clone())
+    };
     keys.check("control", &control(running), &control(candidate));
+    keys.check(
+        "installation-binding",
+        &binding_path(running),
+        &binding_path(candidate),
+    );
     keys.check("ca-file", &running.relay_trust, &candidate.relay_trust);
     keys.check(
         "identity-key",

@@ -57,6 +57,7 @@ pub(crate) struct PreparedEndpointConfig {
     pub(crate) unknown_field_messages: Vec<String>,
     pub(crate) control: Option<String>,
     pub(crate) installation_binding: Option<InstallationBinding>,
+    pub(crate) installation_binding_path: Option<PathBuf>,
     pub(crate) extra_messages: Vec<String>,
     pub(crate) error_detail: ConfigErrorDetail,
 }
@@ -210,9 +211,71 @@ pub(crate) fn prepare_selected_endpoint_config(
         .get_or_insert_with(|| layer.default_log_level());
     let (pins, forwards) = (raw.peers.clone(), raw.forward.clone());
 
-    // When neither relays nor control is explicitly configured, consult the persisted
-    // installation binding directly without management origin rediscovery or a human bearer.
+    // When `installation-binding` is explicitly configured, enforce mutual exclusion with
+    // `relays`/`control` and load the explicit protected binding file fail-closed without
+    // creating any lock sidecar. Otherwise, when neither `relays` nor `control` is configured,
+    // consult the default persisted installation binding directly without management origin
+    // rediscovery or a human bearer.
     let mut installation_binding = None;
+    let mut installation_binding_path = None;
+    if let Some(explicit_binding) = raw.installation_binding.take() {
+        let mut messages = applied.messages;
+        if explicit_binding.as_os_str().is_empty() {
+            messages.push("installation-binding must not be empty".to_owned());
+            return Err(EndpointConfigResolutionError::Validation { path, messages });
+        }
+        if raw.relays.is_some() || raw.control.is_some() {
+            messages
+                .push("installation-binding cannot be combined with relays or control".to_owned());
+            return Err(EndpointConfigResolutionError::Validation { path, messages });
+        }
+        let config_dir = path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let resolved_path = resolve_path(&config_dir, &explicit_binding);
+        match InstallationStore::load_file(&resolved_path) {
+            Ok(binding) => {
+                raw.control = Some(binding.control.to_string());
+                installation_binding = Some(binding);
+                installation_binding_path = Some(resolved_path);
+            }
+            Err(error) => {
+                let message = match error_detail {
+                    ConfigErrorDetail::Detailed => {
+                        format!("installation-binding could not be loaded: {error}")
+                    }
+                    ConfigErrorDetail::Redacted => {
+                        "installation-binding could not be loaded".to_owned()
+                    }
+                };
+                messages.push(message);
+                return Err(EndpointConfigResolutionError::Validation { path, messages });
+            }
+        }
+        let mut prepared = prepare_raw_endpoint_config(
+            path,
+            raw,
+            unknown_field_messages,
+            messages,
+            default_identity_key,
+        );
+        prepared.installation_binding = installation_binding;
+        prepared.installation_binding_path = installation_binding_path;
+        prepared.overrides = applied.report;
+        prepared.override_sources = applied.sources;
+        prepared.error_detail = error_detail;
+        if let Some(services) = services {
+            services.record(&mut prepared.overrides);
+            apply_service_items(role, &mut prepared, services.items, error_detail);
+        }
+        layer.apply(&mut prepared, pins, forwards);
+        // Never auto-create a missing identity key for enrolled operation.
+        prepared.create_missing_identity_key = false;
+        return Ok(prepared);
+    }
+
     if raw.relays.is_none() && raw.control.is_none() {
         match load_installation_binding() {
             Ok(Some(binding)) => {
@@ -259,6 +322,7 @@ pub(crate) fn prepare_selected_endpoint_config(
         default_identity_key,
     );
     prepared.installation_binding = installation_binding;
+    prepared.installation_binding_path = installation_binding_path;
     prepared.overrides = applied.report;
     prepared.override_sources = applied.sources;
     prepared.error_detail = error_detail;
@@ -401,6 +465,7 @@ fn prepare_raw_endpoint_config_with_defaults(
         unknown_field_messages,
         control: raw.control,
         installation_binding: None,
+        installation_binding_path: None,
         extra_messages,
         error_detail: ConfigErrorDetail::Detailed,
     }
@@ -510,20 +575,22 @@ pub(crate) fn environment_identity_key(environment: &ConfigEnvironment) -> Optio
 
 pub(crate) fn is_managed_endpoint_config(path: &Path) -> Result<bool, ConfigFileError> {
     let raw = load_raw_endpoint_document(path)?;
-    Ok(raw.control.is_some())
+    Ok(raw.control.is_some() || raw.installation_binding.is_some())
 }
 
-/// Returns whether Managed mode is selected: `RUNEWARP_CONTROL`, then `control` in the
-/// selected config. Missing selection is not managed.
+/// Returns whether Managed mode is selected: `RUNEWARP_CONTROL`, `RUNEWARP_INSTALLATION_BINDING`,
+/// or `control` / `installation-binding` in the selected config. Missing selection is not managed.
 pub(crate) fn is_managed_selected_endpoint_config(
     config: Option<PathBuf>,
     environment: &ConfigEnvironment,
 ) -> Result<bool, EndpointConfigResolutionError> {
-    let control = ConfigRole::Endpoint
-        .key("control")
-        .map(|key| key.env_var(ConfigRole::Endpoint));
-    if control.is_some_and(|variable| environment.get(&variable).is_some()) {
-        return Ok(true);
+    for key_name in ["control", "installation-binding"] {
+        let variable = ConfigRole::Endpoint
+            .key(key_name)
+            .map(|key| key.env_var(ConfigRole::Endpoint));
+        if variable.is_some_and(|var| environment.get(&var).is_some()) {
+            return Ok(true);
+        }
     }
     let config = config.or_else(|| environment.config_path(ConfigRole::Endpoint));
     match select_endpoint_config(config).map_err(EndpointConfigResolutionError::XdgPath)? {
@@ -617,6 +684,7 @@ mod tests {
                 relays: Some(vec!["relay.example.test".to_owned()]),
                 ca_file: Some(PathBuf::from("relay.crt")),
                 identity_key: None,
+                installation_binding: None,
                 max_visitor_streams: None,
                 graceful_shutdown_duration: None,
                 metrics_listeners: None,
@@ -739,6 +807,125 @@ mod tests {
                 .to_string()
                 .contains("identity fingerprint changed"),
             "unexpected connect error: {connect_err}"
+        );
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_installation_binding_loads_readonly_credential_and_enforces_exclusivity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::cloud::{INSTALLATION_SCHEMA_VERSION, InstallationBinding, InstallationStore};
+        use crate::config::endpoint::validate_resolved_endpoint_config;
+
+        let tempdir = tempdir()?;
+        let bound_key = tempdir.path().join("bound-identity.key");
+        let other_key = tempdir.path().join("other-identity.key");
+        crate::init_identity_key(&bound_key)?;
+        crate::init_identity_key(&other_key)?;
+        let bound_identity = crate::IdentityKey::read(&bound_key)?.endpoint_identity();
+
+        let staging = InstallationStore::new(tempdir.path().join("staging"));
+        let binding = InstallationBinding {
+            version: INSTALLATION_SCHEMA_VERSION,
+            origin: "cloud.example.test:8443".to_owned(),
+            issuer: "https://cloud.example.test:8443".to_owned(),
+            control: crate::ControlAddress::parse("control.example.test:8443")?,
+            installation_id: "inst_explicit_01".to_owned(),
+            endpoint_identity: bound_identity.clone(),
+        };
+        staging.save_if_unchanged(None, &binding)?;
+
+        let cred_dir = tempdir.path().join("credentials");
+        fs::create_dir(&cred_dir)?;
+        let cred_binding = cred_dir.join("binding.json");
+        fs::copy(staging.binding_path(), &cred_binding)?;
+        fs::set_permissions(&cred_binding, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o500))?;
+
+        let config_path = tempdir.path().join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "identity-key = \"{}\"\ninstallation-binding = \"{}\"\n",
+                bound_key.display(),
+                cred_binding.display()
+            ),
+        )?;
+
+        let prepared = prepare_selected_endpoint_config(
+            SelectedEndpointConfig::Explicit(config_path.clone()),
+            &EndpointRuntimeArgs::default(),
+            &|| Ok(tempdir.path().join("unused.key")),
+            &|| Ok(None),
+            super::ConfigErrorDetail::Detailed,
+        )?;
+        let config = validate_resolved_endpoint_config(prepared)?;
+        let control = config.control.as_ref().expect("managed control config");
+        assert_eq!(control.address.to_string(), "control.example.test:8443");
+        assert_eq!(control.expected_identity.as_ref(), Some(&bound_identity));
+        assert_eq!(
+            control.installation_binding.as_deref(),
+            Some(cred_binding.as_path())
+        );
+        assert!(super::is_managed_endpoint_config(&config_path)?);
+
+        // Mutually exclusive with relays and control.
+        for (flag, value) in [
+            ("relays", "relay.example.test"),
+            ("control", "other.example.test"),
+        ] {
+            let err = prepare_selected_endpoint_config(
+                SelectedEndpointConfig::Explicit(config_path.clone()),
+                &EndpointRuntimeArgs::default().flag(flag, value),
+                &|| Ok(tempdir.path().join("unused.key")),
+                &|| Ok(None),
+                super::ConfigErrorDetail::Detailed,
+            )
+            .expect_err("installation-binding must be mutually exclusive with relays/control");
+            assert!(
+                err.to_string().contains("installation-binding"),
+                "unexpected error for {flag}: {err}"
+            );
+        }
+
+        // Missing explicit binding file fails closed.
+        let missing_err = prepare_selected_endpoint_config(
+            SelectedEndpointConfig::None,
+            &EndpointRuntimeArgs::default()
+                .flag("identity-key", bound_key.to_string_lossy())
+                .flag(
+                    "installation-binding",
+                    cred_dir.join("missing.json").to_string_lossy(),
+                ),
+            &|| Ok(tempdir.path().join("unused.key")),
+            &|| Ok(None),
+            super::ConfigErrorDetail::Detailed,
+        )
+        .expect_err("missing explicit installation-binding must fail closed");
+        assert!(
+            missing_err.to_string().contains("installation-binding"),
+            "unexpected missing error: {missing_err}"
+        );
+
+        // Mismatched key fails validation without creating a key.
+        let mismatch_prepared = prepare_selected_endpoint_config(
+            SelectedEndpointConfig::Explicit(config_path),
+            &EndpointRuntimeArgs::default().flag("identity-key", other_key.to_string_lossy()),
+            &|| Ok(tempdir.path().join("unused.key")),
+            &|| Ok(None),
+            super::ConfigErrorDetail::Detailed,
+        )?;
+        let mismatch_err = validate_resolved_endpoint_config(mismatch_prepared)
+            .expect_err("mismatched key must fail validation");
+        assert!(
+            mismatch_err
+                .to_string()
+                .contains("does not match enrolled installation binding"),
+            "unexpected mismatch error: {mismatch_err}"
         );
 
         Ok(())

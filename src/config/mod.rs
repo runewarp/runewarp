@@ -68,6 +68,8 @@ pub struct ControlConfig {
     pub trust: ControlTrust,
     /// Pinned Endpoint identity required when Control comes from a persisted installation binding.
     pub expected_identity: Option<EndpointIdentity>,
+    /// Explicit installation-binding file path when configured via `installation-binding`.
+    pub installation_binding: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,6 +812,7 @@ fn validate_prepared_relay_config(
                 address,
                 trust,
                 expected_identity: None,
+                installation_binding: None,
             }),
             _ => None,
         }
@@ -916,6 +919,7 @@ pub(crate) fn validate_prepared_endpoint_config(
         unknown_field_messages,
         control,
         installation_binding,
+        installation_binding_path,
         extra_messages,
         error_detail,
         ..
@@ -1083,6 +1087,7 @@ pub(crate) fn validate_prepared_endpoint_config(
                 address,
                 trust: trust.into(),
                 expected_identity,
+                installation_binding: installation_binding_path,
             }),
             _ => None,
         }
@@ -2162,6 +2167,7 @@ pub(crate) fn collect_endpoint_unknown_field_messages(
             "relays",
             "ca-file",
             "identity-key",
+            "installation-binding",
             "max-visitor-streams",
             "graceful-shutdown-duration",
             "metrics-listeners",
@@ -2290,6 +2296,7 @@ pub(crate) struct RawEndpointConfig {
     pub(crate) relays: Option<Vec<String>>,
     pub(crate) ca_file: Option<PathBuf>,
     pub(crate) identity_key: Option<PathBuf>,
+    pub(crate) installation_binding: Option<PathBuf>,
     pub(crate) max_visitor_streams: Option<usize>,
     pub(crate) graceful_shutdown_duration: Option<String>,
     pub(crate) metrics_listeners: Option<Vec<String>>,

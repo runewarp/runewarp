@@ -16,9 +16,7 @@ use std::fs::File;
 #[cfg(not(unix))]
 use std::fs::{self, File};
 use std::future::Future;
-use std::io;
-#[cfg(not(unix))]
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::time::Duration;
@@ -268,6 +266,67 @@ impl InstallationStore {
         };
 
         load_binding_from_file(file, &path).map(Some)
+    }
+
+    /// Loads an explicit installation binding file read-only without creating any directory or
+    /// lock file. Fails closed if the file or its parent directory is missing, symlinked,
+    /// non-regular, or has group/other permissions (`mode & 0o077 != 0`).
+    pub fn load_file(path: &Path) -> Result<InstallationBinding, InstallationStoreError> {
+        let Some(file_name) = path.file_name() else {
+            return Err(InstallationStoreError::NotARegularFile {
+                path: path.to_path_buf(),
+            });
+        };
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        #[cfg(unix)]
+        let file = {
+            let Some(dir_file) = open_existing_protected_directory_unix(parent_dir)? else {
+                return Err(InstallationStoreError::Io {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(
+                        ErrorKind::NotFound,
+                        "installation binding directory does not exist",
+                    ),
+                });
+            };
+            let Some(file) = open_existing_protected_file_unix(&dir_file, file_name, path)? else {
+                return Err(InstallationStoreError::Io {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(
+                        ErrorKind::NotFound,
+                        "installation binding file does not exist",
+                    ),
+                });
+            };
+            file
+        };
+
+        #[cfg(not(unix))]
+        let file = {
+            let _ = file_name;
+            let dir_meta =
+                fs::symlink_metadata(parent_dir).map_err(|source| InstallationStoreError::Io {
+                    path: parent_dir.to_path_buf(),
+                    source,
+                })?;
+            verify_protected_directory_metadata_non_unix(parent_dir, &dir_meta)?;
+            let file_meta =
+                fs::symlink_metadata(path).map_err(|source| InstallationStoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            verify_protected_file_metadata_non_unix(path, &file_meta)?;
+            File::open(path).map_err(|source| InstallationStoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+        };
+
+        load_binding_from_file(file, path)
     }
 
     /// Atomically saves `binding` under an exclusive lock ONLY if the on-disk binding still equals
@@ -1002,6 +1061,65 @@ mod tests {
         ));
         assert!(matches!(
             store.save_if_unchanged(None, &binding).unwrap_err(),
+            InstallationStoreError::SymlinkNotAllowed { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_file_reads_readonly_credential_and_fails_closed_on_missing_or_unsafe_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let cred_dir = dir.path().join("runewarp-endpoint.service");
+        fs::create_dir(&cred_dir).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let key = generate_endpoint_identity().unwrap();
+        let binding = InstallationBinding::from_verified(&sample_verified(
+            "cloud.example.test:8443",
+            "inst_cred_01",
+            &key.endpoint_identity,
+        ))
+        .unwrap();
+
+        let source_store = InstallationStore::new(dir.path().join("staging"));
+        source_store.save_if_unchanged(None, &binding).unwrap();
+
+        let cred_file = cred_dir.join("custom-binding.json");
+        fs::copy(source_store.binding_path(), &cred_file).unwrap();
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let loaded = InstallationStore::load_file(&cred_file).unwrap();
+        assert_eq!(loaded, binding);
+        assert!(!cred_dir.join(INSTALLATION_LOCK_FILENAME).exists());
+
+        // Missing explicit file fails closed.
+        let missing = cred_dir.join("missing.json");
+        assert!(matches!(
+            InstallationStore::load_file(&missing).unwrap_err(),
+            InstallationStoreError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        // Loose file permissions (0444) are refused without auto-chmod.
+        fs::set_permissions(&cred_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(matches!(
+            InstallationStore::load_file(&cred_file).unwrap_err(),
+            InstallationStoreError::LoosePermissions { .. }
+        ));
+        assert_eq!(
+            fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+        // Symlinked file is refused.
+        let link_file = cred_dir.join("link.json");
+        symlink(&cred_file, &link_file).unwrap();
+        assert!(matches!(
+            InstallationStore::load_file(&link_file).unwrap_err(),
             InstallationStoreError::SymlinkNotAllowed { .. }
         ));
     }

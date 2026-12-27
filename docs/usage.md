@@ -707,6 +707,8 @@ Endpoint lines to know:
 - `endpoint Service: <hostnames> -> tcp://<addr> (<passthrough|terminate>)` or `endpoint Service: Catch-all -> tcp://<addr> (passthrough)`: the route and TLS mode of each Visitor-facing Service at startup
 - `endpoint peers: services=<n> forwards=<n>` counts Services offered to peers and configured Forwards without listing private names, keys or addresses
 - `endpoint ready: relay-address=<addr>`: Static mode's first Tunnel connection is up
+- `managed session waiting: role=endpoint` and `managed session reconnecting: role=endpoint next-retry-delay=<delay>`: Managed mode waiting for Control or retrying with bounded backoff while offline or unreachable
+- `endpoint assignment idle: assigned-relays=0`: Managed Endpoint admitted by Control with no assigned Relays
 - `endpoint assignment convergence: status=<unconverged|partially-converged|converged>`: Managed mode's progress toward a Tunnel connection to every assigned Relay
 - `endpoint tunnel candidate starting|joined|rejected ...` and `endpoint tunnel handed over: relay-address=<addr>`: replacement connections during Relay restarts or upgrades
 - `endpoint stream handlers saturated: active-work=<n> limit=<n>` / `endpoint stream handlers recovered`: the Endpoint is at its concurrent Visitor limit

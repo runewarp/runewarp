@@ -85,6 +85,51 @@ class SystemdSmokeTest < Minitest::Test
     assert(calls.any? { |call| call.start_with?("cp #{@dist}/runewarp-#{VERSION}-1.x86_64.rpm ") })
     assert_equal(2, calls.count { |call| call.start_with?("rm --force runewarp-systemd-smoke-") })
     assert_includes(result.stderr, "    ==> live output")
+
+    script = File.read("#{@log}.script")
+    assert_includes(script, "LoadCredential=binding.json:/etc/runewarp/binding.json")
+    assert_includes(script, "RuntimeDirectory=runewarp-endpoint")
+    assert_includes(script, "RuntimeDirectoryMode=0700")
+    refute_match(%r{^ExecStartPre=.*/run/credentials/}, script)
+    assert_includes(
+      script,
+      "ExecStart=\nExecStart=/bin/sh -ec '/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json && exec /usr/bin/runewarp run -c /etc/runewarp/config.toml'"
+    )
+    assert_includes(script, 'identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"')
+    assert_includes(script, 'installation-binding = "/run/runewarp-endpoint/binding.json"')
+    refute_includes(script, "/run/runewarp-endpoint/identity.key")
+    assert_includes(script, 'systemctl restart runewarp-endpoint.service || fail "enrolled runewarp-endpoint failed to restart"')
+    assert_includes(script, 'systemctl restart runewarp-endpoint.service || fail "recovered runewarp-endpoint failed to restart"')
+    assert_includes(script, "_SYSTEMD_INVOCATION_ID=")
+    assert_includes(script, "--after-cursor=")
+    assert_includes(script, "managed session waiting: role=endpoint")
+    assert_includes(script, "managed session reconnecting: role=endpoint")
+    assert_includes(script, "does not match enrolled installation binding")
+  end
+
+  def test_enrolled_drop_in_matches_service_manager_guide_and_has_valid_shell_syntax
+    guide = File.read(File.join(REPO_ROOT, "docs", "service-manager.md"))
+    enrolled_section = guide.split(/^### Enrolled Endpoint$/, 2).fetch(1).split(/^### /, 2).fetch(0)
+    ini_match = enrolled_section.match(/```ini\n(.*?)\n\s*```/m)
+    refute_nil(ini_match, "Enrolled Endpoint section must include a systemd drop-in block")
+    guide_drop_in = ini_match[1].lines.map(&:strip).join("\n")
+
+    refute_match(%r{^ExecStartPre=.*/run/credentials/}, guide_drop_in)
+    assert_includes(
+      guide_drop_in,
+      "ExecStart=\nExecStart=/bin/sh -ec '/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json && exec /usr/bin/runewarp run -c /etc/runewarp/config.toml'"
+    )
+
+    { deb: "fixture.deb", rpm: "fixture.rpm" }.each do |format, package|
+      script = Runewarp::SystemdSmoke.shell_script(format, package)
+      refute_match(%r{^ExecStartPre=.*/run/credentials/}, script)
+      assert_includes(script, guide_drop_in, "#{format} smoke script must match docs/service-manager.md enrolled drop-in")
+
+      script_path = File.join(@temp_dir, "smoke-#{format}.sh")
+      File.write(script_path, script)
+      syntax = run_command("sh", "-n", script_path)
+      assert(syntax.success?, "#{format} generated smoke script failed sh -n: #{syntax.stderr}")
+    end
   end
 
   def test_a_failed_run_fails_and_still_removes_the_container

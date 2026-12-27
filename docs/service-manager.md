@@ -41,6 +41,7 @@ The Endpoint unit already loads `/etc/runewarp/identity.key` as the `identity.ke
 | Key | Role | Credential line | Config key |
 | --- | --- | --- | --- |
 | Endpoint identity | Endpoint | built in | `identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"` |
+| Enrolled installation binding | Endpoint | `LoadCredential=binding.json:/etc/runewarp/binding.json` + runtime staging ([Enrolled Endpoint](#enrolled-endpoint)) | `installation-binding = "/run/runewarp-endpoint/binding.json"` |
 | Self-signed or own-CA Relay certificate key | Relay | `LoadCredential=relay.key:/etc/runewarp/relay.key` | `key-file = "/run/credentials/runewarp-relay.service/relay.key"` |
 | Managed Relay identity | Relay | `LoadCredential=relay-identity.key:/etc/runewarp/relay-identity.key` | `identity-key = "/run/credentials/runewarp-relay.service/relay-identity.key"` |
 | Terminate-mode Service key | Endpoint | `LoadCredential=app.key:/etc/runewarp/app.key` | the Service's `key-file = "/run/credentials/runewarp-endpoint.service/app.key"` |
@@ -91,6 +92,82 @@ The order matters: the unit fails to start until the identity key exists.
    In Static mode the Endpoint logs `endpoint ready: relay-address=...` once its first Tunnel connection is up. In Managed mode it logs `endpoint assignment convergence: status=converged` once it has a Tunnel connection to every assigned Relay.
 
 Without `identity-key`, the Endpoint creates its own key on first start at `/var/lib/runewarp-endpoint/runewarp/identity.key`. The unit still requires `/etc/runewarp/identity.key`, so set `identity-key` as above.
+
+### Enrolled Endpoint
+
+To run an enrolled Endpoint at boot before login with no human session on the host, pass both `/etc/runewarp/identity.key` and `/etc/runewarp/binding.json` as systemd credentials. Never rely on `/root` (`ProtectHome=yes`) and never pre-create `/var/lib/runewarp-endpoint` (`DynamicUser=yes` owns its private state directory).
+
+1. Create the identity key (mode `0600`, owned by `root`) and enroll it using a root-owned private temporary state directory so no files are written under `/root`:
+
+   ```bash
+   sudo runewarp identity init --identity-key /etc/runewarp/identity.key
+   stage="$(sudo mktemp -d)"
+   sudo chmod 0700 "$stage"
+   sudo env XDG_STATE_HOME="$stage" runewarp cloud enroll --identity-key /etc/runewarp/identity.key
+   sudo install -m 0600 -o root -g root "$stage/runewarp/installation/binding.json" /etc/runewarp/binding.json
+   sudo rm -rf "$stage"
+   ```
+
+2. Add the binding credential and owner-only runtime staging in an override (`sudo systemctl edit runewarp-endpoint`):
+
+   ```ini
+   [Service]
+   LoadCredential=binding.json:/etc/runewarp/binding.json
+   RuntimeDirectory=runewarp-endpoint
+   RuntimeDirectoryMode=0700
+   ExecStart=
+   ExecStart=/bin/sh -ec '/usr/bin/install -m 0400 /run/credentials/runewarp-endpoint.service/binding.json /run/runewarp-endpoint/binding.json && exec /usr/bin/runewarp run -c /etc/runewarp/config.toml'
+   ```
+
+   Clearing and wrapping `ExecStart=` copies `binding.json` after systemd publishes `LoadCredential=` files (systemd 247 publishes credentials only for `ExecStart=`, not `ExecStartPre=`), and `exec` replaces the shell so Runewarp keeps the main PID for `systemctl reload` and `systemctl stop`. Staging `binding.json` into the service's `0700` runtime directory at mode `0400` keeps Runewarp's strict owner-only permission check (`mode & 0o077 == 0`, no symlinks) working across systemd versions that mount `/run/credentials/<unit>` with mode `0550` and a dynamic-user ACL (such as Fedora). `identity.key` stays directly on its `LoadCredential=` path with no extra private key copy.
+
+3. Write `/etc/runewarp/config.toml` pointing at the identity credential and the staged runtime binding (omit `relays` and `control`):
+
+   ```toml
+   identity-key = "/run/credentials/runewarp-endpoint.service/identity.key"
+   installation-binding = "/run/runewarp-endpoint/binding.json"
+
+   [[service]]
+   name = "default"
+   visitor-hostnames = ["*"]
+   backend = "tcp://127.0.0.1:8443"
+   ```
+
+4. Enable and start at boot, then inspect the journal:
+
+   ```bash
+   sudo systemctl enable --now runewarp-endpoint
+   journalctl -u runewarp-endpoint -f
+   ```
+
+The Endpoint validates `config.toml`, `binding.json` (owner-only read-only file, no symlinks, no lock sidecar), and `identity.key` (exact fingerprint match) before dialing Control or applying its first Managed snapshot. A missing or changed key fails startup without generating another key. If the network or Control is unreachable at boot, the service stays running, retries with bounded backoff (1s to 60s), and requires fresh authorization once Control answers.
+
+Check the journal to distinguish service states:
+
+- **Waiting for Control:** `managed session waiting: role=endpoint` followed by `managed session reconnecting: role=endpoint next-retry-delay=...` while offline or unreachable.
+- **Admitted idle:** `managed session revision applied: role=endpoint` and `endpoint assignment idle: assigned-relays=0` (admitted by Control with no assigned Relays).
+- **Tunnel convergence:** `endpoint assignment convergence: status=unconverged` or `partially-converged` while dialing assigned Relays, then `endpoint tunnel connection connected: ...` and `endpoint assignment convergence: status=converged`.
+- **Reload rejection:** `endpoint config reload: outcome=rejected: <reason>` at WARN; the previous Services keep serving.
+- **Local TLS readiness:** `endpoint Service: <hostnames> -> <backend> (terminate)` for manual Service certificates, and `endpoint acme certificate issued: public-hostname=...` or `endpoint acme cached certificate ready: ...` for Endpoint ACME.
+- **Confirmed incompatibility or retirement vs unknown failure:** `incompatible Control contract: ...` (or `Control's TLS terminator requires TLS 1.3 with X25519MLKEM768`) confirms contract or TLS incompatibility on Control; `runewarp cloud enroll` reports confirmed identity or installation retirement explicitly when the management API returns a retirement error; non-`200` Control SSE responses (`401`, `403`, `410`, `5xx`) and transport errors log `control SSE response was not status 200 event-stream` (or the transport error) as an unknown failure without guessing retirement or incompatibility.
+
+Which credential and config updates require restart:
+
+- **`systemctl restart runewarp-endpoint` is required** after replacing any `LoadCredential=` source file (`/etc/runewarp/identity.key`, `/etc/runewarp/binding.json`, or a Service `key-file` loaded through `LoadCredential=`) because systemd copies credentials into `/run/credentials/<unit>/` only at service start. Changing `identity-key`, `installation-binding`, `control`, `ca-file` path, `[[forward]]`, or `[acme]` settings in `config.toml` also requires a restart and is rejected on `systemctl reload`.
+- **`systemctl reload runewarp-endpoint` suffices** for `[[service]]` and `[peers]` edits in `config.toml` and for renewing a Service certificate/key file read directly from disk (not through `LoadCredential=`). Updating the contents of an existing `ca-file` on disk takes effect on the next Managed session or Tunnel reconnect without a restart.
+
+### Repair after key loss
+
+Runewarp never generates a replacement key for an enrolled installation. Keep the existing `/etc/runewarp/binding.json` intact until replacement enrollment succeeds. If `/etc/runewarp/identity.key` is lost or corrupted:
+
+1. Stop the service: `sudo systemctl stop runewarp-endpoint`
+2. Provision a replacement key without removing `/etc/runewarp/binding.json` yet:
+   - If `/etc/runewarp/identity.key` is missing: `sudo runewarp identity init --identity-key /etc/runewarp/identity.key`
+   - If `/etc/runewarp/identity.key` exists but is corrupted: `sudo runewarp identity rotate --identity-key /etc/runewarp/identity.key` (or move the corrupted file aside first, then run `identity init`).
+3. Enroll the replacement key explicitly with `runewarp cloud enroll` using a root-owned private staging `XDG_STATE_HOME` as above, then install the new `/etc/runewarp/binding.json` (`sudo install -m 0600 -o root -g root "$stage/runewarp/installation/binding.json" /etc/runewarp/binding.json`) and remove the staging directory (`sudo rm -rf "$stage"`).
+4. Start the service and verify convergence: `sudo systemctl start runewarp-endpoint && journalctl -u runewarp-endpoint -n 50`
+
+If only `/etc/runewarp/binding.json` is lost while `/etc/runewarp/identity.key` is intact, re-run `runewarp cloud enroll --identity-key /etc/runewarp/identity.key` into a staging directory, install the recovered `binding.json`, and restart the service.
 
 ## Relay
 
@@ -144,12 +221,25 @@ On the Relay, add `cert-file = "relay.crt"` and `key-file = "/run/credentials/ru
 
 ## Lifecycle
 
-- **Upgrade.** The package replaces the binary and the units but doesn't restart anything. Restart to run the new version:
+- **Upgrade and manual replace.** Package upgrades replace `/usr/bin/runewarp` and the units without restarting running services or touching `/etc/runewarp` or `/var/lib/private/runewarp-<role>`. Restart active units to run the new version:
 
   ```bash
   sudo systemctl daemon-reload
   sudo systemctl try-restart runewarp-endpoint runewarp-relay
+  journalctl -u runewarp-endpoint -n 30
   ```
+
+  To replace a tarball binary manually, stop the unit, install the replacement binary, reload systemd if the unit changed, start the unit, and verify in the journal:
+
+  ```bash
+  sudo systemctl stop runewarp-endpoint
+  sudo install -m 0755 ./runewarp /usr/bin/runewarp
+  sudo systemctl daemon-reload
+  sudo systemctl start runewarp-endpoint
+  journalctl -u runewarp-endpoint -n 30
+  ```
+
+  Ordinary restarts and package reinstalls keep the same `/etc/runewarp/identity.key`, `/etc/runewarp/binding.json`, and `/var/lib/private/runewarp-endpoint` state.
 
 - **Reload the Relay.** After editing `[[tunnel]]` in `relay.toml`, or renewing a Relay certificate that the service reads directly, run `sudo systemctl reload runewarp-relay`. The unit sends `SIGHUP` and the Relay applies the change without dropping connections that stay authorized ([Reload the Relay config](usage.md#reload-the-relay-config)). `systemctl reload` returns once the signal is sent, so check `journalctl -u runewarp-relay` for `relay config reload: outcome=...`. Other keys still need a restart.
 - **Reload the Endpoint.** After editing `[[service]]` in `config.toml`, or renewing a Service certificate that the service reads directly, run `sudo systemctl reload runewarp-endpoint`. The unit sends `SIGHUP` and the Endpoint applies the change to new Visitor streams without dropping Tunnel connections or open streams ([Reload the Endpoint config](usage.md#reload-the-endpoint-config)). Check `journalctl -u runewarp-endpoint` for `endpoint config reload: outcome=...`. Other keys still need a restart.
@@ -212,7 +302,7 @@ If your shell sets `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `RUNEWARP_CONFIG` or `RUN
    backend = "tcp://127.0.0.1:8443"
    ```
 
-   Managed: set `control` instead of `relays`. The service uses the default identity key, so leave `identity-key` unset.
+   Managed: set `control` instead of `relays`, or omit both `relays` and `control` after running `runewarp cloud enroll` (which stores `~/.local/state/runewarp/installation/binding.json` alongside the default `~/.local/share/runewarp/identity.key`). The service uses the default identity key, so leave `identity-key` unset.
 
 4. Start it and register it to start at login:
 

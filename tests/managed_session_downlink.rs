@@ -59,6 +59,7 @@ enum SseBehavior {
     SessionHeaders(&'static [&'static str]),
     ContractHeaders(&'static [&'static str]),
     Status(StatusCode),
+    StatusWithContract(StatusCode, &'static str),
     DelayedHeadersThenSnapshot,
     SnapshotAtDeadline,
     Redirect,
@@ -468,6 +469,11 @@ async fn handle_request(
         }
         SseBehavior::Status(status) => Ok(Response::builder()
             .status(status)
+            .body(empty_body())
+            .unwrap()),
+        SseBehavior::StatusWithContract(status, contract) => Ok(Response::builder()
+            .status(status)
+            .header("runewarp-contract", contract)
             .body(empty_body())
             .unwrap()),
         SseBehavior::SuccessSnapshot
@@ -1687,5 +1693,75 @@ async fn both_roles_distinguish_confirmed_contract_incompatibility_from_ambiguou
             handle.stop().await;
             fixture.shutdown().await;
         }
+    }
+}
+
+#[tokio::test]
+async fn non_200_control_errors_stay_unknown_failures_without_guessing_retirement_or_incompatibility()
+ {
+    let logs = log_capture::Logs::default();
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish(),
+    );
+
+    let incompatible_prefix = "incompatible Control contract";
+    let unknown_expected = "control SSE response was not status 200 event-stream";
+
+    // Without an agreed explicit retirement signal on `/v1/endpoint/events`, 410 Gone (with or
+    // without `runewarp-contract: 2`), 401, and 403 all remain generic retryable failures.
+    for behavior in [
+        SseBehavior::Status(StatusCode::GONE),
+        SseBehavior::StatusWithContract(StatusCode::GONE, "2"),
+        SseBehavior::Status(StatusCode::UNAUTHORIZED),
+        SseBehavior::Status(StatusCode::FORBIDDEN),
+        SseBehavior::StatusWithContract(StatusCode::FORBIDDEN, "2"),
+    ] {
+        let material = generate_control_mtls_material("runewarp-participant");
+        let fixture = ControlFixture::start(&material, behavior).await;
+        let dir = tempdir().unwrap();
+        let paths = write_control_ca_and_certs(dir.path(), &material);
+        let incompatible_before = logs.read().matches(incompatible_prefix).count();
+        let unknown_before = logs.read().matches(unknown_expected).count();
+
+        let mut handle = spawn_role_session(
+            ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+            fixture.control_address(),
+            &paths,
+        )
+        .await;
+        let event = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_event(&mut handle.event_rx, |event| {
+                matches!(
+                    event,
+                    ManagedSessionEvent::Applied { .. } | ManagedSessionEvent::Reconnecting { .. }
+                )
+            }),
+        )
+        .await
+        .expect("unknown failure should emit Reconnecting");
+        assert!(matches!(event, ManagedSessionEvent::Reconnecting { .. }));
+        let captured = logs.read();
+        assert_eq!(
+            captured.matches(unknown_expected).count(),
+            unknown_before + 1,
+            "unknown failure must log generic SSE rejection:\n{captured}"
+        );
+        assert!(
+            !captured.contains("retired"),
+            "unknown failure must not guess retirement:\n{captured}"
+        );
+        assert_eq!(
+            captured.matches(incompatible_prefix).count(),
+            incompatible_before,
+            "unknown failure must not guess incompatibility:\n{captured}"
+        );
+        handle.stop().await;
+        fixture.shutdown().await;
     }
 }

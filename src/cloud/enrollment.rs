@@ -1349,7 +1349,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    use base64::Engine as _;
     use http::{Method, StatusCode};
     use serde_json::json;
     use sha2::{Digest, Sha256};

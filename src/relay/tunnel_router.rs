@@ -31,6 +31,8 @@ pub(crate) enum TunnelRouteOutcome {
     /// The Public hostname is authorized, but the canonical Visitor source IP is outside the
     /// winning Tunnel's `visitor-networks` allowlist.
     SourceNotAllowed,
+    /// An Authorization replacement committed between Tunnel selection and pending reservation.
+    Superseded,
     NoActiveTunnelConnection,
     /// Shutdown or drain sealed new Visitor placement.
     ShuttingDown,
@@ -91,16 +93,98 @@ struct ActiveVisitorWorkRecord {
     abort_requested: bool,
 }
 
+struct PendingVisitorWorkRecord {
+    public_hostname: PublicHostname,
+    visitor_source: IpAddr,
+    endpoint_identity: EndpointIdentity,
+    abort_handle: AbortHandle,
+    abort_requested: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RedirectCancel {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl RedirectCancel {
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn wait_cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ActiveHttpRedirectRecord {
+    public_hostname: PublicHostname,
+    visitor_source: IpAddr,
+    cancel: RedirectCancel,
+    abort_requested: bool,
+}
+
+/// Tracks an authorized HTTP redirect from decision until its socket closes.
+pub(super) struct ActiveHttpRedirect {
+    redirect_id: u64,
+    state: Arc<ActiveVisitorWorkState>,
+}
+
+impl Drop for ActiveHttpRedirect {
+    fn drop(&mut self) {
+        let removed = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .redirects
+            .remove(&self.redirect_id)
+            .is_some();
+        if removed {
+            self.state.work_released.notify_waiters();
+        }
+    }
+}
+
+struct CancelledVisitorWork {
+    pending: Vec<u64>,
+    streams: Vec<u64>,
+    redirects: Vec<u64>,
+}
+
+impl CancelledVisitorWork {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.streams.is_empty() && self.redirects.is_empty()
+    }
+}
+
 struct ActiveVisitorWorkState {
     inner: StdMutex<ActiveVisitorWorkSet>,
     quiescent: Notify,
+    /// Signals waiting authorization withdrawals that a tracked work item was released.
+    work_released: Notify,
     /// Signals the Managed state reporter that a reported fact may have changed.
     reported_state_changed: Arc<Notify>,
 }
 
 struct ActiveVisitorWorkSet {
     work: HashMap<u64, ActiveVisitorWorkRecord>,
-    pending_admissions: usize,
+    pending_work: HashMap<u64, PendingVisitorWorkRecord>,
+    /// Active authorized HTTP redirects (decision through socket close). Never counted as Visitors.
+    redirects: HashMap<u64, ActiveHttpRedirectRecord>,
     /// Legs of committed links, two for each, until each leg retires.
     link_legs: usize,
     sealed: bool,
@@ -132,21 +216,27 @@ impl Drop for LinkLegCharge {
 }
 
 pub(super) struct ActiveVisitorAdmission {
+    pending_id: u64,
     state: Arc<ActiveVisitorWorkState>,
+    abort_registration: Option<AbortRegistration>,
     pending: bool,
 }
 
 impl Drop for ActiveVisitorAdmission {
     fn drop(&mut self) {
         if self.pending {
-            let mut inner = self
+            let removed = self
                 .state
                 .inner
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.pending_admissions -= 1;
-            drop(inner);
-            self.state.quiescent.notify_waiters();
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_work
+                .remove(&self.pending_id)
+                .is_some();
+            if removed {
+                self.state.quiescent.notify_waiters();
+                self.state.work_released.notify_waiters();
+            }
         }
     }
 }
@@ -157,9 +247,30 @@ pub(crate) struct VisitorRoute {
     admission: ActiveVisitorAdmission,
 }
 
+impl std::fmt::Debug for VisitorRoute {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VisitorRoute")
+            .field("pending_id", &self.admission.pending_id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl VisitorRoute {
     pub(crate) fn connection(&self) -> Arc<RelayTunnel> {
         self.connection.connection()
+    }
+
+    pub(crate) async fn run_pending<F>(&mut self, future: F) -> Result<F::Output, Aborted>
+    where
+        F: Future,
+    {
+        let registration = self
+            .admission
+            .abort_registration
+            .take()
+            .expect("pending Visitor placement abort registration is consumed once");
+        Abortable::new(future, registration).await
     }
 
     #[cfg(test)]
@@ -190,7 +301,10 @@ impl ActiveVisitorWork {
             .abort_registration
             .take()
             .expect("active Visitor work abort registration is consumed once");
-        Abortable::new(future, registration).await
+        // Drop the inner future (and its sockets/Tunnel streams) before `self` drops and notifies release.
+        let output = Abortable::new(future, registration).await;
+        drop(self);
+        output
     }
 }
 
@@ -208,6 +322,7 @@ impl Drop for ActiveVisitorWork {
             .is_some();
         if removed {
             self.state.quiescent.notify_waiters();
+            self.state.work_released.notify_waiters();
             self.state.reported_state_changed.notify_one();
         }
     }
@@ -222,6 +337,8 @@ pub(crate) struct TunnelRouter {
     callers: TunnelPool,
     // std lock so registration, revocation, and drop cleanup stay synchronous.
     visitor_work: Arc<ActiveVisitorWorkState>,
+    /// Serializes authorization commits through cleanup wait without blocking unrelated routing.
+    commit_lock: Arc<tokio::sync::Mutex<()>>,
     next_stream_id: Arc<AtomicU64>,
     accepting_tunnel_connections: Arc<AtomicBool>,
     tunnel_connection_admission: TunnelConnectionAdmission,
@@ -278,7 +395,12 @@ impl TunnelRouter {
 
     /// Whether new Visitor placement could still be admitted.
     pub(crate) fn admits_new_visitor_work(&self) -> bool {
-        self.begin_active_visitor_admission().is_some()
+        !self
+            .visitor_work
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sealed
     }
 
     /// Charge both legs of a link that is about to commit, the caller's first. `None` once
@@ -298,18 +420,40 @@ impl TunnelRouter {
         Some([(); 2].map(|()| LinkLegCharge(self.visitor_work.clone())))
     }
 
-    pub(super) fn begin_active_visitor_admission(&self) -> Option<ActiveVisitorAdmission> {
+    fn reserve_pending_visitor_work(
+        &self,
+        snapshot: &Arc<AuthorizationSnapshot>,
+        public_hostname: PublicHostname,
+        visitor_source: IpAddr,
+        endpoint_identity: EndpointIdentity,
+    ) -> Result<ActiveVisitorAdmission, TunnelRouteOutcome> {
         let mut inner = self
             .visitor_work
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if inner.sealed {
-            return None;
+            return Err(TunnelRouteOutcome::ShuttingDown);
         }
-        inner.pending_admissions += 1;
-        Some(ActiveVisitorAdmission {
+        if !Arc::ptr_eq(snapshot, &self.authorization.current()) {
+            return Err(TunnelRouteOutcome::Superseded);
+        }
+        let pending_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        inner.pending_work.insert(
+            pending_id,
+            PendingVisitorWorkRecord {
+                public_hostname,
+                visitor_source,
+                endpoint_identity,
+                abort_handle,
+                abort_requested: false,
+            },
+        );
+        Ok(ActiveVisitorAdmission {
+            pending_id,
             state: self.visitor_work.clone(),
+            abort_registration: Some(abort_registration),
             pending: true,
         })
     }
@@ -354,13 +498,16 @@ impl TunnelRouter {
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
-                    pending_admissions: 0,
+                    pending_work: HashMap::new(),
+                    redirects: HashMap::new(),
                     link_legs: 0,
                     sealed: false,
                 }),
                 quiescent: Notify::new(),
+                work_released: Notify::new(),
                 reported_state_changed: Arc::new(Notify::new()),
             }),
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_stream_id: Arc::new(AtomicU64::new(1)),
             accepting_tunnel_connections: Arc::new(AtomicBool::new(true)),
             tunnel_connection_admission,
@@ -429,13 +576,16 @@ impl TunnelRouter {
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
-                    pending_admissions: 0,
+                    pending_work: HashMap::new(),
+                    redirects: HashMap::new(),
                     link_legs: 0,
                     sealed: false,
                 }),
                 quiescent: Notify::new(),
+                work_released: Notify::new(),
                 reported_state_changed: Arc::new(Notify::new()),
             }),
+            commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_stream_id: Arc::new(AtomicU64::new(1)),
             accepting_tunnel_connections: Arc::new(AtomicBool::new(true)),
             tunnel_connection_admission,
@@ -466,6 +616,7 @@ impl TunnelRouter {
 
     /// The redirect decision for `public_hostname` and canonical `source` from the current
     /// snapshot, regardless of connected Tunnel connections.
+    #[cfg(test)]
     pub(crate) fn http_redirect_for_public_hostname(
         &self,
         public_hostname: &PublicHostname,
@@ -474,6 +625,48 @@ impl TunnelRouter {
         self.authorization
             .current()
             .http_redirect_for_public_hostname(public_hostname, source)
+    }
+
+    /// Decide an HTTP redirect under the same lock as authorization commits and, when enabled,
+    /// register it so a concurrent withdrawal cancels and awaits its socket close.
+    pub(super) fn decide_and_register_http_redirect(
+        &self,
+        public_hostname: &PublicHostname,
+        source: IpAddr,
+        cancel: RedirectCancel,
+    ) -> (
+        super::http_redirect::HostnameRedirect,
+        Option<ActiveHttpRedirect>,
+    ) {
+        let mut inner = self
+            .visitor_work
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let redirect = self
+            .authorization
+            .current()
+            .http_redirect_for_public_hostname(public_hostname, source);
+        if redirect != super::http_redirect::HostnameRedirect::Enabled {
+            return (redirect, None);
+        }
+        let redirect_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        inner.redirects.insert(
+            redirect_id,
+            ActiveHttpRedirectRecord {
+                public_hostname: public_hostname.clone(),
+                visitor_source: source,
+                cancel,
+                abort_requested: false,
+            },
+        );
+        (
+            redirect,
+            Some(ActiveHttpRedirect {
+                redirect_id,
+                state: self.visitor_work.clone(),
+            }),
+        )
     }
 
     #[cfg(test)]
@@ -534,19 +727,42 @@ impl TunnelRouter {
         &self,
         prepared: PreparedAuthorization,
     ) -> LiveWorkDispatch {
+        let _commit = self.commit_lock.lock().await;
         let previous = self.authorization.current();
         // Hold the pools write lock across snapshot commit and realignment so
         // concurrent route/register cannot observe new Tunnel indices against
         // the previous pool layout. Readers acquire this lock before reading
         // the authorization snapshot for the same reason.
         let mut pools = self.tunnel_pools.write().await;
-        let next = {
-            let _visitor_work = self
+        let (next, streams_reset, cancelled) = {
+            let mut inner = self
                 .visitor_work
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.authorization.commit(prepared)
+            let next = self.authorization.commit(prepared);
+            let pending = cancel_pending_matching(&mut inner.pending_work, |pending| {
+                !pending_remains_authorized(pending, &next)
+            });
+            let (streams_reset, streams) =
+                cancel_streams_matching(&mut inner.work, &mut |stream| {
+                    !stream_remains_authorized(stream, &next)
+                });
+            let redirects = cancel_redirects_matching(&mut inner.redirects, |redirect| {
+                next.http_redirect_for_public_hostname(
+                    &redirect.public_hostname,
+                    redirect.visitor_source,
+                ) != super::http_redirect::HostnameRedirect::Enabled
+            });
+            (
+                next,
+                streams_reset,
+                CancelledVisitorWork {
+                    pending,
+                    streams,
+                    redirects,
+                },
+            )
         };
         // In the same step, under the same lock as link commits: nothing the old policy allowed
         // and the new one does not outlives this commit. First, while every connection is still
@@ -634,8 +850,9 @@ impl TunnelRouter {
         }
         drop(pools);
 
-        let streams_reset =
-            self.reset_streams_matching(|stream| !stream_remains_authorized(stream, &next));
+        // Await release of cancelled pending placements and active streams after releasing
+        // `tunnel_pools` so unrelated routing, joins, and cleanup proceed unimpeded.
+        self.wait_work_released(&cancelled).await;
 
         LiveWorkDispatch {
             connections_closed,
@@ -648,9 +865,9 @@ impl TunnelRouter {
         public_hostname: &PublicHostname,
         visitor_source: IpAddr,
     ) -> TunnelRouteOutcome {
-        let Some(admission) = self.begin_active_visitor_admission() else {
+        if !self.admits_new_visitor_work() {
             return TunnelRouteOutcome::ShuttingDown;
-        };
+        }
         // Lock pools before reading authorization so the index→pool view stays
         // coherent with replace_authorization's write-locked swap+realign.
         let pools = self.tunnel_pools.read().await;
@@ -667,6 +884,15 @@ impl TunnelRouter {
         drop(pools);
         let Some(connection) = pool.select_connection().await else {
             return TunnelRouteOutcome::NoActiveTunnelConnection;
+        };
+        let admission = match self.reserve_pending_visitor_work(
+            &snapshot,
+            public_hostname.clone(),
+            visitor_source,
+            connection.endpoint_identity().clone(),
+        ) {
+            Ok(admission) => admission,
+            Err(outcome) => return outcome,
         };
         TunnelRouteOutcome::Connected(VisitorRoute {
             connection,
@@ -841,24 +1067,17 @@ impl TunnelRouter {
         visitor_source: IpAddr,
         route: VisitorRoute,
         active_stream_permit: OwnedSemaphorePermit,
-    ) -> Result<ActiveVisitorWork, VisitorWorkRejection> {
-        let VisitorRoute {
-            connection,
-            authorization,
-            mut admission,
-        } = route;
+    ) -> Result<ActiveVisitorWork, (VisitorWorkRejection, VisitorRoute)> {
         let mut inner = self
             .visitor_work
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.pending_admissions -= 1;
-        admission.pending = false;
         let snapshot = self.authorization.current();
-        let remains_current_and_authorized = Arc::ptr_eq(&authorization, &snapshot)
+        let remains_current_and_authorized = Arc::ptr_eq(&route.authorization, &snapshot)
             && match (
                 snapshot.tunnel_index_for_public_hostname(public_hostname),
-                snapshot.tunnel_index_for_endpoint_identity(connection.endpoint_identity()),
+                snapshot.tunnel_index_for_endpoint_identity(route.connection.endpoint_identity()),
             ) {
                 (Some(hostname_tunnel), Some(identity_tunnel)) => {
                     hostname_tunnel == identity_tunnel
@@ -873,9 +1092,16 @@ impl TunnelRouter {
                 VisitorWorkRejection::Unauthorized
             };
             drop(inner);
-            self.visitor_work.quiescent.notify_waiters();
-            return Err(rejection);
+            // Keep `route` pending until the caller drops its Tunnel stream and Visitor socket.
+            return Err((rejection, route));
         }
+        let VisitorRoute {
+            connection,
+            authorization: _,
+            mut admission,
+        } = route;
+        inner.pending_work.remove(&admission.pending_id);
+        admission.pending = false;
         Ok(self.register_active_visitor_work_locked(
             &mut inner,
             public_hostname.clone(),
@@ -1079,7 +1305,7 @@ impl TunnelRouter {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.in_flight() > 0 || inner.pending_admissions > 0
+        inner.in_flight() > 0 || !inner.pending_work.is_empty()
     }
 
     pub(crate) async fn wait_quiescent(&self) {
@@ -1093,9 +1319,43 @@ impl TunnelRouter {
                     .inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                inner.in_flight() == 0 && inner.pending_admissions == 0
+                inner.in_flight() == 0 && inner.pending_work.is_empty()
             };
             if quiescent {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_work_released(&self, cancelled: &CancelledVisitorWork) {
+        if cancelled.is_empty() {
+            return;
+        }
+        loop {
+            let notified = self.visitor_work.work_released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let released = {
+                let inner = self
+                    .visitor_work
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cancelled
+                    .pending
+                    .iter()
+                    .all(|id| !inner.pending_work.contains_key(id))
+                    && cancelled
+                        .streams
+                        .iter()
+                        .all(|id| !inner.work.contains_key(id))
+                    && cancelled
+                        .redirects
+                        .iter()
+                        .all(|id| !inner.redirects.contains_key(id))
+            };
+            if released {
                 return;
             }
             notified.await;
@@ -1153,28 +1413,99 @@ fn reset_streams_matching(
     streams: &mut HashMap<u64, ActiveVisitorWorkRecord>,
     should_reset: &mut impl FnMut(&ActiveVisitorWorkRecord) -> bool,
 ) -> usize {
+    cancel_streams_matching(streams, should_reset).0
+}
+
+fn cancel_streams_matching(
+    streams: &mut HashMap<u64, ActiveVisitorWorkRecord>,
+    should_reset: &mut impl FnMut(&ActiveVisitorWorkRecord) -> bool,
+) -> (usize, Vec<u64>) {
     let mut reset = 0;
-    for stream in streams.values_mut() {
-        if !stream.abort_requested && should_reset(stream) {
-            stream.abort_requested = true;
-            stream.abort_handle.abort();
-            reset += 1;
+    let mut affected = Vec::new();
+    for (&id, stream) in streams.iter_mut() {
+        if should_reset(stream) {
+            if !stream.abort_requested {
+                stream.abort_requested = true;
+                stream.abort_handle.abort();
+                reset += 1;
+            }
+            affected.push(id);
         }
     }
-    reset
+    (reset, affected)
+}
+
+fn cancel_pending_matching(
+    pending: &mut HashMap<u64, PendingVisitorWorkRecord>,
+    mut should_cancel: impl FnMut(&PendingVisitorWorkRecord) -> bool,
+) -> Vec<u64> {
+    let mut affected = Vec::new();
+    for (&id, record) in pending.iter_mut() {
+        if should_cancel(record) {
+            if !record.abort_requested {
+                record.abort_requested = true;
+                record.abort_handle.abort();
+            }
+            affected.push(id);
+        }
+    }
+    affected
+}
+
+fn cancel_redirects_matching(
+    redirects: &mut HashMap<u64, ActiveHttpRedirectRecord>,
+    mut should_cancel: impl FnMut(&ActiveHttpRedirectRecord) -> bool,
+) -> Vec<u64> {
+    let mut affected = Vec::new();
+    for (&id, record) in redirects.iter_mut() {
+        if should_cancel(record) {
+            if !record.abort_requested {
+                record.abort_requested = true;
+                record.cancel.cancel();
+            }
+            affected.push(id);
+        }
+    }
+    affected
 }
 
 fn stream_remains_authorized(
     stream: &ActiveVisitorWorkRecord,
     snapshot: &AuthorizationSnapshot,
 ) -> bool {
+    route_remains_authorized(
+        &stream.public_hostname,
+        stream.visitor_source,
+        &stream.endpoint_identity,
+        snapshot,
+    )
+}
+
+fn pending_remains_authorized(
+    pending: &PendingVisitorWorkRecord,
+    snapshot: &AuthorizationSnapshot,
+) -> bool {
+    route_remains_authorized(
+        &pending.public_hostname,
+        pending.visitor_source,
+        &pending.endpoint_identity,
+        snapshot,
+    )
+}
+
+fn route_remains_authorized(
+    public_hostname: &PublicHostname,
+    visitor_source: IpAddr,
+    endpoint_identity: &EndpointIdentity,
+    snapshot: &AuthorizationSnapshot,
+) -> bool {
     match (
-        snapshot.tunnel_index_for_public_hostname(&stream.public_hostname),
-        snapshot.tunnel_index_for_endpoint_identity(&stream.endpoint_identity),
+        snapshot.tunnel_index_for_public_hostname(public_hostname),
+        snapshot.tunnel_index_for_endpoint_identity(endpoint_identity),
     ) {
         (Some(hostname_tunnel), Some(identity_tunnel)) => {
             hostname_tunnel == identity_tunnel
-                && snapshot.allows_visitor_source(hostname_tunnel, stream.visitor_source)
+                && snapshot.allows_visitor_source(hostname_tunnel, visitor_source)
         }
         _ => false,
     }
@@ -1508,6 +1839,7 @@ mod tests {
                     permit
                 )
                 .err()
+                .map(|(rejection, _)| rejection)
                 == Some(super::VisitorWorkRejection::Unauthorized),
             "registration after commit must reject a route from the prior snapshot"
         );
@@ -1569,6 +1901,7 @@ mod tests {
                     permit
                 )
                 .err()
+                .map(|(rejection, _)| rejection)
                 == Some(super::VisitorWorkRejection::ShuttingDown),
             "registration after shutdown seals admission must fail"
         );
@@ -3195,32 +3528,142 @@ mod tests {
             panic!("route should succeed before narrowing");
         };
 
-        let dispatch = router
-            .replace_authorization(
-                &relay_hostname("tunnel.example.test"),
-                &[(
-                    RelayTunnelConfig {
-                        id: Some(TunnelId::parse("tunnel-1").unwrap()),
-                        public_hostnames: vec![hostname.clone().into()],
-                        authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
-                        http_redirect: true,
-                        visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
-                    },
-                    None,
-                )],
+        let mut old_route = old_route;
+        let router_for_replace = router.clone();
+        let hostname_for_replace = hostname.clone();
+        let id_for_replace = id.endpoint_identity.clone();
+        let mut replace = tokio::spawn(async move {
+            router_for_replace
+                .replace_authorization(
+                    &relay_hostname("tunnel.example.test"),
+                    &[(
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                            public_hostnames: vec![hostname_for_replace.into()],
+                            authorized_endpoint_identities: vec![id_for_replace],
+                            http_redirect: true,
+                            visitor_networks: Some(vec!["203.0.113.0/24".parse().unwrap()]),
+                        },
+                        None,
+                    )],
+                )
+                .await
+        });
+
+        // Narrowing cancels the queued placement immediately and waits for its release.
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                old_route.run_pending(std::future::pending::<()>()),
             )
-            .await?;
-        assert_eq!(dispatch.streams_reset, 0);
+            .await
+            .expect("narrowing must cancel pending placement")
+            .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(50), &mut replace)
+                .await
+                .is_err(),
+            "narrowing must await release of cancelled pending placement"
+        );
 
         let permit = Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()
             .unwrap();
-        assert_eq!(
-            router
-                .register_active_visitor_work(&hostname, source, old_route, permit)
-                .err(),
-            Some(super::VisitorWorkRejection::Unauthorized)
+        let (rejection, old_route) = router
+            .register_active_visitor_work(&hostname, source, old_route, permit)
+            .err()
+            .expect("stale route registration must be rejected");
+        assert_eq!(rejection, super::VisitorWorkRejection::Unauthorized);
+        drop(old_route);
+
+        let dispatch = timeout(Duration::from_secs(1), replace)
+            .await
+            .expect("narrowing must complete once rejected pending route drops")
+            .expect("replace task")?;
+        assert_eq!(dispatch.streams_reset, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replace_authorization_awaits_cancelled_stream_release_without_blocking_unrelated_routes()
+    -> io::Result<()> {
+        let id = generate_test_endpoint_identity()?;
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("tunnel.example.test"),
+            &[RelayTunnelConfig {
+                id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                public_hostnames: vec![
+                    public_hostname("revoked.example.test").into(),
+                    public_hostname("keep.example.test").into(),
+                ],
+                authorized_endpoint_identities: vec![id.endpoint_identity.clone()],
+                http_redirect: true,
+                visitor_networks: None,
+            }],
+        )?;
+        let fixture = TunnelConnectionFixture::connect(&id).await?;
+        router.register(fixture.relay_connection).await;
+        let policy =
+            super::super::admission::RelayAdmissionPolicy::new(RelayAdmissionLimits::for_test());
+
+        let (revoked_work, _conn) =
+            admitted_work(&router, &policy, &public_hostname("revoked.example.test")).await;
+        let (keep_work, _conn) =
+            admitted_work(&router, &policy, &public_hostname("keep.example.test")).await;
+        let keep_task = tokio::spawn(keep_work.run(std::future::pending::<()>()));
+
+        // Start withdrawal while `revoked_work` has not yet been dropped; it must not return early.
+        let withdraw_router = router.clone();
+        let withdraw_id = id.endpoint_identity.clone();
+        let mut withdraw = tokio::spawn(async move {
+            withdraw_router
+                .replace_authorization(
+                    &relay_hostname("tunnel.example.test"),
+                    &[(
+                        RelayTunnelConfig {
+                            id: Some(TunnelId::parse("tunnel-1").unwrap()),
+                            public_hostnames: vec![public_hostname("keep.example.test").into()],
+                            authorized_endpoint_identities: vec![withdraw_id],
+                            http_redirect: true,
+                            visitor_networks: None,
+                        },
+                        None,
+                    )],
+                )
+                .await
+        });
+
+        assert!(
+            timeout(Duration::from_millis(50), &mut withdraw)
+                .await
+                .is_err(),
+            "withdrawal must wait until cancelled active work is dropped"
         );
+
+        // While withdrawal awaits cleanup, unrelated routing must not be blocked on pools lock.
+        let keep_route = timeout(
+            Duration::from_secs(1),
+            router.route_tunnel_connection(
+                &public_hostname("keep.example.test"),
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ),
+        )
+        .await
+        .expect("unrelated routing must progress while withdrawal awaits cleanup");
+        assert!(matches!(keep_route, TunnelRouteOutcome::Connected(_)));
+        drop(keep_route);
+
+        // Releasing the cancelled work completes withdrawal.
+        drop(revoked_work);
+        let dispatch = timeout(Duration::from_secs(1), withdraw)
+            .await
+            .expect("withdrawal must finish once cancelled work drops")
+            .expect("withdrawal task")?;
+        assert_eq!(dispatch.streams_reset, 1);
+        assert_eq!(router.active_stream_count(), 1);
+        assert!(!keep_task.is_finished());
+        keep_task.abort();
         Ok(())
     }
 }

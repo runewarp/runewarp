@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use self::decision::Decision;
 pub(crate) use self::decision::HostnameRedirect;
 use super::admission::{AcceptBackoff, VisitorAdmissionPermit};
-use super::tunnel_router::TunnelRouter;
+use super::tunnel_router::{ActiveHttpRedirect, RedirectCancel, TunnelRouter};
 use crate::metrics::{HttpRedirectOutcome, RelayMetrics};
 use crate::proxy_protocol::read_proxy_v2;
 use crate::shutdown::OrderlyShutdown;
@@ -79,6 +79,15 @@ struct RedirectContext {
     limits: HttpRedirectLimits,
     global: Arc<Semaphore>,
     by_source: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    #[cfg(test)]
+    write_pause: Arc<Mutex<Option<WritePause>>>,
+}
+
+#[cfg(test)]
+struct WritePause {
+    hostname: String,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// Bound redirect listeners, ready to serve once the Relay runs.
@@ -128,6 +137,8 @@ impl HttpRedirectListeners {
                 trusted_networks,
                 global: Arc::new(Semaphore::new(limits.max_connections)),
                 by_source: Arc::new(Mutex::new(HashMap::new())),
+                #[cfg(test)]
+                write_pause: Arc::default(),
                 limits,
             }),
         })
@@ -138,6 +149,11 @@ impl HttpRedirectListeners {
             .iter()
             .filter_map(|listener| listener.local_addr().ok())
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_pause_handle(&self) -> RedirectWritePauseHandle {
+        RedirectWritePauseHandle(self.context.write_pause.clone())
     }
 
     /// Accept until shutdown or drain starts, then drop the listeners at once. Connections
@@ -179,6 +195,33 @@ impl HttpRedirectListeners {
             () = async { while connections.join_next().await.is_some() {} } => {}
             () = shutdown.wait_for_fast() => {}
         }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct RedirectWritePauseHandle(Arc<Mutex<Option<WritePause>>>);
+
+#[cfg(test)]
+impl RedirectWritePauseHandle {
+    pub(crate) fn pause_next(
+        &self,
+        hostname: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(WritePause {
+            hostname: hostname.to_owned(),
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
     }
 }
 
@@ -245,31 +288,83 @@ async fn serve_connection(
         return HttpRedirectOutcome::AdmissionLimited;
     }
 
+    let active_redirect = Arc::new(Mutex::new(None::<ActiveHttpRedirect>));
     let decided = Arc::new(Mutex::new(None::<HttpRedirectOutcome>));
-    let gate = WriteGate::default();
-    let io = GatedIo {
-        inner: stream,
-        gate: gate.clone(),
+    let cancel = RedirectCancel::default();
+    let gate = WriteGate::new(cancel.clone());
+    // Bind `permit` inside this block after `active_redirect` so normal completion, cancellation,
+    // timeout, and task abort all drop the socket and admission permit before `ActiveHttpRedirect`
+    // notifies a waiting authorization withdrawal.
+    let served = {
+        let _permit = permit;
+        let io = GatedIo {
+            inner: stream,
+            gate: gate.clone(),
+            #[cfg(test)]
+            pause: None,
+            #[cfg(test)]
+            pause_slot: context.write_pause.clone(),
+            #[cfg(test)]
+            decided_hostname: Arc::new(Mutex::new(None)),
+        };
+        #[cfg(test)]
+        let service_hostname = io.decided_hostname.clone();
+        let service_context = context.clone();
+        let service_decided = decided.clone();
+        let service_active = active_redirect.clone();
+        let service_cancel = cancel.clone();
+        let service =
+            hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                // The body is never polled, so hyper never sends `100 Continue` and never reads it.
+                let (outcome, response, guard) =
+                    respond(&service_context, &request, source, &service_cancel);
+                #[cfg(test)]
+                if outcome == HttpRedirectOutcome::Redirected
+                    && let Some(parsed) = decision::parse_request(&request)
+                {
+                    *service_hostname
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(parsed.hostname.as_str().to_owned());
+                }
+                *service_active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = guard;
+                *service_decided
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                gate.open();
+                std::future::ready(Ok::<_, std::convert::Infallible>(response))
+            });
+        let conn = hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            // No `Date`, so unknown and revoked hostnames get byte-identical answers.
+            .auto_date_header(false)
+            .max_buf_size(MAX_BUF_SIZE)
+            .serve_connection(hyper_util::rt::TokioIo::new(io), service);
+        tokio::select! {
+            biased;
+            () = cancel.wait_cancelled() => Err(()),
+            result = conn => Ok(result),
+        }
     };
-    let service_context = context.clone();
-    let service_decided = decided.clone();
-    let service =
-        hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-            // The body is never polled, so hyper never sends `100 Continue` and never reads it.
-            let response = respond(&service_context, &request, source);
-            *service_decided
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(response.0);
-            gate.open();
-            std::future::ready(Ok::<_, std::convert::Infallible>(response.1))
-        });
-    let result = hyper::server::conn::http1::Builder::new()
-        .keep_alive(false)
-        // No `Date`, so unknown and revoked hostnames get byte-identical answers.
-        .auto_date_header(false)
-        .max_buf_size(MAX_BUF_SIZE)
-        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
-        .await;
+    // `conn` (its `TcpStream` inside `GatedIo`) and `permit` are already dropped here. Release
+    // the active-redirect registration now so a waiting authorization withdrawal observes both
+    // socket closure and admission capacity release before returning.
+    drop(
+        active_redirect
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take(),
+    );
+    let Ok(result) = served else {
+        return HttpRedirectOutcome::IoError;
+    };
+    if let Err(error) = &result
+        && is_cancel_refusal(error)
+    {
+        return HttpRedirectOutcome::IoError;
+    }
     let decided = *decided
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -312,17 +407,27 @@ fn respond<B>(
     context: &RedirectContext,
     request: &http::Request<B>,
     source: IpAddr,
-) -> (HttpRedirectOutcome, http::Response<Empty<Bytes>>) {
+    cancel: &RedirectCancel,
+) -> (
+    HttpRedirectOutcome,
+    http::Response<Empty<Bytes>>,
+    Option<ActiveHttpRedirect>,
+) {
     let ready = !context.managed || context.tunnel_router.first_apply_completed();
+    let mut active = None;
     let decision = decision::decide(
         request,
         &context.relay_hostname,
         context.https_port,
         ready,
         |hostname| {
-            context
-                .tunnel_router
-                .http_redirect_for_public_hostname(hostname, source)
+            let (redirect, guard) = context.tunnel_router.decide_and_register_http_redirect(
+                hostname,
+                source,
+                cancel.clone(),
+            );
+            active = guard;
+            redirect
         },
     );
     let outcome = match &decision {
@@ -356,25 +461,39 @@ fn respond<B>(
             }
             Err(_) => {
                 *response.status_mut() = http::StatusCode::BAD_REQUEST;
-                return (HttpRedirectOutcome::BadRequest, response);
+                return (HttpRedirectOutcome::BadRequest, response, None);
             }
         }
     }
-    (outcome, response)
+    (outcome, response, active)
 }
 
 /// Opens once the service has produced a response. Until then every write fails, so hyper's
 /// own `400` or `431` for an unparsable or oversized head never reaches the peer.
-#[derive(Clone, Default)]
-struct WriteGate(Arc<AtomicBool>);
+#[derive(Clone)]
+struct WriteGate {
+    open: Arc<AtomicBool>,
+    cancel: RedirectCancel,
+}
 
 impl WriteGate {
+    fn new(cancel: RedirectCancel) -> Self {
+        Self {
+            open: Arc::new(AtomicBool::new(false)),
+            cancel,
+        }
+    }
+
     fn open(&self) {
-        self.0.store(true, Ordering::Release);
+        self.open.store(true, Ordering::Release);
     }
 
     fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.open.load(Ordering::Acquire)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 }
 
@@ -390,14 +509,26 @@ impl std::fmt::Display for GateRefused {
 
 impl std::error::Error for GateRefused {}
 
-fn is_gate_refusal(error: &hyper::Error) -> bool {
+/// The write a withdrawn authorization cancelled, recognisable in hyper's error chain by type.
+#[derive(Debug)]
+struct RedirectCancelled;
+
+impl std::fmt::Display for RedirectCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("http redirect cancelled by authorization withdrawal")
+    }
+}
+
+impl std::error::Error for RedirectCancelled {}
+
+fn has_error_source<T: std::error::Error + 'static>(error: &hyper::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
-        if current.is::<GateRefused>()
+        if current.is::<T>()
             || current
                 .downcast_ref::<io::Error>()
                 .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<GateRefused>())
+                .is_some_and(|inner| inner.is::<T>())
         {
             return true;
         }
@@ -406,9 +537,23 @@ fn is_gate_refusal(error: &hyper::Error) -> bool {
     false
 }
 
+fn is_gate_refusal(error: &hyper::Error) -> bool {
+    has_error_source::<GateRefused>(error)
+}
+
+fn is_cancel_refusal(error: &hyper::Error) -> bool {
+    has_error_source::<RedirectCancelled>(error)
+}
+
 struct GatedIo {
     inner: TcpStream,
     gate: WriteGate,
+    #[cfg(test)]
+    pause: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pause_slot: Arc<Mutex<Option<WritePause>>>,
+    #[cfg(test)]
+    decided_hostname: Arc<Mutex<Option<String>>>,
 }
 
 impl AsyncRead for GatedIo {
@@ -427,17 +572,79 @@ impl AsyncWrite for GatedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.gate.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                RedirectCancelled,
+            )));
+        }
         if !self.gate.is_open() {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, GateRefused)));
+        }
+        #[cfg(test)]
+        {
+            if self.pause.is_none() {
+                let hostname = self
+                    .decided_hostname
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(hostname) = hostname {
+                    let taken = {
+                        let mut slot = self
+                            .pause_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if slot
+                            .as_ref()
+                            .is_some_and(|pause| pause.hostname == hostname)
+                        {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pause) = taken {
+                        let _ = pause.reached.send(());
+                        self.pause = Some(pause.resume);
+                    }
+                }
+            }
+            if let Some(resume) = self.pause.as_mut() {
+                match Pin::new(resume).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(_) => {
+                        self.pause = None;
+                        if self.gate.is_cancelled() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                RedirectCancelled,
+                            )));
+                        }
+                    }
+                }
+            }
         }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.gate.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                RedirectCancelled,
+            )));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.gate.is_cancelled() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                RedirectCancelled,
+            )));
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

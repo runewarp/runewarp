@@ -424,6 +424,15 @@ impl VisitorIntake {
                         .min(tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT),
                 }));
             }
+            TunnelRouteOutcome::Superseded => {
+                runtime_log::relay_route(
+                    public_hostname.as_str(),
+                    RelayRouteOutcome::RejectedUnauthorized,
+                );
+                visitor.reject(VisitorRejectReason::UnauthorizedHostname);
+                trace.finish("rejected");
+                return None;
+            }
             outcome @ (TunnelRouteOutcome::NoActiveTunnelConnection
             | TunnelRouteOutcome::ShuttingDown) => {
                 #[cfg(test)]
@@ -515,7 +524,7 @@ impl VisitorIntake {
         let TunnelBoundVisitor {
             public_hostname,
             buffered_bytes,
-            route: tunnel_connection,
+            route: mut tunnel_connection,
             addresses,
             record:
                 VisitorRecord {
@@ -526,6 +535,8 @@ impl VisitorIntake {
         let pending_open_permit = match self.admission_policy.try_admit_pending_stream_open() {
             Ok(permit) => permit,
             Err(rejection) => {
+                drop(visitor_stream);
+                drop(tunnel_connection);
                 self.admission_policy.report_saturation(rejection);
                 visitor.reject(VisitorRejectReason::AdmissionPendingStreamOpen);
                 trace.finish("rejected");
@@ -539,12 +550,31 @@ impl VisitorIntake {
         let stream_open_span =
             tracing::info_span!(target: TARGET, parent: trace.span(), "stream_open");
         let open_started = std::time::Instant::now();
+        let connection = tunnel_connection.connection();
         let open_result = tunnel_connection
-            .connection()
-            .open_tunnel_stream(self.admission_policy.limits().stream_open_timeout)
-            .instrument(stream_open_span.clone())
+            .run_pending(
+                connection
+                    .open_tunnel_stream(self.admission_policy.limits().stream_open_timeout)
+                    .instrument(stream_open_span.clone()),
+            )
             .await;
         let stream_open = open_started.elapsed();
+        let open_result = match open_result {
+            Ok(result) => result,
+            Err(_) => {
+                drop(stream_open_span);
+                drop(pending_open_permit);
+                drop(visitor_stream);
+                drop(tunnel_connection);
+                runtime_log::relay_route(
+                    public_hostname.as_str(),
+                    RelayRouteOutcome::RejectedUnauthorized,
+                );
+                visitor.reject(VisitorRejectReason::UnauthorizedHostname);
+                trace.finish("rejected");
+                return None;
+            }
+        };
         if open_result.is_err() {
             crate::trace_export::set_error_status(&stream_open_span);
         }
@@ -571,6 +601,8 @@ impl VisitorIntake {
             Ok(stream) => stream,
             Err(_) => {
                 drop(pending_open_permit);
+                drop(visitor_stream);
+                drop(tunnel_connection);
                 runtime_log::relay_route(
                     public_hostname.as_str(),
                     RelayRouteOutcome::NoActiveTunnelConnection,
@@ -591,6 +623,8 @@ impl VisitorIntake {
             Err(rejection) => {
                 drop(pending_open_permit);
                 drop(stream);
+                drop(visitor_stream);
+                drop(tunnel_connection);
                 self.admission_policy.report_saturation(rejection);
                 visitor.reject(VisitorRejectReason::AdmissionActiveRoutedStream);
                 trace.finish("rejected");
@@ -612,8 +646,12 @@ impl VisitorIntake {
             active_stream_permit,
         ) {
             Ok(work) => work,
-            Err(rejection) => {
+            Err((rejection, route)) => {
+                // Release the Tunnel stream and Visitor socket before dropping `route` so any
+                // waiting withdrawal sees forwarding resources closed before completion.
                 drop(stream);
+                drop(visitor_stream);
+                drop(route);
                 visitor.reject(match rejection {
                     VisitorWorkRejection::ShuttingDown => VisitorRejectReason::Shutdown,
                     VisitorWorkRejection::Unauthorized => VisitorRejectReason::UnauthorizedHostname,
@@ -628,13 +666,13 @@ impl VisitorIntake {
         visitor.placed(stream_open);
         Some(AfterVisitorSpan::Placed(Box::new(PlacedVisitor {
             router,
-            work,
             stream,
             tunnel,
             addresses,
             buffered_bytes,
             visitor_stream,
             visitor,
+            work,
         })))
     }
 }
@@ -684,12 +722,13 @@ enum RoutedVisitor {
 }
 
 /// A Visitor routed to a Tunnel connection, not yet placed on a Tunnel stream.
+/// `route` stays last so unpolled drop releases everything else before pending cleanup notifies.
 struct TunnelBoundVisitor {
     public_hostname: PublicHostname,
     buffered_bytes: Vec<u8>,
-    route: VisitorRoute,
     addresses: VisitorTcpAddresses,
     record: VisitorRecord,
+    route: VisitorRoute,
 }
 
 /// A Visitor whose Public hostname the current Authorization snapshot does not own. It is
@@ -723,9 +762,10 @@ async fn wait_for_shutdown(shutdown: Option<crate::shutdown::OrderlyShutdown>) {
 }
 
 /// A placed Visitor, proxied over its Tunnel stream until either side closes.
+/// `work` stays last so even an unpolled drop closes `stream` and `visitor_stream` before
+/// releasing the active-work tracking record.
 struct PlacedVisitor {
     router: TunnelRouter,
-    work: ActiveVisitorWork,
     stream: RelayTunnelStream,
     /// The Tunnel connection carrying `stream`.
     tunnel: Arc<RelayTunnel>,
@@ -733,6 +773,7 @@ struct PlacedVisitor {
     buffered_bytes: Vec<u8>,
     visitor_stream: TcpStream,
     visitor: VisitorTracker,
+    work: ActiveVisitorWork,
 }
 
 impl PlacedVisitor {
@@ -4492,6 +4533,92 @@ mod tests {
         .await
         .map_err(|_| timeout_error("b_kept should still receive bytes"))??;
         assert_eq!(&reply_b, b"still-b");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hostname_withdrawal_cancels_queued_open_tunnel_stream_and_awaits_release()
+    -> io::Result<()> {
+        let endpoint_identity = generate_test_endpoint_identity()?;
+        let router = TunnelRouter::configured_managed(
+            &relay_hostname("Tunnel.Example.Test."),
+            &[RelayTunnelConfig {
+                id: Some(crate::TunnelId::parse("tunnel-1").unwrap()),
+                public_hostnames: vec![public_hostname("app.example.test").into()],
+                authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
+                http_redirect: true,
+                visitor_networks: None,
+            }],
+        )?;
+        let fixture =
+            TunnelConnectionFixture::connect_with_stream_budget(&endpoint_identity, 1).await?;
+        router.register(fixture.relay_connection.clone()).await;
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            stream_open_timeout: Duration::from_secs(30),
+            max_pending_stream_opens: 1,
+            ..RelayAdmissionLimits::for_test()
+        });
+        let intake = VisitorIntake::new(
+            relay_hostname("Tunnel.Example.Test."),
+            router.clone(),
+            None,
+            policy.clone(),
+        )?;
+
+        // Hold the sole Visitor credit so the next Visitor queues inside open_tunnel_stream.
+        let (_held_send, _held_recv) = timeout(
+            Duration::from_secs(1),
+            fixture.relay_connection.open_stream(),
+        )
+        .await
+        .map_err(|_| timeout_error("first stream open should succeed"))?
+        .map_err(io::Error::other)?;
+
+        let listener = TcpListener::bind(localhost(0)).await?;
+        let visitor_addr = listener.local_addr()?;
+        let intake_task = spawn_intake_task(listener, intake);
+
+        let mut visitor = TcpStream::connect(visitor_addr).await?;
+        visitor
+            .write_all(&build_client_hello("app.example.test")?)
+            .await?;
+
+        timeout(Duration::from_secs(2), async {
+            while policy.try_admit_pending_stream_open().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| timeout_error("Visitor should enter queued open_tunnel_stream"))?;
+
+        timeout(
+            Duration::from_secs(2),
+            router.replace_authorization(&relay_hostname("Tunnel.Example.Test."), &[]),
+        )
+        .await
+        .map_err(|_| timeout_error("withdrawal must cancel queued open_tunnel_stream"))??;
+
+        assert!(
+            policy.try_admit_pending_stream_open().is_ok(),
+            "pending-open permit must already be released when withdrawal returns"
+        );
+
+        let mut byte = [0_u8; 1];
+        let dropped = timeout(Duration::from_secs(1), visitor.read(&mut byte))
+            .await
+            .map_err(|_| timeout_error("withdrawn queued Visitor socket must close"))?;
+        assert!(
+            matches!(dropped, Ok(0))
+                || matches!(
+                    dropped,
+                    Err(ref error) if error.kind() == io::ErrorKind::ConnectionReset
+                ),
+            "expected silent close on queued Visitor withdrawal, got {dropped:?}"
+        );
+
+        intake_task
+            .await
+            .map_err(|error| join_error("intake task failed", error))??;
         Ok(())
     }
 }

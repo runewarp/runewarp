@@ -1,4 +1,5 @@
 //! Live TCP tests for the HTTP redirect listener against a bound Relay.
+use super::http_redirect::RedirectWritePauseHandle;
 use super::*;
 use crate::{RelayTunnelConfig, TunnelId, VisitorTcpAddresses};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
@@ -16,6 +17,7 @@ struct Fixture {
     metrics: RelayMetrics,
     drain: RelayDrain,
     shutdown: OrderlyShutdown,
+    write_pause: RedirectWritePauseHandle,
     task: tokio::task::JoinHandle<io::Result<()>>,
 }
 
@@ -121,6 +123,11 @@ async fn start(options: Options) -> Result<Fixture, Box<dyn std::error::Error>> 
     )
     .await?;
     let redirect = relay.http_redirect_addrs()[0];
+    let write_pause = relay
+        .http_redirect
+        .as_ref()
+        .expect("redirect listener")
+        .write_pause_handle();
     let visitor = relay.visitor_addr()?;
     let router = relay.tunnel_router.clone();
     let metrics = relay.metrics();
@@ -135,6 +142,7 @@ async fn start(options: Options) -> Result<Fixture, Box<dyn std::error::Error>> 
         metrics,
         drain,
         shutdown,
+        write_pause,
         task,
     })
 }
@@ -904,5 +912,114 @@ async fn visitor_networks_uses_strict_proxy_v2_source_on_redirect_listener()
         relay.metric("runewarp_relay_http_redirects_total{outcome=\"source_not_allowed\"}"),
         "1"
     );
+    relay.stop().await
+}
+
+#[tokio::test]
+async fn withdrawal_cancels_in_flight_redirect_before_write_preserves_unrelated_and_blocks_regrant_resurrection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        limits: HttpRedirectLimits {
+            deadline: Duration::from_secs(30),
+            ..HttpRedirectLimits::with_max_connections(256)
+        },
+        ..Options::default()
+    })
+    .await?;
+    let initial = vec![tunnel(
+        Some("tunnel-1"),
+        &["revoked.example.test", "keep.example.test"],
+    )];
+    relay.apply(&initial).await?;
+
+    let (reached, _resume) = relay.write_pause.pause_next("revoked.example.test");
+    let mut revoked_client = TcpStream::connect(relay.redirect).await?;
+    revoked_client
+        .write_all(&get("revoked.example.test", "/secret"))
+        .await?;
+    timeout(Duration::from_secs(2), reached)
+        .await
+        .expect("redirect must reach paused write after decision")?;
+
+    // Unrelated hostname redirect continues while `revoked.example.test` is paused.
+    let kept = status_of(relay.redirect, &get("keep.example.test", "/ok")).await?;
+    assert_eq!(kept.status, 308);
+    assert_eq!(
+        kept.header("location"),
+        Some("https://keep.example.test/ok")
+    );
+
+    // Withdraw `revoked.example.test`, then immediately regrant the identical snapshot.
+    timeout(
+        Duration::from_secs(2),
+        relay.apply(&[tunnel(Some("tunnel-1"), &["keep.example.test"])]),
+    )
+    .await
+    .expect("withdrawal must cancel and await the paused redirect")?;
+    relay.apply(&initial).await?;
+
+    // The cancelled redirect connection must have closed without writing a 308 response,
+    // even after immediate identical regrant.
+    let bytes = read_to_close(&mut revoked_client).await?;
+    assert!(
+        bytes.is_empty(),
+        "cancelled redirect must write zero bytes, got {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // A fresh request after regrant redirects normally.
+    let fresh = status_of(relay.redirect, &get("revoked.example.test", "/after")).await?;
+    assert_eq!(fresh.status, 308);
+    assert_eq!(
+        fresh.header("location"),
+        Some("https://revoked.example.test/after")
+    );
+    relay.stop().await
+}
+
+#[tokio::test]
+async fn disabling_http_redirect_or_narrowing_visitor_networks_cancels_in_flight_redirect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        limits: HttpRedirectLimits {
+            deadline: Duration::from_secs(30),
+            ..HttpRedirectLimits::with_max_connections(256)
+        },
+        ..Options::default()
+    })
+    .await?;
+    let enabled = tunnel(Some("tunnel-1"), &["app.example.test"]);
+    relay.apply(std::slice::from_ref(&enabled)).await?;
+
+    // Case 1: disabling http-redirect cancels an in-flight redirect paused before write.
+    let (reached, _resume) = relay.write_pause.pause_next("app.example.test");
+    let mut client = TcpStream::connect(relay.redirect).await?;
+    client.write_all(&get("app.example.test", "/one")).await?;
+    timeout(Duration::from_secs(2), reached).await??;
+    timeout(
+        Duration::from_secs(2),
+        relay.apply(&[opted_out(enabled.clone())]),
+    )
+    .await
+    .expect("disabling http-redirect must cancel and await paused redirect")?;
+    assert!(read_to_close(&mut client).await?.is_empty());
+
+    // Re-enable, then test Case 2: narrowing visitor-networks cancels an in-flight redirect.
+    relay.apply(std::slice::from_ref(&enabled)).await?;
+    let (reached, _resume) = relay.write_pause.pause_next("app.example.test");
+    let mut client = TcpStream::connect(relay.redirect).await?;
+    client.write_all(&get("app.example.test", "/two")).await?;
+    timeout(Duration::from_secs(2), reached).await??;
+    let narrowed = RelayTunnelConfig {
+        visitor_networks: Some(vec!["203.0.113.0/24".parse()?]),
+        ..enabled
+    };
+    timeout(Duration::from_secs(2), relay.apply(&[narrowed]))
+        .await
+        .expect("narrowing visitor-networks must cancel and await paused redirect")?;
+    assert!(read_to_close(&mut client).await?.is_empty());
+
     relay.stop().await
 }

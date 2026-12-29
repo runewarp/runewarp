@@ -73,6 +73,7 @@ async fn route(router: &TunnelRouter, name: &str) -> Result<EndpointIdentity, &'
     {
         TunnelRouteOutcome::Connected(route) => Ok(route.endpoint_identity().clone()),
         TunnelRouteOutcome::Unauthorized => Err("unauthorized"),
+        TunnelRouteOutcome::Superseded => Err("superseded"),
         TunnelRouteOutcome::NoActiveTunnelConnection => Err("no active tunnel connection"),
         TunnelRouteOutcome::SourceNotAllowed => Err("source not allowed"),
         TunnelRouteOutcome::ShuttingDown => Err("shutting down"),
@@ -266,7 +267,8 @@ async fn removing_an_identity_closes_its_connections_and_refuses_it_afterwards()
     let policy = policy();
     let mut visitors = Vec::new();
     for _ in 0..2 {
-        visitors.push(place(&router, &policy, "app.example.test").await);
+        let work = place(&router, &policy, "app.example.test").await;
+        visitors.push(tokio::spawn(work.run(std::future::pending::<()>())));
     }
 
     let summary = applied(replace(&router, &[tunnel(&["app.example.test"], &[&kept])]).await?);
@@ -299,6 +301,9 @@ async fn removing_an_identity_closes_its_connections_and_refuses_it_afterwards()
         route(&router, "app.example.test").await,
         Ok(kept.endpoint_identity.clone())
     );
+    for visitor in visitors {
+        visitor.abort();
+    }
     Ok(())
 }
 

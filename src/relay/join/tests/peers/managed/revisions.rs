@@ -373,3 +373,167 @@ async fn a_directory_that_names_a_caller_admits_nobody() {
     Echo::connect(&world.to_ssh).await.refuses().await;
     assert_eq!(ssh.accepted(), accepted);
 }
+
+#[tokio::test]
+async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premature_completion() {
+    use crate::relay::tunnel_router::TunnelRouteOutcome;
+
+    let world = World::start().await;
+    let relay = &world.relay;
+    let router = &relay.harness.router;
+    let [home, laptop] = world.policy();
+    let keep_host = "keep.example.test";
+
+    // Establish seq 1 with both APP and keep_host plus laptop's caller grant.
+    let initial_home = json!({
+        "id": "home",
+        "visitor_hostnames": [APP, keep_host],
+        "allow_hosts": [world.home_key.endpoint_identity.to_string()],
+        "allow_peers": [world.laptop_key.endpoint_identity.to_string()],
+    });
+    let rev1 = relay.control.publish(
+        &json!({
+            "tunnels": [initial_home.clone(), laptop.clone()],
+            "change_seq": 1,
+        })
+        .to_string(),
+    );
+    relay.session.applied(&rev1).await;
+    report(&relay.control, 0, |state| {
+        state["revision"] == json!(rev1) && state["completed_change_seq"] == json!(1)
+    })
+    .await;
+
+    // Hold real affected active Visitor work on APP and a pending link setup for laptop -> home,
+    // plus an unrelated active Visitor on keep_host that must survive.
+    let app_hostname = crate::PublicHostname::try_from(APP).expect("app hostname");
+    let keep_hostname = crate::PublicHostname::try_from(keep_host).expect("keep hostname");
+    let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let permit_app = relay
+        .harness
+        .admission
+        .try_admit_active_routed_stream()
+        .expect("app permit");
+    let TunnelRouteOutcome::Connected(app_route) =
+        router.route_tunnel_connection(&app_hostname, source).await
+    else {
+        panic!("APP must route before withdrawal");
+    };
+    let held_visitor = router
+        .register_active_visitor_work(&app_hostname, source, app_route, permit_app)
+        .expect("APP visitor registers");
+
+    let permit_keep = relay
+        .harness
+        .admission
+        .try_admit_active_routed_stream()
+        .expect("keep permit");
+    let TunnelRouteOutcome::Connected(keep_route) =
+        router.route_tunnel_connection(&keep_hostname, source).await
+    else {
+        panic!("keep_host must route before withdrawal");
+    };
+    let unrelated_visitor = router
+        .register_active_visitor_work(&keep_hostname, source, keep_route, permit_keep)
+        .expect("keep_host visitor registers");
+
+    let held_pending_link = router
+        .reserve_pending_link_work(
+            world.laptop_key.endpoint_identity.clone(),
+            world.home_key.endpoint_identity.clone(),
+        )
+        .expect("pending link reserves");
+
+    // Push seq 2 withdrawing APP and laptop's caller grant while keeping keep_host and home's Tunnel.
+    let withdrawn_home = json!({
+        "id": "home",
+        "visitor_hostnames": [keep_host],
+        "allow_hosts": [world.home_key.endpoint_identity.to_string()],
+        "allow_peers": [],
+    });
+    let _rev2 = relay.control.publish(
+        &json!({
+            "tunnels": [withdrawn_home.clone(), laptop.clone()],
+            "change_seq": 2,
+        })
+        .to_string(),
+    );
+
+    // Wait until commit_authorization has swapped the snapshot (blocking new APP work) and is
+    // awaiting release of held_visitor + held_pending_link.
+    timeout(STEP, async {
+        while relay.harness.visitor_route(APP).await.is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("withdrawal snapshot must block new APP routing while waiting on held work");
+
+    // No premature completion on connection 0 while affected forwarding is held.
+    sleep(Duration::from_millis(120)).await;
+    assert!(
+        !relay.control.states().iter().any(|seen| {
+            seen.body
+                .as_ref()
+                .and_then(|body| body.get("completed_change_seq"))
+                == Some(&json!(2))
+        }),
+        "must not report completed_change_seq=2 while affected work is still held"
+    );
+
+    // Disconnect Control MID-APPLY (during wait_work_released) and immediately publish an
+    // identical regrant (seq 3) so connection 1 receives it on reconnect while the old cancelled
+    // work is STILL held!
+    relay.control.end_downlinks();
+    let rev3 = relay.control.publish(
+        &json!({
+            "tunnels": [initial_home, laptop],
+            "change_seq": 3,
+        })
+        .to_string(),
+    );
+
+    // Wait until connection 1 has ACTUALLY connected and started applying rev3 while the old
+    // cancelled work from seq 2 is STILL held!
+    relay
+        .session
+        .sees(ManagedSessionEvent::Applying {
+            revision: rev3.clone(),
+        })
+        .await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !relay.control.states().iter().any(|seen| {
+            seen.connection >= 1
+                && seen
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.get("completed_change_seq"))
+                    .is_some()
+        }),
+        "reconnect must not certify completion while cancelled work from disconnected apply is still held: {:?}",
+        relay.control.states()
+    );
+
+    // Release the held affected work; now the disconnected commit finishes cleanly, releases the
+    // commit lock, and connection 1 completes seq 3 with surviving pools intact.
+    drop(held_visitor);
+    drop(held_pending_link);
+
+    let final_report = report(&relay.control, 1, |state| {
+        state["revision"] == json!(rev3) && state["completed_change_seq"] == json!(3)
+    })
+    .await;
+    assert_eq!(
+        final_report["tunnels"],
+        json!({"home": 1, "laptop": 0}),
+        "surviving Tunnel pool members must not be orphaned across disconnect during apply"
+    );
+    assert_eq!(
+        final_report["visitors"],
+        json!(1),
+        "unrelated keep_host Visitor must remain active"
+    );
+    drop(unrelated_visitor);
+    let _ = home;
+}

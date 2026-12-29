@@ -8,6 +8,7 @@
         "allow_peers": ["rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md"]
       }
     ],
-    "drain": true
+    "drain": true,
+    "change_seq": 43
   }
 }

@@ -16,7 +16,7 @@ use super::adapter::{ApplyError, RoleAdapter};
 use super::connection::{ConnectionError, ManagedSessionConnection};
 use super::input::InputError;
 use super::limits::{ManagedSessionLimitKind, ManagedSessionLimits};
-use super::reconcile::{AppliedRevision, QueuedSnapshot, SnapshotQueue};
+use super::reconcile::{AppliedRevision, ConnectionApplied, QueuedSnapshot, SnapshotQueue};
 use super::role::{EndpointSessionRole, ManagedSessionRole};
 use super::session::ManagedSessionEvent;
 use super::snapshot::{SnapshotEnvelope, SnapshotError, parse_snapshot_event};
@@ -84,7 +84,7 @@ pub(super) struct ConnectionLifecycle<I> {
     parser: SseParser,
     deadlines: SessionDeadlines,
     received_valid_snapshot: bool,
-    connection_applied: AppliedRevision,
+    connection_applied: ConnectionApplied,
     queue: SnapshotQueue<I>,
     report: ReportState,
     role_state: Option<Arc<dyn RoleState>>,
@@ -114,7 +114,7 @@ impl<I> ConnectionLifecycle<I> {
             parser: SseParser::new(limits.sse_limits()),
             deadlines: SessionDeadlines::new(connection_started_at),
             received_valid_snapshot: false,
-            connection_applied: AppliedRevision::new(),
+            connection_applied: ConnectionApplied::new(),
             queue: SnapshotQueue::new(),
             report: ReportState::default(),
             role_state: None,
@@ -167,7 +167,11 @@ impl<I> ConnectionLifecycle<I> {
                 ConnectionTransition::Applied(_) => unreachable!("idle phase cannot finish apply"),
             };
 
-            let QueuedSnapshot { revision, input } = snapshot;
+            let QueuedSnapshot {
+                revision,
+                change_seq,
+                input,
+            } = snapshot;
             on_event(ManagedSessionEvent::Applying {
                 revision: revision.clone(),
             })
@@ -203,12 +207,13 @@ impl<I> ConnectionLifecycle<I> {
                 Ok(()) => {
                     span.finish("applied");
                     applied.set(revision.clone());
-                    self.connection_applied.set(revision.clone());
+                    self.connection_applied.set(revision.clone(), change_seq);
                     on_event(ManagedSessionEvent::Applied {
                         revision: revision.clone(),
                     })
                     .await;
-                    self.schedule_report(revision);
+                    self.schedule_report(revision, change_seq, ConnectionPhase::Idle)
+                        .await;
                 }
                 Err(error) => {
                     // Record ERROR first, so stopping during the callback cannot cancel the
@@ -242,22 +247,30 @@ impl<I> ConnectionLifecycle<I> {
         Apply: Future<Output = Result<(), ApplyError>>,
     {
         loop {
-            self.drive_report();
+            self.drive_report(phase).await;
             self.handle_timer()?;
 
             if phase == ConnectionPhase::Idle
                 && let Some(pending) = self.queue.take_next()
             {
-                if self.connection_applied.matches(&pending.revision) {
+                if self
+                    .connection_applied
+                    .matches(&pending.revision, pending.change_seq)
+                {
                     self.queue.finish_apply();
-                    self.schedule_report(pending.revision);
+                    self.schedule_report(pending.revision, pending.change_seq, phase)
+                        .await;
                     continue;
                 }
                 return Ok(ConnectionTransition::Apply(pending));
             }
 
             let wait = next_wait(&self.deadlines, Instant::now());
-            let spacing_wait = self.report.spacing_wait();
+            let spacing_wait = if phase == ConnectionPhase::Idle {
+                self.report.spacing_wait()
+            } else {
+                None
+            };
             let refresh_wait = self
                 .report
                 .refresh_wait(self.role, self.limits.hosting_state_refresh_interval);
@@ -280,7 +293,7 @@ impl<I> ConnectionLifecycle<I> {
                 }
                 result = wait_for_report(&mut self.report.in_flight) => {
                     self.report.in_flight = None;
-                    self.on_report_finished(result)?;
+                    self.on_report_finished(result, phase).await?;
                 }
                 _ = async {
                     if let Some(start_at) = spacing_wait {
@@ -299,7 +312,7 @@ impl<I> ConnectionLifecycle<I> {
                         role_state.changed().await;
                     }
                 }, if role_state.is_some() => {
-                    self.note_role_state_changed();
+                    self.note_role_state_changed(phase).await;
                 }
             }
         }
@@ -380,11 +393,6 @@ impl<I> ConnectionLifecycle<I> {
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
-        if !applying && self.connection_applied.matches(&envelope.revision) {
-            self.schedule_report(envelope.revision);
-            return Ok(());
-        }
-
         let SnapshotEnvelope { revision, input } = envelope;
         let input = match A::parse_input(input.get(), &self.limits) {
             Ok(input) => input,
@@ -399,7 +407,32 @@ impl<I> ConnectionLifecycle<I> {
             }
         };
 
-        let queued = QueuedSnapshot { revision, input };
+        let change_seq = match self.role {
+            ManagedSessionRole::Relay(_) => A::input_change_seq(&input),
+            ManagedSessionRole::Endpoint(_) => None,
+        };
+        if let Some(seq) = change_seq
+            && let Some(reason) = self.check_change_seq_order(seq, &revision)
+        {
+            tracing::warn!(reason, "managed session relay change_seq rejected");
+            on_event(ManagedSessionEvent::Rejected { revision }).await;
+            return Ok(());
+        }
+
+        if !applying
+            && !self.queue.has_pending()
+            && self.connection_applied.matches(&revision, change_seq)
+        {
+            self.schedule_report(revision, change_seq, ConnectionPhase::Idle)
+                .await;
+            return Ok(());
+        }
+
+        let queued = QueuedSnapshot {
+            revision,
+            change_seq,
+            input,
+        };
         let superseded = if applying {
             self.queue.note_while_applying(queued)
         } else {
@@ -409,6 +442,30 @@ impl<I> ConnectionLifecycle<I> {
             on_event(ManagedSessionEvent::Superseded { revision }).await;
         }
         Ok(())
+    }
+
+    /// Enforce monotonic `change_seq` ordering within one live connection against the latest
+    /// completed, currently applying, and currently queued snapshots.
+    fn check_change_seq_order(&self, seq: u64, revision: &str) -> Option<&'static str> {
+        let anchors = [
+            self.connection_applied
+                .highest_change_seq()
+                .map(|(s, r)| (r, Some(s))),
+            self.queue.applying_meta(),
+            self.queue.pending_meta(),
+        ];
+        for (anchor_revision, anchor_seq) in anchors.into_iter().flatten() {
+            let Some(anchor_seq) = anchor_seq else {
+                continue;
+            };
+            if seq < anchor_seq {
+                return Some("change_seq regressed on live connection");
+            }
+            if seq == anchor_seq && revision != anchor_revision {
+                return Some("change_seq reused with a different revision on live connection");
+            }
+        }
+        None
     }
 
     fn handle_timer(&self) -> Result<(), ManagedSessionError> {
@@ -422,25 +479,34 @@ impl<I> ConnectionLifecycle<I> {
         Ok(())
     }
 
-    /// Queue a state document for `revision`. It replaces any unsent one and starts once no
-    /// request is in flight and the per-second spacing allows.
-    fn schedule_report(&mut self, revision: String) {
+    /// Queue a state document for `(revision, completed_change_seq)`. It replaces any unsent one
+    /// and starts once idle, no request is in flight, and the per-second spacing allows.
+    async fn schedule_report(
+        &mut self,
+        revision: String,
+        completed_change_seq: Option<u64>,
+        phase: ConnectionPhase,
+    ) {
         self.report.revision = Some(revision);
+        self.report.completed_change_seq = completed_change_seq;
         self.report.pending = true;
-        self.drive_report();
+        self.drive_report(phase).await;
     }
 
     /// Queue a state document for a role fact change. Before this connection reports a revision
-    /// there is nothing to send; its first snapshot will report the full document.
-    fn note_role_state_changed(&mut self) {
+    /// there is nothing to send; its first snapshot will report the full document. Starts are
+    /// deferred while `phase == ConnectionPhase::Applying` so old revisions/sequences never pair
+    /// with mid-apply role state.
+    async fn note_role_state_changed(&mut self, phase: ConnectionPhase) {
         if self.report.revision.is_some() {
             self.report.pending = true;
-            self.drive_report();
+            self.drive_report(phase).await;
         }
     }
 
-    fn drive_report(&mut self) {
-        if self.report.in_flight.is_some() || !self.report.pending {
+    async fn drive_report(&mut self, phase: ConnectionPhase) {
+        if phase != ConnectionPhase::Idle || self.report.in_flight.is_some() || !self.report.pending
+        {
             return;
         }
         let Some(revision) = self.report.revision.clone() else {
@@ -464,21 +530,31 @@ impl<I> ConnectionLifecycle<I> {
             ManagedSessionRole::Relay(_)
             | ManagedSessionRole::Endpoint(EndpointSessionRole::Caller) => None,
         };
-        self.report.in_flight = Some(self.connection.begin_put_state(
-            revision,
+        let completed_change_seq = match self.role {
+            ManagedSessionRole::Relay(_) => self.report.completed_change_seq,
+            ManagedSessionRole::Endpoint(_) => None,
+        };
+        let payload = ManagedSessionConnection::render_state_payload(
+            &revision,
+            completed_change_seq,
             hosting_seq,
-            self.role_state.clone(),
-            &self.limits,
-        ));
+            self.role_state.as_deref(),
+        )
+        .await;
+        self.report.in_flight = Some(
+            self.connection
+                .begin_put_state_payload(payload, &self.limits),
+        );
     }
 
-    fn on_report_finished(
+    async fn on_report_finished(
         &mut self,
         result: Result<(), ConnectionError>,
+        phase: ConnectionPhase,
     ) -> Result<(), ManagedSessionError> {
         match result {
             Ok(()) => {
-                self.drive_report();
+                self.drive_report(phase).await;
                 Ok(())
             }
             Err(ConnectionError::StateRequestTimeout | ConnectionError::StateResponseTimeout) => {
@@ -513,6 +589,8 @@ struct ReportState {
     pending: bool,
     /// Revision this connection last scheduled; every document reports it.
     revision: Option<String>,
+    /// Ordered change sequence completed alongside `revision` on Relay sessions.
+    completed_change_seq: Option<u64>,
     last_started: Option<Instant>,
     /// Per-connection monotonic sequence number for hosting Endpoint state reports.
     next_seq: u64,

@@ -6,5 +6,6 @@
     "tun-home": 0,
     "tun-laptop": 0
   },
-  "visitors": 0
+  "visitors": 0,
+  "completed_change_seq": 43
 }

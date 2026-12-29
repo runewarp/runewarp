@@ -20,6 +20,7 @@ impl AppliedRevision {
         self.revision.as_deref()
     }
 
+    #[cfg(test)]
     pub fn matches(&self, revision: &str) -> bool {
         self.revision.as_deref() == Some(revision)
     }
@@ -29,18 +30,58 @@ impl AppliedRevision {
     }
 }
 
+/// Latest successfully applied snapshot on one live Managed-session connection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConnectionApplied {
+    revision: Option<String>,
+    change_seq: Option<u64>,
+    highest_change_seq: Option<(u64, String)>,
+}
+
+impl ConnectionApplied {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn matches(&self, revision: &str, change_seq: Option<u64>) -> bool {
+        self.revision.as_deref() == Some(revision) && self.change_seq == change_seq
+    }
+
+    pub(crate) fn highest_change_seq(&self) -> Option<(u64, &str)> {
+        self.highest_change_seq
+            .as_ref()
+            .map(|(seq, revision)| (*seq, revision.as_str()))
+    }
+
+    pub(crate) fn set(&mut self, revision: impl Into<String>, change_seq: Option<u64>) {
+        let revision = revision.into();
+        if let Some(seq) = change_seq {
+            self.highest_change_seq = Some((seq, revision.clone()));
+        }
+        self.revision = Some(revision);
+        self.change_seq = change_seq;
+    }
+}
+
 /// A validated snapshot ready for role-adapter apply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedSnapshot<I> {
     pub revision: String,
+    pub change_seq: Option<u64>,
     pub input: I,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SnapshotMeta {
+    revision: String,
+    change_seq: Option<u64>,
 }
 
 /// Collapse queue for non-preemptive latest-state reconciliation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotQueue<I> {
     pending: Option<QueuedSnapshot<I>>,
-    applying: bool,
+    applying: Option<SnapshotMeta>,
 }
 
 impl<I> Default for SnapshotQueue<I> {
@@ -53,15 +94,31 @@ impl<I> SnapshotQueue<I> {
     pub fn new() -> Self {
         Self {
             pending: None,
-            applying: false,
+            applying: None,
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn pending_meta(&self) -> Option<(&str, Option<u64>)> {
+        self.pending
+            .as_ref()
+            .map(|pending| (pending.revision.as_str(), pending.change_seq))
+    }
+
+    pub(crate) fn applying_meta(&self) -> Option<(&str, Option<u64>)> {
+        self.applying
+            .as_ref()
+            .map(|applying| (applying.revision.as_str(), applying.change_seq))
     }
 
     /// Retain only the newest candidate while an apply is in flight.
     ///
     /// Returns the superseded pending revision when one is replaced.
     pub fn note_while_applying(&mut self, snapshot: QueuedSnapshot<I>) -> Option<String> {
-        debug_assert!(self.applying);
+        debug_assert!(self.applying.is_some());
         let superseded = self
             .pending
             .as_ref()
@@ -74,7 +131,7 @@ impl<I> SnapshotQueue<I> {
     ///
     /// Returns the superseded pending revision when one is replaced.
     pub fn note_when_idle(&mut self, snapshot: QueuedSnapshot<I>) -> Option<String> {
-        debug_assert!(!self.applying);
+        debug_assert!(self.applying.is_none());
         let superseded = self
             .pending
             .as_ref()
@@ -85,17 +142,20 @@ impl<I> SnapshotQueue<I> {
 
     /// Take the newest pending candidate and mark apply in flight.
     pub fn take_next(&mut self) -> Option<QueuedSnapshot<I>> {
-        if self.applying {
+        if self.applying.is_some() {
             return None;
         }
         let next = self.pending.take()?;
-        self.applying = true;
+        self.applying = Some(SnapshotMeta {
+            revision: next.revision.clone(),
+            change_seq: next.change_seq,
+        });
         Some(next)
     }
 
     /// Mark the active apply finished so a pending candidate can start.
     pub fn finish_apply(&mut self) {
-        self.applying = false;
+        self.applying = None;
     }
 }
 
@@ -106,6 +166,7 @@ mod tests {
     fn snapshot(revision: &str) -> QueuedSnapshot<&'static str> {
         QueuedSnapshot {
             revision: revision.to_owned(),
+            change_seq: None,
             input: "input",
         }
     }

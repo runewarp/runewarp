@@ -290,6 +290,10 @@ async fn a_relay_reports_the_documents_of_the_contract() {
     ];
     let limits = RelayAdmissionLimits::default();
     let relay = ManagedRelay::with(&tunnels, limits, graceful(1)).await;
+    let rev_seq1 = relay
+        .control
+        .publish(&json!({"tunnels": tunnels, "change_seq": 42}).to_string());
+    relay.session.applied(&rev_seq1).await;
     let world = World::behind(&[&relay], [home_key, laptop_key]).await;
     // The files as written, but for what only a running process knows.
     let documented = async |name: &str, revision: &str| {
@@ -315,10 +319,13 @@ async fn a_relay_reports_the_documents_of_the_contract() {
     let visitor = router
         .register_active_visitor_work(&hostname, source, route, permit)
         .expect("still authorized");
-    documented("relay-state.json", "rev-1").await;
+    documented("relay-state.json", &rev_seq1).await;
 
     drop((echo, visitor));
-    let drained = relay.drain(&tunnels).await;
+    let drained = relay
+        .control
+        .publish(&json!({"tunnels": tunnels, "drain": true, "change_seq": 43}).to_string());
+    relay.session.applied(&drained).await;
     // The idle link ends with the drain.
     documented("relay-state-drained.json", &drained).await;
 }

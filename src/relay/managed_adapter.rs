@@ -13,14 +13,13 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use tokio::sync::Notify;
 
+use crate::RelayHostname;
 use crate::managed_session::{
     ApplyError, ManagedSessionLimits, RelayManagedInput, RoleAdapter, RoleState, StateFields,
     parse_relay_input,
 };
 use crate::tunnel::{RelayRuntimeGeneration, RelayTunnelEvents};
-use crate::{RelayHostname, RelayTunnelConfig};
 
-use super::authorization::PeerPolicy;
 use super::drain::RelayDrain;
 use super::tunnel_router::TunnelRouter;
 
@@ -52,28 +51,6 @@ impl RelayAuthorizationAdapter {
     pub fn relay_generation(&self) -> RelayRuntimeGeneration {
         self.tunnel_events.relay_generation()
     }
-
-    async fn replace_authorization(
-        &self,
-        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
-    ) -> Result<(), ApplyError> {
-        self.router
-            .replace_authorization(&self.relay_hostname, tunnels)
-            .await
-            .map(|_| ())
-            .map_err(|error| ApplyError::new(error.to_string()))
-    }
-
-    /// Act on the rest of an input once its authorization is in place.
-    fn announce(&self, replacement: Option<RelayRuntimeGeneration>, drain: bool) {
-        self.tunnel_events.set_replacement_generation(replacement);
-        if drain {
-            // Seal new Tunnel connections and placement before `draining` becomes visible, so
-            // a document reporting `draining` with zero Visitors means no Visitor can still land.
-            self.router.stop_accepting_new_work();
-            self.drain.begin();
-        }
-    }
 }
 
 impl RoleAdapter for RelayAuthorizationAdapter {
@@ -86,13 +63,32 @@ impl RoleAdapter for RelayAuthorizationAdapter {
         parse_relay_input(input, limits)
     }
 
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
+    }
+
     /// Replace authorization, publish the hint, and start a requested drain before the revision
     /// is reported. The hint and drain flag were validated with the rest of the input, so a
     /// rejected input changes none of them. An input without `drain` never ends a drain.
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
-        self.replace_authorization(&input.tunnels).await?;
-        self.announce(input.replacement_generation, input.drain);
-        Ok(())
+        let tunnel_events = self.tunnel_events.clone();
+        let drain = self.drain.clone();
+        let replacement = input.replacement_generation;
+        let request_drain = input.drain;
+        self.router
+            .apply_managed_authorization(&self.relay_hostname, &input.tunnels, move |router| {
+                tunnel_events.set_replacement_generation(replacement);
+                if request_drain {
+                    // Seal new Tunnel connections and placement before `draining` becomes visible,
+                    // so a document reporting `draining` with zero Visitors means no Visitor can
+                    // still land.
+                    router.stop_accepting_new_work();
+                    drain.begin();
+                }
+            })
+            .await
+            .map(|_| ())
+            .map_err(|error| ApplyError::new(error.to_string()))
     }
 
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
@@ -167,6 +163,7 @@ mod tests {
                 tunnels: crate::relay::authorization::without_peers(&tunnels),
                 replacement_generation: None,
                 drain: true,
+                change_seq: None,
             })
             .await
             .expect("drain applies");

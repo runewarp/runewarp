@@ -508,6 +508,7 @@ async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_wh
             tunnels: Vec::new(),
             replacement_generation: None,
             drain: false,
+            change_seq: None,
         })
         .await?;
 

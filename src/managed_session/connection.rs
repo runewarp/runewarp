@@ -4,7 +4,6 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -192,16 +191,45 @@ impl ManagedSessionConnection {
         }
     }
 
-    /// Start a state-document request on a concurrent stream.
-    ///
-    /// Renders the role's facts when the request starts, so it reports the latest state. Uses a
-    /// cloned HTTP/2 sender so the SSE body can keep being read while the request is in flight.
-    /// Deadlines bound request headers and body classification separately.
-    pub fn begin_put_state(
-        &self,
-        revision: String,
+    /// Render the coherent Managed state document payload while idle (no apply in flight),
+    /// so the serialized facts always match `revision` and `completed_change_seq`.
+    pub async fn render_state_payload(
+        revision: &str,
+        completed_change_seq: Option<u64>,
         hosting_seq: Option<u64>,
-        role_state: Option<Arc<dyn RoleState>>,
+        role_state: Option<&dyn RoleState>,
+    ) -> Vec<u8> {
+        let (fields, hosted_services) = match role_state {
+            Some(role_state) => {
+                let fields = role_state.fields().await;
+                let services = match hosting_seq {
+                    Some(_) => Some(role_state.hosted_services().await.unwrap_or_default()),
+                    None => None,
+                };
+                (fields, services)
+            }
+            None => (Vec::new(), hosting_seq.map(|_| Vec::new())),
+        };
+        let services = match (hosting_seq, hosted_services.as_deref()) {
+            (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
+            _ => None,
+        };
+        serde_json::to_vec(&ManagedStateDocument {
+            revision,
+            fields: &fields,
+            completed_change_seq,
+            services,
+        })
+        .expect("a string revision and JSON values always serialize")
+    }
+
+    /// Start a state-document request on a concurrent stream with an already-rendered payload.
+    ///
+    /// Uses a cloned HTTP/2 sender so the SSE body can keep being read while the request is in
+    /// flight. Deadlines bound request headers and body classification separately.
+    pub fn begin_put_state_payload(
+        &self,
+        payload: Vec<u8>,
         limits: &ManagedSessionLimits,
     ) -> Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>> {
         let mut sender = self.sender.clone();
@@ -211,27 +239,6 @@ impl ManagedSessionConnection {
         let request_deadline = limits.state_request_deadline;
         let response_deadline = limits.state_response_deadline;
         Box::pin(async move {
-            let (fields, hosted_services) = match role_state {
-                Some(role_state) => {
-                    let fields = role_state.fields().await;
-                    let services = match hosting_seq {
-                        Some(_) => Some(role_state.hosted_services().await.unwrap_or_default()),
-                        None => None,
-                    };
-                    (fields, services)
-                }
-                None => (Vec::new(), hosting_seq.map(|_| Vec::new())),
-            };
-            let services = match (hosting_seq, hosted_services.as_deref()) {
-                (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
-                _ => None,
-            };
-            let payload = serde_json::to_vec(&ManagedStateDocument {
-                revision: &revision,
-                fields: &fields,
-                services,
-            })
-            .expect("a string revision and JSON values always serialize");
             put_applied_revision_on_sender(
                 &mut sender,
                 &authority,

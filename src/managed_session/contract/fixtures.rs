@@ -67,6 +67,7 @@ fn written(
     let document = ManagedStateDocument {
         revision,
         fields: &fields,
+        completed_change_seq: None,
         services,
     };
     let text = serde_json::to_string(&document).expect("document");
@@ -148,6 +149,7 @@ fn relay_snapshots_say_whom_each_tunnel_hosts_and_admits() {
         Some("01928f3e-9c1d-7fed-9cba-9876543210fe".to_owned())
     );
     assert!(!input.drain);
+    assert_eq!(input.change_seq, Some(42));
 
     let (revision, input) = read("relay-snapshot-empty.json", parse_relay_input);
     assert_eq!(revision, "rly-41");
@@ -157,12 +159,14 @@ fn relay_snapshots_say_whom_each_tunnel_hosts_and_admits() {
             tunnels: Vec::new(),
             replacement_generation: None,
             drain: false,
+            change_seq: Some(41),
         }
     );
 
     let (revision, input) = read("relay-snapshot-drain.json", parse_relay_input);
     assert_eq!(revision, "rly-43");
     assert!(input.drain);
+    assert_eq!(input.change_seq, Some(43));
     rows(
         &input.tunnels,
         &[("tun-home", &[], &[C], Some(&[H]), true, None)],
@@ -305,6 +309,10 @@ impl RoleAdapter for Relays {
 
     fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError> {
         parse_relay_input(input, limits)
+    }
+
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
     }
 
     async fn apply(&mut self, _: Self::Input) -> Result<(), ApplyError> {

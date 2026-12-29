@@ -845,17 +845,48 @@ impl TunnelRouter {
     /// One Authorization replacement: validate beside the live snapshot, commit
     /// routing and handshake admission atomically, realign Tunnel pools, dispatch
     /// selective live-work revocation, and open readiness after first success.
+    #[cfg(test)]
     pub(crate) async fn replace_authorization(
         &self,
         relay_hostname: &RelayHostname,
         tunnels: &[(RelayTunnelConfig, PeerPolicy)],
     ) -> io::Result<LiveWorkDispatch> {
+        self.apply_managed_authorization(relay_hostname, tunnels, |_| {})
+            .await
+    }
+
+    /// Cancel-safe Managed Authorization replacement: once preparation succeeds and the commit
+    /// lock is acquired, snapshot swap, pool realignment, local cleanup wait, first-apply
+    /// readiness, and `on_committed` finish atomically even if the caller is dropped on Control
+    /// disconnect.
+    pub(crate) async fn apply_managed_authorization<F>(
+        &self,
+        relay_hostname: &RelayHostname,
+        tunnels: &[(RelayTunnelConfig, PeerPolicy)],
+        on_committed: F,
+    ) -> io::Result<LiveWorkDispatch>
+    where
+        F: FnOnce(&TunnelRouter) + Send + 'static,
+    {
         let prepared = self
             .authorization
             .prepare_managed_replacement(relay_hostname, tunnels)?;
-        let dispatch = self.commit_authorization(prepared).await;
-        // Mark readiness only after atomic commit and local revocation dispatch.
-        // Do not await peer acknowledgment or remote closure.
+        let commit_guard = self.commit_lock.clone().lock_owned().await;
+        let router = self.clone();
+        let dispatch = UninterruptibleCommit::new(async move {
+            let _commit = commit_guard;
+            let dispatch = router.commit_authorization_locked(prepared).await;
+            // Mark readiness only after atomic commit and local revocation cleanup.
+            // Do not await peer acknowledgment or remote closure.
+            router.mark_first_apply_ready();
+            on_committed(&router);
+            dispatch
+        })
+        .await;
+        Ok(dispatch)
+    }
+
+    fn mark_first_apply_ready(&self) {
         if !self.first_apply_completed.swap(true, Ordering::SeqCst) {
             let readiness = self
                 .readiness
@@ -866,7 +897,6 @@ impl TunnelRouter {
                 readiness.mark_ready();
             }
         }
-        Ok(dispatch)
     }
 
     /// One Static Authorization replacement (a config reload): validate beside the live
@@ -895,7 +925,19 @@ impl TunnelRouter {
         &self,
         prepared: PreparedAuthorization,
     ) -> LiveWorkDispatch {
-        let _commit = self.commit_lock.lock().await;
+        let commit_guard = self.commit_lock.clone().lock_owned().await;
+        let router = self.clone();
+        UninterruptibleCommit::new(async move {
+            let _commit = commit_guard;
+            router.commit_authorization_locked(prepared).await
+        })
+        .await
+    }
+
+    async fn commit_authorization_locked(
+        &self,
+        prepared: PreparedAuthorization,
+    ) -> LiveWorkDispatch {
         let previous = self.authorization.current();
         // Hold the pools write lock across snapshot commit and realignment so
         // concurrent route/register cannot observe new Tunnel indices against
@@ -1588,6 +1630,66 @@ impl AuthorizationChangeSummary {
     }
 }
 
+/// Runs an authorization commit inline while the caller awaits it; if the caller is dropped
+/// mid-commit (for example on a Control disconnect), hands the in-progress future, still holding
+/// `commit_lock`, to a detached Tokio task so pool realignment and local cleanup finish atomically.
+struct UninterruptibleCommit<F>
+where
+    F: Future + Send + 'static,
+{
+    future: Option<std::pin::Pin<Box<F>>>,
+}
+
+impl<F> UninterruptibleCommit<F>
+where
+    F: Future + Send + 'static,
+{
+    fn new(future: F) -> Self {
+        Self {
+            future: Some(Box::pin(future)),
+        }
+    }
+}
+
+impl<F> Future for UninterruptibleCommit<F>
+where
+    F: Future + Send + 'static,
+{
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let future = self
+            .future
+            .as_mut()
+            .expect("UninterruptibleCommit polled after completion");
+        match future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => {
+                self.future = None;
+                std::task::Poll::Ready(output)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<F> Drop for UninterruptibleCommit<F>
+where
+    F: Future + Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = future.await;
+            });
+        }
+    }
+}
+
 fn reset_streams_matching(
     streams: &mut HashMap<u64, ActiveVisitorWorkRecord>,
     should_reset: &mut impl FnMut(&ActiveVisitorWorkRecord) -> bool,
@@ -1602,7 +1704,7 @@ fn cancel_streams_matching(
     let mut reset = 0;
     let mut affected = Vec::new();
     for (&id, stream) in streams.iter_mut() {
-        if should_reset(stream) {
+        if stream.abort_requested || should_reset(stream) {
             if !stream.abort_requested {
                 stream.abort_requested = true;
                 stream.abort_handle.abort();
@@ -1620,7 +1722,7 @@ fn cancel_pending_matching(
 ) -> Vec<u64> {
     let mut affected = Vec::new();
     for (&id, record) in pending.iter_mut() {
-        if should_cancel(record) {
+        if record.abort_requested || should_cancel(record) {
             if !record.abort_requested {
                 record.abort_requested = true;
                 record.abort_handle.abort();
@@ -1637,7 +1739,7 @@ fn cancel_redirects_matching(
 ) -> Vec<u64> {
     let mut affected = Vec::new();
     for (&id, record) in redirects.iter_mut() {
-        if should_cancel(record) {
+        if record.abort_requested || should_cancel(record) {
             if !record.abort_requested {
                 record.abort_requested = true;
                 record.cancel.cancel();
@@ -1654,7 +1756,7 @@ fn cancel_pending_links_matching(
 ) -> Vec<u64> {
     let mut affected = Vec::new();
     for (&id, record) in pending.iter_mut() {
-        if should_cancel(record) {
+        if record.abort_requested || should_cancel(record) {
             if !record.abort_requested {
                 record.abort_requested = true;
                 record.abort_handle.abort();

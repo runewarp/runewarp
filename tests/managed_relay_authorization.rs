@@ -3928,3 +3928,1333 @@ target = "host/private"
     private_backend_task.abort();
     harness.shutdown().await;
 }
+
+/// Real public-boundary HTTP/2 + mTLS Control fixture that tracks per-(enrollment, generation)
+/// sessions, enforces contract 2 headers, rejects stale session IDs or mismatched generations
+/// with 409 without closing the current session, and certifies withdrawal completion strictly
+/// from session-bound `(enrollment, session_id, generation, completed_change_seq)` rather than
+/// revision equality or aggregate counts.
+#[derive(Clone, Debug)]
+struct PublishedSnapshot {
+    change_seq: u64,
+    revision: String,
+    input: String,
+    /// Public hostnames granted in this snapshot.
+    granted_hostnames: std::collections::HashSet<String>,
+    /// `(caller, host)` pairs granted in this snapshot.
+    granted_calls: std::collections::HashSet<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct AcceptedStateReport {
+    enrollment: String,
+    generation: String,
+    session_id: String,
+    body: Value,
+}
+
+#[derive(Default)]
+struct CompletionControlState {
+    /// Latest snapshot published per generation (or broadcast to all if `None`).
+    per_generation_snapshot: std::collections::HashMap<String, PublishedSnapshot>,
+    /// Ordered history of all published snapshots by `change_seq`.
+    history: std::collections::HashMap<u64, PublishedSnapshot>,
+    /// Active `(enrollment, generation) -> current session_id`.
+    active_sessions: std::collections::HashMap<(String, String), String>,
+    /// Open SSE senders per generation so tests can push snapshots or disconnect cleanly.
+    downlinks: std::collections::HashMap<String, mpsc::UnboundedSender<String>>,
+    /// Generations whose next `PUT /v1/relay/state` returns 500 to force disconnect after apply.
+    fail_next_put: std::collections::HashSet<String>,
+    /// Generations temporarily blocked from connecting (to simulate Control outage before apply).
+    blocked_generations: std::collections::HashSet<String>,
+    /// Accepted (204) state reports.
+    accepted_reports: Vec<AcceptedStateReport>,
+    /// Rejected (409) stale/mismatched state PUT count.
+    rejected_409_count: usize,
+    /// Every `(generation, session_id)` admitted on `GET /v1/relay/events`.
+    admitted_sessions: Vec<(String, String)>,
+}
+
+impl CompletionControlState {
+    /// Certifies withdrawal `withdrawal_seq` of a hostname grant on `(enrollment, generation)`
+    /// ONLY if an accepted report on the CURRENT session for `(enrollment, generation)` carries
+    /// `completed_change_seq = C >= withdrawal_seq` AND snapshot `C` itself still omits `hostname`.
+    fn certifies_hostname_withdrawal(
+        &self,
+        enrollment: &str,
+        generation: &str,
+        hostname: &str,
+        withdrawal_seq: u64,
+    ) -> bool {
+        let Some(current_session) = self
+            .active_sessions
+            .get(&(enrollment.to_owned(), generation.to_owned()))
+        else {
+            return false;
+        };
+        self.accepted_reports.iter().any(|report| {
+            report.enrollment == enrollment
+                && report.generation == generation
+                && &report.session_id == current_session
+                && report
+                    .body
+                    .get("completed_change_seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|completed| {
+                        completed >= withdrawal_seq
+                            && self
+                                .history
+                                .get(&completed)
+                                .is_some_and(|snap| !snap.granted_hostnames.contains(hostname))
+                    })
+        })
+    }
+
+    /// Same ordered completion rule for a directional Caller grant `(caller, host)`.
+    fn certifies_caller_withdrawal(
+        &self,
+        enrollment: &str,
+        generation: &str,
+        caller: &str,
+        host: &str,
+        withdrawal_seq: u64,
+    ) -> bool {
+        let Some(current_session) = self
+            .active_sessions
+            .get(&(enrollment.to_owned(), generation.to_owned()))
+        else {
+            return false;
+        };
+        let key = (caller.to_owned(), host.to_owned());
+        self.accepted_reports.iter().any(|report| {
+            report.enrollment == enrollment
+                && report.generation == generation
+                && &report.session_id == current_session
+                && report
+                    .body
+                    .get("completed_change_seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|completed| {
+                        completed >= withdrawal_seq
+                            && self
+                                .history
+                                .get(&completed)
+                                .is_some_and(|snap| !snap.granted_calls.contains(&key))
+                    })
+        })
+    }
+}
+
+struct CompletionControlFixture {
+    port: u16,
+    enrollment: String,
+    state: Arc<Mutex<CompletionControlState>>,
+    notify: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+impl CompletionControlFixture {
+    async fn start(material: &ControlMtlsMaterial) -> Self {
+        let listener = TcpListener::bind(localhost(0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let admission = PinnedSpkiAdmission::for_keys(&[material.endpoint_key_pem.as_str()]);
+        let acceptor = build_control_acceptor(material, &admission);
+        let enrollment = runewarp::IdentityKey::from_pem(&material.endpoint_key_pem)
+            .expect("relay enrollment identity")
+            .relay_identity()
+            .to_string();
+        let state = Arc::new(Mutex::new(CompletionControlState::default()));
+        let notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_wait = shutdown.clone();
+        let state_task = state.clone();
+        let notify_task = notify.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    _ = shutdown_wait.notified() => break,
+                    accept = listener.accept() => accept,
+                };
+                let Ok((tcp, _)) = accept else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let state = state_task.clone();
+                let notify = notify_task.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let peer_identity = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .and_then(|cert| {
+                            runewarp::endpoint_identity_from_certificate_der(cert.as_ref()).ok()
+                        })
+                        .expect("mTLS peer identity")
+                        .to_string();
+                    let connection_binding = Arc::new(Mutex::new(None::<(String, String)>));
+                    let service = service_fn({
+                        let state = state.clone();
+                        let notify = notify.clone();
+                        let peer_identity = peer_identity.clone();
+                        let connection_binding = connection_binding.clone();
+                        move |request: Request<Incoming>| {
+                            let state = state.clone();
+                            let notify = notify.clone();
+                            let peer_identity = peer_identity.clone();
+                            let connection_binding = connection_binding.clone();
+                            async move {
+                                handle_completion_control_request(
+                                    request,
+                                    peer_identity,
+                                    state,
+                                    notify,
+                                    connection_binding,
+                                )
+                                .await
+                            }
+                        }
+                    });
+                    let io = TokioIo::new(tls);
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+
+        Self {
+            port,
+            enrollment,
+            state,
+            notify,
+            shutdown,
+            task,
+        }
+    }
+
+    fn publish_for_generation(&self, generation: &str, snapshot: PublishedSnapshot) {
+        let sse = snapshot_sse(&snapshot.revision, &snapshot.input);
+        let mut guard = self.state.lock().unwrap();
+        guard.history.insert(snapshot.change_seq, snapshot.clone());
+        guard
+            .per_generation_snapshot
+            .insert(generation.to_owned(), snapshot);
+        if let Some(tx) = guard.downlinks.get(generation) {
+            let _ = tx.send(sse);
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
+
+    fn block_generation(&self, generation: &str, blocked: bool) {
+        let mut guard = self.state.lock().unwrap();
+        if blocked {
+            guard.blocked_generations.insert(generation.to_owned());
+            guard.downlinks.remove(generation);
+        } else {
+            guard.blocked_generations.remove(generation);
+        }
+    }
+
+    fn fail_next_put_for(&self, generation: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_next_put
+            .insert(generation.to_owned());
+    }
+
+    fn current_session_id(&self, generation: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .active_sessions
+            .get(&(self.enrollment.clone(), generation.to_owned()))
+            .cloned()
+    }
+
+    async fn wait_for(&self, predicate: impl Fn(&CompletionControlState) -> bool) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if predicate(&self.state.lock().unwrap()) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for CompletionControlFixture condition");
+    }
+
+    async fn shutdown(self) {
+        self.shutdown.notify_waiters();
+        let _ = self.task.await;
+    }
+}
+
+async fn handle_completion_control_request(
+    request: Request<Incoming>,
+    enrollment: String,
+    state: Arc<Mutex<CompletionControlState>>,
+    notify: Arc<Notify>,
+    connection_binding: Arc<Mutex<Option<(String, String)>>>,
+) -> Result<Response<ResponseBody>, Infallible> {
+    let path = request.uri().path().to_owned();
+    if path == RELAY_EVENTS_PATH {
+        let contract_ok = request
+            .headers()
+            .get_all("runewarp-contract")
+            .iter()
+            .collect::<Vec<_>>()
+            == [http::HeaderValue::from_static("2")];
+        let generation = {
+            let mut vals = request
+                .headers()
+                .get_all("runewarp-relay-generation")
+                .iter();
+            let first = vals.next().and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if vals.next().is_some() { None } else { first }
+        };
+        let (Some(generation), true) = (generation, contract_ok) else {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(empty_body())
+                .unwrap());
+        };
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let session_id = uuid::Uuid::now_v7().to_string();
+        {
+            let mut guard = state.lock().unwrap();
+            if guard.blocked_generations.contains(&generation) {
+                return Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(empty_body())
+                    .unwrap());
+            }
+            guard
+                .active_sessions
+                .insert((enrollment.clone(), generation.clone()), session_id.clone());
+            guard
+                .admitted_sessions
+                .push((generation.clone(), session_id.clone()));
+            guard.downlinks.insert(generation.clone(), tx.clone());
+            if let Some(current) = guard.per_generation_snapshot.get(&generation) {
+                let _ = tx.send(snapshot_sse(&current.revision, &current.input));
+            }
+        }
+        *connection_binding.lock().unwrap() = Some((generation, session_id.clone()));
+        notify.notify_waiters();
+        let body = boxed_stream(SnapshotFeedStream {
+            snapshots: Arc::new(AsyncMutex::new(rx)),
+            pending: None,
+            metrics: None,
+        });
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header("runewarp-contract", "2")
+            .header("runewarp-session-id", session_id)
+            .body(body)
+            .unwrap());
+    }
+
+    if path == RELAY_STATE_PATH {
+        let req_session_id = {
+            let mut vals = request.headers().get_all("runewarp-session-id").iter();
+            let first = vals.next().and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if vals.next().is_some() { None } else { first }
+        };
+        let body_bytes = request.collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+        let body_generation = parsed
+            .get("generation")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let binding = connection_binding.lock().unwrap().clone();
+        let mut guard = state.lock().unwrap();
+        let valid_binding = match (
+            req_session_id.as_deref(),
+            binding.as_ref(),
+            body_generation.as_deref(),
+        ) {
+            (Some(sid), Some((bound_gen, bound_sid)), Some(body_gen)) => {
+                sid == bound_sid
+                    && body_gen == bound_gen
+                    && guard
+                        .active_sessions
+                        .get(&(enrollment.clone(), bound_gen.clone()))
+                        .is_some_and(|active| active == sid)
+            }
+            _ => false,
+        };
+        if !valid_binding {
+            guard.rejected_409_count += 1;
+            drop(guard);
+            notify.notify_waiters();
+            return Ok(Response::builder()
+                .status(StatusCode::CONFLICT)
+                .body(empty_body())
+                .unwrap());
+        }
+        let (bound_gen, bound_sid) = binding.unwrap();
+        if guard.fail_next_put.remove(&bound_gen) {
+            drop(guard);
+            notify.notify_waiters();
+            return Ok(Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(empty_body())
+                .unwrap());
+        }
+        guard.accepted_reports.push(AcceptedStateReport {
+            enrollment,
+            generation: bound_gen,
+            session_id: bound_sid,
+            body: parsed,
+        });
+        drop(guard);
+        notify.notify_waiters();
+        return Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(empty_body())
+            .unwrap());
+    }
+
+    Ok(Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .body(empty_body())
+        .unwrap())
+}
+
+/// Send one raw mTLS HTTP/2 `PUT /v1/relay/state` (optionally after opening a downlink) to verify
+/// stale session ID and mismatched-generation rejections at the real Control fixture boundary.
+async fn send_raw_relay_state_put(
+    control_port: u16,
+    ca_cert_path: &std::path::Path,
+    relay_key_path: &std::path::Path,
+    open_generation: Option<&str>,
+    session_id_header: &str,
+    body: Value,
+) -> StatusCode {
+    let ca_pem = fs::read(ca_cert_path).unwrap();
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let key_pem = fs::read_to_string(relay_key_path).unwrap();
+    let credentials = runewarp::IdentityKey::from_pem(&key_pem)
+        .unwrap()
+        .tls_credentials(runewarp::IdentityRole::Relay)
+        .unwrap();
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
+    .unwrap();
+    tls_cfg.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+    let tcp = TcpStream::connect(localhost(control_port)).await.unwrap();
+    let tls = TlsConnector::from(Arc::new(tls_cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(conn);
+    let (admitted_session_id, _events_resp) = if let Some(generation) = open_generation {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "https://localhost:{control_port}{RELAY_EVENTS_PATH}"
+            ))
+            .header("runewarp-contract", "2")
+            .header("runewarp-relay-generation", generation)
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let sid = resp
+            .headers()
+            .get("runewarp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (sid, Some(resp))
+    } else {
+        (None, None)
+    };
+    let effective_sid = if session_id_header.is_empty() {
+        admitted_session_id.as_deref().unwrap_or("")
+    } else {
+        session_id_header
+    };
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "https://localhost:{control_port}{RELAY_STATE_PATH}"
+        ))
+        .header(CONTENT_TYPE, "application/json")
+        .header("runewarp-session-id", effective_sid)
+        .body(http_body_util::Full::new(Bytes::from(
+            serde_json::to_vec(&body).unwrap(),
+        )))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    driver.abort();
+    status
+}
+
+#[tokio::test]
+async fn withdrawal_completion_requires_bound_ordered_evidence_across_disconnect_regrant_and_generations()
+ {
+    let tempdir = tempfile::tempdir().unwrap();
+    let material = generate_control_mtls_material("runewarp-relay-completion");
+    let control = CompletionControlFixture::start(&material).await;
+
+    let relay_hostname = RelayHostname::try_from("localhost").unwrap();
+    generate_self_signed_relay_certificate(
+        &tempdir.path().join("relay-cert/relay.crt"),
+        &tempdir.path().join("relay-cert/relay.key"),
+        &relay_hostname,
+    )
+    .unwrap();
+    let control_paths =
+        write_control_ca_and_certs(tempdir.path().join("control").as_path(), &material);
+    let relay_key_path = tempdir.path().join("relay-identity/identity.key");
+    write_control_endpoint_as_relay_identity(&relay_key_path, &material);
+
+    fs::write(
+        tempdir.path().join("relay.toml"),
+        format!(
+            r#"
+control = "localhost:{}"
+ca-file = "control/ca.crt"
+hostname = "localhost"
+cert-file = "relay-cert/relay.crt"
+key-file = "relay-cert/relay.key"
+identity-key = "relay-identity/identity.key"
+readiness-listeners = ["127.0.0.1:0"]
+visitor-listeners = ["127.0.0.1:0"]
+tunnel-listeners = ["127.0.0.1:0"]
+http-redirect-listeners = ["127.0.0.1:0"]
+"#,
+            control.port
+        ),
+    )
+    .unwrap();
+    let settings = load_relay_config(&tempdir.path().join("relay.toml")).unwrap();
+
+    // Start TWO overlapping Relay instances (distinct RelayRuntimeGenerations) under the same
+    // enrolled Relay identity.
+    let relay_old = PreparedRelay::bind_listeners(
+        &settings,
+        settings.visitor_bind_addresses.clone(),
+        settings.tunnel_connection_bind_addresses.clone(),
+    )
+    .await
+    .unwrap();
+    let relay_new = PreparedRelay::bind_listeners(
+        &settings,
+        settings.visitor_bind_addresses.clone(),
+        settings.tunnel_connection_bind_addresses.clone(),
+    )
+    .await
+    .unwrap();
+
+    let visitor_addr = relay_old.visitor_addr().unwrap();
+    let tunnel_addr = relay_old.tunnel_addr().unwrap();
+    let http_redirect_addr = relay_old.http_redirect_addrs()[0];
+
+    let mut adapter_old = relay_old.authorization_adapter().unwrap();
+    let mut adapter_new = relay_new.authorization_adapter().unwrap();
+    let gen_old = adapter_old.relay_generation().to_string();
+    let gen_new = adapter_new.relay_generation().to_string();
+    assert_ne!(gen_old, gen_new);
+
+    let host_ep = generate_endpoint_identity().unwrap();
+    let caller_ep = generate_endpoint_identity().unwrap();
+    write_endpoint_identity_material(&tempdir.path().join("ep-host"), &host_ep);
+    write_endpoint_identity_material(&tempdir.path().join("ep-caller"), &caller_ep);
+    let host_id = host_ep.endpoint_identity.to_string();
+    let caller_id = caller_ep.endpoint_identity.to_string();
+
+    let make_snapshot = |change_seq: u64,
+                         revision: &str,
+                         with_api: bool,
+                         with_caller_grant: bool|
+     -> PublishedSnapshot {
+        let mut hostnames = vec![APP_HOSTNAME.to_owned()];
+        let mut granted_hostnames = std::collections::HashSet::from([APP_HOSTNAME.to_owned()]);
+        if with_api {
+            hostnames.push(API_HOSTNAME.to_owned());
+            granted_hostnames.insert(API_HOSTNAME.to_owned());
+        }
+        let mut callers = Vec::new();
+        let mut granted_calls =
+            std::collections::HashSet::from([(host_id.clone(), caller_id.clone())]);
+        if with_caller_grant {
+            callers.push(caller_id.clone());
+            granted_calls.insert((caller_id.clone(), host_id.clone()));
+        }
+        let input = json!({
+            "tunnels": [
+                {
+                    "id": "tun-host",
+                    "visitor_hostnames": hostnames,
+                    "allow_hosts": [host_id],
+                    "allow_peers": callers,
+                    "http_redirect": true,
+                },
+                {
+                    "id": "tun-caller",
+                    "allow_hosts": [caller_id],
+                    "allow_peers": [host_id],
+                }
+            ],
+            "change_seq": change_seq,
+        })
+        .to_string();
+        PublishedSnapshot {
+            change_seq,
+            revision: revision.to_owned(),
+            input,
+            granted_hostnames,
+            granted_calls,
+        }
+    };
+
+    // Seed initial grant (seq 1) for both generations BEFORE connecting.
+    let grant_seq1 = make_snapshot(1, "rev-granted", true, true);
+    control.publish_for_generation(&gen_old, grant_seq1.clone());
+    control.publish_for_generation(&gen_new, grant_seq1);
+
+    let make_session = |generation: runewarp::RelayRuntimeGeneration| {
+        ManagedSession::new(
+            ControlAddress::parse(&format!("localhost:{}", control.port)).unwrap(),
+            ManagedSessionRole::Relay(generation),
+            SessionMaterial {
+                control_hostname: "localhost".to_owned(),
+                trust: ControlTrust::CaFile(control_paths.ca_cert.clone()),
+                identity: ControlRoleIdentityMaterial::relay(relay_key_path.clone()),
+            },
+        )
+        .unwrap()
+    };
+    let mut session_old = make_session(adapter_old.relay_generation());
+    let mut session_new = make_session(adapter_new.relay_generation());
+    let (stop_old_tx, stop_old_rx) = oneshot::channel::<()>();
+    let (stop_new_tx, stop_new_rx) = oneshot::channel::<()>();
+    let session_old_task = tokio::spawn(async move {
+        let _ = session_old
+            .run(&mut adapter_old, |_| async {}, async {
+                let _ = stop_old_rx.await;
+            })
+            .await;
+    });
+    let session_new_task = tokio::spawn(async move {
+        let _ = session_new
+            .run(&mut adapter_new, |_| async {}, async {
+                let _ = stop_new_rx.await;
+            })
+            .await;
+    });
+    let relay_old_task = tokio::spawn(async move { relay_old.run().await });
+    let relay_new_task = tokio::spawn(async move { relay_new.run().await });
+
+    // Wait for BOTH overlapping Relay generations to report completed_change_seq=1.
+    control
+        .wait_for(|st| {
+            st.accepted_reports
+                .iter()
+                .any(|r| r.generation == gen_old && r.body["completed_change_seq"] == json!(1))
+                && st
+                    .accepted_reports
+                    .iter()
+                    .any(|r| r.generation == gen_new && r.body["completed_change_seq"] == json!(1))
+        })
+        .await;
+    let session_old_1 = control.current_session_id(&gen_old).unwrap();
+    let session_new_1 = control.current_session_id(&gen_new).unwrap();
+    assert_ne!(session_old_1, session_new_1);
+
+    // Real distinct backends:
+    // - API_HOSTNAME TLS backend (TCP + WebSocket + HTTP/2)
+    // - APP_HOSTNAME TLS backend (unrelated public TCP)
+    // - host/private TCP + UDP backends (affected private)
+    // - caller/reverse TCP backend (unrelated reverse private)
+    let (app_backend_cert, app_backend_key) = make_self_signed_cert(APP_HOSTNAME);
+    let (api_backend_cert, api_backend_key) = make_self_signed_cert(API_HOSTNAME);
+    let (api_backend_addr, api_active, api_zero, _api_hold_reached, api_backend_task) =
+        spawn_multiprotocol_tls_backend(&api_backend_cert, &api_backend_key).await;
+    let (app_backend_addr, _app_active, _app_zero, _app_hold, app_backend_task) =
+        spawn_multiprotocol_tls_backend(&app_backend_cert, &app_backend_key).await;
+
+    let private_tcp_listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let private_tcp_addr = private_tcp_listener.local_addr().unwrap();
+    let private_tcp_accepted = Arc::new(AtomicUsize::new(0));
+    let private_tcp_task = {
+        let accepted = private_tcp_accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = private_tcp_listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 256];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let private_udp_socket = tokio::net::UdpSocket::bind(localhost(0)).await.unwrap();
+    let private_udp_addr = private_udp_socket.local_addr().unwrap();
+    let private_udp_received = Arc::new(AtomicUsize::new(0));
+    let private_udp_task = {
+        let received = private_udp_received.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 2048];
+            while let Ok((n, peer)) = private_udp_socket.recv_from(&mut buf).await {
+                received.fetch_add(1, Ordering::SeqCst);
+                let mut reply = b"udp:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = private_udp_socket.send_to(&reply, peer).await;
+            }
+        })
+    };
+
+    let reverse_tcp_listener = TcpListener::bind(localhost(0)).await.unwrap();
+    let reverse_tcp_addr = reverse_tcp_listener.local_addr().unwrap();
+    let reverse_tcp_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = reverse_tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 256];
+                loop {
+                    match s.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if s.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Reserve local Forward ports for caller -> host/private (TCP+UDP) and host -> caller/reverse (TCP).
+    let fwd_priv_tcp_probe = TcpListener::bind(localhost(0)).await.unwrap();
+    let fwd_priv_tcp_addr = fwd_priv_tcp_probe.local_addr().unwrap();
+    drop(fwd_priv_tcp_probe);
+    let fwd_priv_udp_probe = tokio::net::UdpSocket::bind(localhost(0)).await.unwrap();
+    let fwd_priv_udp_addr = fwd_priv_udp_probe.local_addr().unwrap();
+    drop(fwd_priv_udp_probe);
+    let fwd_rev_tcp_probe = TcpListener::bind(localhost(0)).await.unwrap();
+    let fwd_rev_tcp_addr = fwd_rev_tcp_probe.local_addr().unwrap();
+    drop(fwd_rev_tcp_probe);
+
+    let host_cfg_path = tempdir.path().join("ep-host.toml");
+    fs::write(
+        &host_cfg_path,
+        format!(
+            r#"
+relays = ["localhost:{}"]
+ca-file = "relay-cert/relay.crt"
+identity-key = "ep-host/endpoint.key"
+
+[peers]
+caller = "{caller_id}"
+
+[[service]]
+name = "app"
+visitor-hostnames = ["{APP_HOSTNAME}"]
+backend = "tcp://{app_backend_addr}"
+
+[[service]]
+name = "api"
+visitor-hostnames = ["{API_HOSTNAME}"]
+backend = "tcp://{api_backend_addr}"
+
+[[service]]
+name = "private"
+backend = "tcp://{private_tcp_addr}"
+allow-peers = ["caller"]
+
+[[service]]
+name = "private-udp"
+backend = "udp://{private_udp_addr}"
+allow-peers = ["caller"]
+
+[[forward]]
+listen = "tcp://{fwd_rev_tcp_addr}"
+target = "caller/reverse"
+"#,
+            tunnel_addr.port()
+        ),
+    )
+    .unwrap();
+    let caller_cfg_path = tempdir.path().join("ep-caller.toml");
+    fs::write(
+        &caller_cfg_path,
+        format!(
+            r#"
+relays = ["localhost:{}"]
+ca-file = "relay-cert/relay.crt"
+identity-key = "ep-caller/endpoint.key"
+
+[peers]
+host = "{host_id}"
+
+[[service]]
+name = "reverse"
+backend = "tcp://{reverse_tcp_addr}"
+allow-peers = ["host"]
+
+[[forward]]
+listen = "tcp://{fwd_priv_tcp_addr}"
+target = "host/private"
+
+[[forward]]
+listen = "udp://{fwd_priv_udp_addr}"
+target = "host/private-udp"
+"#,
+            tunnel_addr.port()
+        ),
+    )
+    .unwrap();
+
+    let host_settings = runewarp::EndpointConfigSource::from_cli(
+        Some(host_cfg_path),
+        runewarp::EndpointRuntimeArgs::default(),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    let caller_settings = runewarp::EndpointConfigSource::from_cli(
+        Some(caller_cfg_path),
+        runewarp::EndpointRuntimeArgs::default(),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    let (host_stop_tx, host_stop_rx) = oneshot::channel::<()>();
+    let host_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let runtime = runewarp::EndpointRuntime::prepare(&host_settings, localhost(0))
+                .await
+                .unwrap();
+            let _ = runtime
+                .run(async move {
+                    let _ = host_stop_rx.await;
+                    Ok(ShutdownMode::Fast)
+                })
+                .await;
+        });
+    });
+    let (caller_stop_tx, caller_stop_rx) = oneshot::channel::<()>();
+    let caller_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let runtime = runewarp::EndpointRuntime::prepare(&caller_settings, localhost(0))
+                .await
+                .unwrap();
+            let _ = runtime
+                .run(async move {
+                    let _ = caller_stop_rx.await;
+                    Ok(ShutdownMode::Fast)
+                })
+                .await;
+        });
+    });
+
+    // Establish affected public (TCP + WebSocket + HTTP/2), unrelated public (TCP),
+    // affected private (TCP + UDP), and unrelated reverse private (TCP) traffic.
+    let mut api_tcp = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut s) =
+                connect_tls_client(visitor_addr, &api_backend_cert, API_HOSTNAME, &[]).await
+                && s.write_all(b"TCP1").await.is_ok()
+            {
+                let mut reply = [0_u8; 4];
+                if s.read_exact(&mut reply).await.is_ok() && &reply == b"TCP1" {
+                    return s;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("affected API TCP establishes");
+
+    let mut api_ws = connect_tls_client(
+        visitor_addr,
+        &api_backend_cert,
+        API_HOSTNAME,
+        &[b"http/1.1"],
+    )
+    .await
+    .unwrap();
+    api_ws
+        .write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {API_HOSTNAME}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut ws_hdr = Vec::new();
+    let mut b = [0_u8; 1];
+    while !ws_hdr.ends_with(b"\r\n\r\n") {
+        api_ws.read_exact(&mut b).await.unwrap();
+        ws_hdr.push(b[0]);
+    }
+    assert_eq!(ws_roundtrip(&mut api_ws, b"ws-1").await.unwrap(), b"ws-1");
+
+    let api_h2_tls = connect_tls_client(visitor_addr, &api_backend_cert, API_HOSTNAME, &[b"h2"])
+        .await
+        .unwrap();
+    let (mut h2_sender, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(api_h2_tls))
+            .await
+            .unwrap();
+    let h2_driver = tokio::spawn(h2_conn);
+    let resp = h2_sender
+        .send_request(
+            Request::builder()
+                .uri(format!("https://{API_HOSTNAME}/ping"))
+                .body(http_body_util::Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut app_tcp = connect_tls_client(visitor_addr, &app_backend_cert, APP_HOSTNAME, &[])
+        .await
+        .unwrap();
+    app_tcp.write_all(b"app1").await.unwrap();
+    let mut app_reply = [0_u8; 4];
+    app_tcp.read_exact(&mut app_reply).await.unwrap();
+    assert_eq!(&app_reply, b"app1");
+
+    let mut priv_tcp = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut s) = TcpStream::connect(fwd_priv_tcp_addr).await
+                && s.write_all(b"prv1").await.is_ok()
+            {
+                let mut r = [0_u8; 4];
+                if matches!(
+                    timeout(Duration::from_secs(1), s.read_exact(&mut r)).await,
+                    Ok(Ok(_))
+                ) && &r == b"prv1"
+                {
+                    return s;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("affected private TCP establishes");
+
+    let udp_client = tokio::net::UdpSocket::bind(localhost(0)).await.unwrap();
+    let mut udp_buf = [0_u8; 64];
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = udp_client.send_to(b"u1", fwd_priv_udp_addr).await;
+            if let Ok(Ok((n, _))) = timeout(
+                Duration::from_millis(200),
+                udp_client.recv_from(&mut udp_buf),
+            )
+            .await
+                && &udp_buf[..n] == b"udp:u1"
+            {
+                return;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("affected private UDP establishes");
+
+    let mut rev_tcp = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut s) = TcpStream::connect(fwd_rev_tcp_addr).await
+                && s.write_all(b"rev1").await.is_ok()
+            {
+                let mut r = [0_u8; 4];
+                if matches!(
+                    timeout(Duration::from_secs(1), s.read_exact(&mut r)).await,
+                    Ok(Ok(_))
+                ) && &r == b"rev1"
+                {
+                    return s;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("unrelated reverse private TCP establishes");
+
+    // --- PHASE 1: Disconnect BEFORE apply (Control outage), verify retained authorization, then
+    // reconnect and certify withdrawal #1 (seq 2, rev-withdrawn) ONLY on new session ---
+    control.block_generation(&gen_old, true);
+    let withdraw_seq2 = make_snapshot(2, "rev-withdrawn", false, false);
+    control.publish_for_generation(&gen_old, withdraw_seq2.clone());
+
+    // While disconnected before apply, Relay retains prior authorization and Control has NOT certified.
+    sleep(Duration::from_millis(150)).await;
+    api_tcp.write_all(b"RET1").await.unwrap();
+    let mut tcp_reply = [0_u8; 4];
+    api_tcp.read_exact(&mut tcp_reply).await.unwrap();
+    assert_eq!(
+        &tcp_reply, b"RET1",
+        "retained authority during Control loss"
+    );
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_old,
+            API_HOSTNAME,
+            2
+        )
+    );
+
+    // Allow gen_old to reconnect with SAME generation and FRESH session ID.
+    control.block_generation(&gen_old, false);
+    control
+        .wait_for(|st| {
+            st.certifies_hostname_withdrawal(&control.enrollment, &gen_old, API_HOSTNAME, 2)
+                && st.certifies_caller_withdrawal(
+                    &control.enrollment,
+                    &gen_old,
+                    &caller_id,
+                    &host_id,
+                    2,
+                )
+        })
+        .await;
+    let session_old_2 = control.current_session_id(&gen_old).unwrap();
+    assert_ne!(session_old_2, session_old_1);
+
+    // Overlapping generation isolation: gen_old's completion MUST NOT certify gen_new!
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_new,
+            API_HOSTNAME,
+            2
+        ),
+        "completion on gen_old must not certify overlapping gen_new"
+    );
+
+    // Observe actual real affected backends stopped AT THE COMPLETION BOUNDARY while unrelated traffic continues.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let n = api_zero.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if api_active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            n.await;
+        }
+    })
+    .await
+    .expect("affected API backend observes zero active connections at completion");
+    let mut drain_buf = [0_u8; 8];
+    assert!(matches!(
+        timeout(Duration::from_secs(2), api_tcp.read(&mut drain_buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    ));
+    assert!(ws_roundtrip(&mut api_ws, b"ws-dead").await.is_err());
+    assert!(
+        h2_sender
+            .send_request(
+                Request::builder()
+                    .uri(format!("https://{API_HOSTNAME}/after"))
+                    .body(http_body_util::Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .is_err()
+    );
+    let _ = timeout(Duration::from_secs(2), h2_driver).await;
+    wait_for_unrecognized_name(visitor_addr, API_HOSTNAME)
+        .await
+        .expect("withdrawn API_HOSTNAME gets unrecognized_name");
+    assert_eq!(
+        http_redirect_status(http_redirect_addr, API_HOSTNAME)
+            .await
+            .unwrap(),
+        Some(421)
+    );
+    assert!(matches!(
+        timeout(Duration::from_secs(2), priv_tcp.read(&mut drain_buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    ));
+    let udp_before = private_udp_received.load(Ordering::SeqCst);
+    let _ = udp_client.send_to(b"u-dead", fwd_priv_udp_addr).await;
+    assert!(
+        timeout(
+            Duration::from_millis(300),
+            udp_client.recv_from(&mut udp_buf)
+        )
+        .await
+        .is_err(),
+        "withdrawn private UDP must not receive replies"
+    );
+    assert_eq!(
+        private_udp_received.load(Ordering::SeqCst),
+        udp_before,
+        "withdrawn private UDP must not reach backend"
+    );
+
+    // Unrelated public APP_HOSTNAME + redirect + reverse private TCP survive.
+    app_tcp.write_all(b"app2").await.unwrap();
+    app_tcp.read_exact(&mut app_reply).await.unwrap();
+    assert_eq!(&app_reply, b"app2");
+    assert_eq!(
+        http_redirect_status(http_redirect_addr, APP_HOSTNAME)
+            .await
+            .unwrap(),
+        Some(308)
+    );
+    rev_tcp.write_all(b"rev2").await.unwrap();
+    let mut rev_reply = [0_u8; 4];
+    rev_tcp.read_exact(&mut rev_reply).await.unwrap();
+    assert_eq!(&rev_reply, b"rev2");
+
+    // --- PHASE 2: Stale session ID and mismatched/replaced generation PUTs are rejected with 409
+    // without mutating or closing active sessions ---
+    let stale_status = send_raw_relay_state_put(
+        control.port,
+        &control_paths.ca_cert,
+        &relay_key_path,
+        None,
+        &session_old_1,
+        json!({
+            "revision": "rev-withdrawn",
+            "generation": gen_old,
+            "draining": false,
+            "tunnels": {},
+            "visitors": 0,
+            "completed_change_seq": 2,
+        }),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+
+    let third_gen = runewarp::RelayRuntimeGeneration::generate().to_string();
+    let wrong_gen_status = send_raw_relay_state_put(
+        control.port,
+        &control_paths.ca_cert,
+        &relay_key_path,
+        Some(&third_gen),
+        "",
+        json!({
+            "revision": "rev-withdrawn",
+            "generation": gen_old,
+            "draining": false,
+            "tunnels": {},
+            "visitors": 0,
+            "completed_change_seq": 2,
+        }),
+    )
+    .await;
+    assert_eq!(wrong_gen_status, StatusCode::CONFLICT);
+    // Neither gen_new nor third_gen is certified by the rejected wrong-generation report, and
+    // gen_new's live session_new_1 stays untouched.
+    assert_eq!(
+        control.current_session_id(&gen_new).as_deref(),
+        Some(session_new_1.as_str())
+    );
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_new,
+            API_HOSTNAME,
+            2
+        )
+    );
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &third_gen,
+            API_HOSTNAME,
+            2
+        )
+    );
+
+    // --- PHASE 3: Identical regrant (seq 3, rev-granted) -> Repeated withdrawal #2 (seq 4,
+    // IDENTICAL revision "rev-withdrawn" as withdrawal #1!) + disconnect AFTER apply (failed PUT)
+    // -> reconnect with EQUAL Revision and certify ONLY from the fresh session with seq 4 ---
+    control.publish_for_generation(&gen_old, make_snapshot(3, "rev-granted", true, true));
+    control
+        .wait_for(|st| {
+            st.accepted_reports.iter().any(|r| {
+                r.generation == gen_old
+                    && r.session_id == session_old_2
+                    && r.body["completed_change_seq"] == json!(3)
+            })
+        })
+        .await;
+
+    // Re-establish fresh affected public + private traffic after identical regrant.
+    let mut api_tcp_2 = connect_tls_client(visitor_addr, &api_backend_cert, API_HOSTNAME, &[])
+        .await
+        .unwrap();
+    api_tcp_2.write_all(b"TCP2").await.unwrap();
+    api_tcp_2.read_exact(&mut tcp_reply).await.unwrap();
+    assert_eq!(&tcp_reply, b"TCP2");
+    let mut priv_tcp_2 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(mut s) = TcpStream::connect(fwd_priv_tcp_addr).await
+                && s.write_all(b"prv2").await.is_ok()
+            {
+                let mut r = [0_u8; 4];
+                if matches!(
+                    timeout(Duration::from_secs(1), s.read_exact(&mut r)).await,
+                    Ok(Ok(_))
+                ) && &r == b"prv2"
+                {
+                    return s;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("regranted private TCP establishes");
+
+    // Force the first state PUT for withdrawal #2 to fail with 500 AFTER apply completes, so the
+    // Relay disconnects and reconnects receiving the EQUAL revision "rev-withdrawn" and seq 4.
+    control.fail_next_put_for(&gen_old);
+    control.publish_for_generation(&gen_old, make_snapshot(4, "rev-withdrawn", false, false));
+
+    // Withdrawal #1's completed report (revision "rev-withdrawn", completed_change_seq 2) MUST NOT
+    // certify withdrawal #2 (seq 4)!
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_old,
+            API_HOSTNAME,
+            4
+        ),
+        "equal revision text from withdrawal #1 (seq 2) must not certify withdrawal #2 (seq 4)"
+    );
+
+    // Wait for reconnect on a fresh session (session_old_3) to re-apply and report seq 4.
+    control
+        .wait_for(|st| {
+            st.certifies_hostname_withdrawal(&control.enrollment, &gen_old, API_HOSTNAME, 4)
+                && st.certifies_caller_withdrawal(
+                    &control.enrollment,
+                    &gen_old,
+                    &caller_id,
+                    &host_id,
+                    4,
+                )
+        })
+        .await;
+    let session_old_3 = control.current_session_id(&gen_old).unwrap();
+    assert_ne!(session_old_3, session_old_2);
+    assert_ne!(session_old_3, session_old_1);
+
+    // Regranted affected public + private traffic is ended at completion; unrelated survives.
+    assert!(matches!(
+        timeout(Duration::from_secs(2), api_tcp_2.read(&mut drain_buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), priv_tcp_2.read(&mut drain_buf)).await,
+        Ok(Ok(0)) | Ok(Err(_))
+    ));
+    app_tcp.write_all(b"app3").await.unwrap();
+    app_tcp.read_exact(&mut app_reply).await.unwrap();
+    assert_eq!(&app_reply, b"app3");
+    rev_tcp.write_all(b"rev3").await.unwrap();
+    rev_tcp.read_exact(&mut rev_reply).await.unwrap();
+    assert_eq!(&rev_reply, b"rev3");
+
+    // --- PHASE 4: Consecutive withdrawals coalescing (seq 5 regrant -> seq 6 withdraw API ->
+    // seq 7 withdraw caller too; completing seq 7 safely certifies BOTH seq 6 and seq 7) ---
+    control.publish_for_generation(&gen_old, make_snapshot(5, "rev-granted", true, true));
+    control
+        .wait_for(|st| {
+            st.accepted_reports.iter().any(|r| {
+                r.generation == gen_old
+                    && r.session_id == session_old_3
+                    && r.body["completed_change_seq"] == json!(5)
+            })
+        })
+        .await;
+    control.publish_for_generation(&gen_old, make_snapshot(6, "rev-no-api", false, true));
+    control.publish_for_generation(&gen_old, make_snapshot(7, "rev-withdrawn", false, false));
+    control
+        .wait_for(|st| {
+            st.certifies_hostname_withdrawal(&control.enrollment, &gen_old, API_HOSTNAME, 6)
+                && st.certifies_caller_withdrawal(
+                    &control.enrollment,
+                    &gen_old,
+                    &caller_id,
+                    &host_id,
+                    7,
+                )
+        })
+        .await;
+
+    // Clean shutdown.
+    drop(app_tcp);
+    drop(rev_tcp);
+    drop(api_tcp_2);
+    drop(priv_tcp_2);
+    let _ = caller_stop_tx.send(());
+    let _ = host_stop_tx.send(());
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = caller_thread.join();
+        let _ = host_thread.join();
+    })
+    .await;
+    let _ = stop_old_tx.send(());
+    let _ = stop_new_tx.send(());
+    let _ = session_old_task.await;
+    let _ = session_new_task.await;
+    relay_old_task.abort();
+    relay_new_task.abort();
+    api_backend_task.abort();
+    app_backend_task.abort();
+    private_tcp_task.abort();
+    private_udp_task.abort();
+    reverse_tcp_task.abort();
+    control.shutdown().await;
+}

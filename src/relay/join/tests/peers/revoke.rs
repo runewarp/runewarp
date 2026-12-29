@@ -437,7 +437,9 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
             let _ = first.write_all(b"race-open").await;
             sockets.push(Echo(first));
             let _ = tcp_ready_tx.send(());
-            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && sockets.len() < 12 {
+            while (keep_racing.load(std::sync::atomic::Ordering::Relaxed) || sockets.len() < 2)
+                && sockets.len() < 12
+            {
                 if let Ok(mut stream) = TcpStream::connect(ssh_addr).await {
                     let _ = stream.write_all(b"race").await;
                     sockets.push(Echo(stream));
@@ -456,7 +458,9 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
             first.send(b"race-udp-open").await;
             clients.push(first);
             let _ = udp_ready_tx.send(());
-            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && clients.len() < 8 {
+            while (keep_racing.load(std::sync::atomic::Ordering::Relaxed) || clients.len() < 2)
+                && clients.len() < 8
+            {
                 let fresh = UdpClient::new(game_udp_addr).await;
                 fresh.send(b"race-udp-fresh").await;
                 clients.push(fresh);
@@ -494,10 +498,13 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
 
     let mut raced_sockets = tcp_racer.await.expect("tcp racer");
     let raced_udp_clients = udp_racer.await.expect("udp racer");
-    assert!(!raced_sockets.is_empty(), "TCP racer opened new Flow");
     assert!(
-        !raced_udp_clients.is_empty(),
-        "UDP racer opened fresh UDP conversation"
+        raced_sockets.len() >= 2,
+        "TCP racer opened new Flows before and during withdrawal"
+    );
+    assert!(
+        raced_udp_clients.len() >= 2,
+        "UDP racer opened fresh UDP conversations before and during withdrawal"
     );
     for sock in &mut raced_sockets {
         // Every raced TCP socket must close promptly (draining at most pre-withdrawal bytes).
@@ -514,19 +521,20 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
         .expect("raced TCP socket closes after withdrawal");
     }
 
-    // After withdrawal, new TCP and UDP Flows (including from the raced UDP client) cannot reach
+    // After withdrawal, new TCP and UDP Flows (including from every raced UDP client) cannot reach
     // home's backends.
     let ssh_after_withdraw = ssh_tcp.accepted();
     let game_udp_after_withdraw = game_udp.received().len();
     let mut blocked_ssh = Echo::connect(laptop_ssh_fwd.address()).await;
     blocked_ssh.ends(Duration::from_secs(2)).await;
-    let raced_udp_client = &raced_udp_clients[0];
-    raced_udp_client.send(b"after-withdraw-raced").await;
-    while let Some(reply) = raced_udp_client.reply(BRIEF * 2).await {
-        assert_ne!(
-            reply, b"game:after-withdraw-raced",
-            "post-withdrawal probe must never be answered"
-        );
+    for raced_udp_client in &raced_udp_clients {
+        raced_udp_client.send(b"after-withdraw-raced").await;
+        while let Some(reply) = raced_udp_client.reply(BRIEF * 2).await {
+            assert_ne!(
+                reply, b"game:after-withdraw-raced",
+                "post-withdrawal probe must never be answered"
+            );
+        }
     }
     let blocked_udp = UdpClient::new(laptop_game_udp_fwd.address()).await;
     blocked_udp.send(b"after-withdraw").await;

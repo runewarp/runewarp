@@ -375,6 +375,173 @@ async fn a_directory_that_names_a_caller_admits_nobody() {
 }
 
 #[tokio::test]
+async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
+    use crate::relay::tunnel_router::TunnelRouteOutcome;
+
+    let world = World::start().await;
+    let relay = &world.relay;
+    let router = &relay.harness.router;
+    let [home, laptop] = world.policy();
+    let keep_host = "keep.example.test";
+    let initial_home = json!({
+        "id": "home",
+        "visitor_hostnames": [APP, keep_host],
+        "allow_hosts": [world.home_key.endpoint_identity.to_string()],
+        "allow_peers": [world.laptop_key.endpoint_identity.to_string()],
+    });
+    let withdrawn_home = json!({
+        "id": "home",
+        "visitor_hostnames": [keep_host],
+        "allow_hosts": [world.home_key.endpoint_identity.to_string()],
+        "allow_peers": [],
+    });
+    let app_hostname = crate::PublicHostname::try_from(APP).expect("app hostname");
+    let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    let rev1 = relay.control.publish(
+        &json!({
+            "tunnels": [initial_home.clone(), laptop.clone()],
+            "change_seq": 1,
+        })
+        .to_string(),
+    );
+    relay.session.applied(&rev1).await;
+    report(&relay.control, 0, |state| {
+        state["revision"] == json!(rev1) && state["completed_change_seq"] == json!(1)
+    })
+    .await;
+
+    // Wait past the 1s state-request spacing so reporting is immediately eligible when seq 2 runs.
+    sleep(Duration::from_millis(1100)).await;
+
+    // Case 1: release active Visitor first while pending link setup remains held.
+    let permit_1 = relay
+        .harness
+        .admission
+        .try_admit_active_routed_stream()
+        .expect("app permit 1");
+    let TunnelRouteOutcome::Connected(route_1) =
+        router.route_tunnel_connection(&app_hostname, source).await
+    else {
+        panic!("APP must route before first withdrawal");
+    };
+    let held_visitor_1 = router
+        .register_active_visitor_work(&app_hostname, source, route_1, permit_1)
+        .expect("APP visitor 1 registers");
+    let held_pending_link_1 = router
+        .reserve_pending_link_work(
+            world.laptop_key.endpoint_identity.clone(),
+            world.home_key.endpoint_identity.clone(),
+        )
+        .expect("pending link 1 reserves");
+
+    let rev2 = relay.control.publish(
+        &json!({
+            "tunnels": [withdrawn_home.clone(), laptop.clone()],
+            "change_seq": 2,
+        })
+        .to_string(),
+    );
+    timeout(STEP, async {
+        while relay.harness.visitor_route(APP).await.is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first withdrawal swaps snapshot");
+
+    // Dropping only the Visitor guard must NOT allow completed_change_seq=2 while pending link holds.
+    drop(held_visitor_1);
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        !relay.control.states().iter().any(|seen| {
+            seen.body
+                .as_ref()
+                .and_then(|body| body.get("completed_change_seq"))
+                == Some(&json!(2))
+        }),
+        "must not report completed_change_seq=2 while pending link cleanup is still held"
+    );
+
+    drop(held_pending_link_1);
+    report(&relay.control, 0, |state| {
+        state["revision"] == json!(rev2) && state["completed_change_seq"] == json!(2)
+    })
+    .await;
+
+    // Regrant (seq 3) and wait past 1s spacing so reporting is eligible again for seq 4.
+    let rev3 = relay.control.publish(
+        &json!({
+            "tunnels": [initial_home, laptop.clone()],
+            "change_seq": 3,
+        })
+        .to_string(),
+    );
+    relay.session.applied(&rev3).await;
+    report(&relay.control, 0, |state| {
+        state["revision"] == json!(rev3) && state["completed_change_seq"] == json!(3)
+    })
+    .await;
+    sleep(Duration::from_millis(1100)).await;
+
+    // Case 2: release pending link first while active Visitor remains held.
+    let permit_2 = relay
+        .harness
+        .admission
+        .try_admit_active_routed_stream()
+        .expect("app permit 2");
+    let TunnelRouteOutcome::Connected(route_2) =
+        router.route_tunnel_connection(&app_hostname, source).await
+    else {
+        panic!("APP must route before second withdrawal");
+    };
+    let held_visitor_2 = router
+        .register_active_visitor_work(&app_hostname, source, route_2, permit_2)
+        .expect("APP visitor 2 registers");
+    let held_pending_link_2 = router
+        .reserve_pending_link_work(
+            world.laptop_key.endpoint_identity.clone(),
+            world.home_key.endpoint_identity.clone(),
+        )
+        .expect("pending link 2 reserves");
+
+    let rev4 = relay.control.publish(
+        &json!({
+            "tunnels": [withdrawn_home, laptop],
+            "change_seq": 4,
+        })
+        .to_string(),
+    );
+    timeout(STEP, async {
+        while relay.harness.visitor_route(APP).await.is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second withdrawal swaps snapshot");
+
+    // Dropping only the pending link guard must NOT allow completed_change_seq=4 while Visitor holds.
+    drop(held_pending_link_2);
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        !relay.control.states().iter().any(|seen| {
+            seen.body
+                .as_ref()
+                .and_then(|body| body.get("completed_change_seq"))
+                == Some(&json!(4))
+        }),
+        "must not report completed_change_seq=4 while active Visitor cleanup is still held"
+    );
+
+    drop(held_visitor_2);
+    report(&relay.control, 0, |state| {
+        state["revision"] == json!(rev4) && state["completed_change_seq"] == json!(4)
+    })
+    .await;
+    let _ = home;
+}
+
+#[tokio::test]
 async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premature_completion() {
     use crate::relay::tunnel_router::TunnelRouteOutcome;
 
@@ -403,6 +570,9 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
         state["revision"] == json!(rev1) && state["completed_change_seq"] == json!(1)
     })
     .await;
+
+    // Wait past the 1s state-request spacing so reporting on connection 0 is immediately eligible.
+    sleep(Duration::from_millis(1100)).await;
 
     // Hold real affected active Visitor work on APP and a pending link setup for laptop -> home,
     // plus an unrelated active Visitor on keep_host that must survive.
@@ -444,7 +614,9 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
         )
         .expect("pending link reserves");
 
-    // Push seq 2 withdrawing APP and laptop's caller grant while keeping keep_host and home's Tunnel.
+    // Push seq 2 withdrawing APP and laptop's caller grant with `drain: true`, an irreversible
+    // post-cleanup effect unique to seq 2's on_committed callback so reconnect can prove the
+    // disconnected commit actually finished via UninterruptibleCommit handoff.
     let withdrawn_home = json!({
         "id": "home",
         "visitor_hostnames": [keep_host],
@@ -454,6 +626,7 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
     let _rev2 = relay.control.publish(
         &json!({
             "tunnels": [withdrawn_home.clone(), laptop.clone()],
+            "drain": true,
             "change_seq": 2,
         })
         .to_string(),
@@ -469,8 +642,8 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
     .await
     .expect("withdrawal snapshot must block new APP routing while waiting on held work");
 
-    // No premature completion on connection 0 while affected forwarding is held.
-    sleep(Duration::from_millis(120)).await;
+    // No premature completion on connection 0 while affected forwarding is held (reporting is eligible).
+    sleep(Duration::from_millis(150)).await;
     assert!(
         !relay.control.states().iter().any(|seen| {
             seen.body
@@ -482,26 +655,40 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
     );
 
     // Disconnect Control MID-APPLY (during wait_work_released) and immediately publish an
-    // identical regrant (seq 3) so connection 1 receives it on reconnect while the old cancelled
-    // work is STILL held!
+    // identical regrant (seq 3, `drain: false`) so connection 1 receives it on reconnect while the
+    // old cancelled work is STILL held.
     relay.control.end_downlinks();
     let rev3 = relay.control.publish(
         &json!({
             "tunnels": [initial_home, laptop],
+            "drain": false,
             "change_seq": 3,
         })
         .to_string(),
     );
 
-    // Wait until connection 1 has ACTUALLY connected and started applying rev3 while the old
-    // cancelled work from seq 2 is STILL held!
+    // Wait until connection 1 has connected and started applying rev3 while the old cancelled work
+    // from seq 2 is still held.
     relay
         .session
         .sees(ManagedSessionEvent::Applying {
             revision: rev3.clone(),
         })
         .await;
-    sleep(Duration::from_millis(200)).await;
+
+    // Release ONLY held_visitor while held_pending_link stays held: seq 2's handed-off commit must
+    // keep holding commit_lock, so APP stays unroutable (regrant rev3 has not swapped yet), drain
+    // has not started yet, and connection 1 cannot certify completion.
+    drop(held_visitor);
+    sleep(Duration::from_millis(150)).await;
+    assert!(
+        relay.harness.visitor_route(APP).await.is_none(),
+        "withdrawn APP must remain unroutable while regrant waits behind disconnected commit cleanup"
+    );
+    assert!(
+        router.admits_new_visitor_work(),
+        "seq 2 post-cleanup drain must not fire before pending link cleanup finishes"
+    );
     assert!(
         !relay.control.states().iter().any(|seen| {
             seen.connection >= 1
@@ -511,19 +698,28 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
                     .and_then(|body| body.get("completed_change_seq"))
                     .is_some()
         }),
-        "reconnect must not certify completion while cancelled work from disconnected apply is still held: {:?}",
+        "reconnect must not certify completion while pending link from disconnected apply is still held: {:?}",
         relay.control.states()
     );
 
-    // Release the held affected work; now the disconnected commit finishes cleanly, releases the
-    // commit lock, and connection 1 completes seq 3 with surviving pools intact.
-    drop(held_visitor);
+    // Release held_pending_link: seq 2's handed-off commit finishes its post-cleanup callback
+    // (starting irreversible drain) and releases commit_lock, then connection 1 applies seq 3
+    // (drain: false) and reports completed_change_seq=3 with draining=true and surviving pools.
     drop(held_pending_link);
 
     let final_report = report(&relay.control, 1, |state| {
         state["revision"] == json!(rev3) && state["completed_change_seq"] == json!(3)
     })
     .await;
+    assert_eq!(
+        final_report["draining"],
+        json!(true),
+        "disconnected seq 2 commit handoff must complete its irreversible post-cleanup drain before seq 3 runs"
+    );
+    assert!(
+        !router.admits_new_visitor_work(),
+        "disconnected seq 2 commit handoff must seal new visitor placement"
+    );
     assert_eq!(
         final_report["tunnels"],
         json!({"home": 1, "laptop": 0}),

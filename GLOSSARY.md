@@ -302,7 +302,7 @@ The **Control**-issued identity of one admitted **Managed session**, distinct fr
 _Avoid_: Process generation, authorization token, WebTransport session ID
 
 **Revision**:
-The **Control**-owned opaque identifier for one complete **Managed mode** input snapshot. **Core** compares revisions for equality only and reports the last applied Revision in every **Managed state document**.
+The **Control**-owned opaque identifier for immutable complete **Managed mode** role content (excluding Relay publication-ordering metadata such as `change_seq`). **Core** compares revisions for equality only and reports the last applied Revision in every **Managed state document**.
 _Avoid_: version number, sequence number, generation
 
 **Managed state document**:

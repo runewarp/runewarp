@@ -3955,21 +3955,27 @@ struct AcceptedStateReport {
 
 #[derive(Default)]
 struct CompletionControlState {
-    /// Latest snapshot published per generation (or broadcast to all if `None`).
+    /// Latest snapshot published per generation.
     per_generation_snapshot: std::collections::HashMap<String, PublishedSnapshot>,
-    /// Ordered history of all published snapshots by `change_seq`.
-    history: std::collections::HashMap<u64, PublishedSnapshot>,
+    /// Ordered history of snapshots published to each `(enrollment, generation)`, keyed by `change_seq`.
+    history: std::collections::HashMap<
+        (String, String),
+        std::collections::BTreeMap<u64, PublishedSnapshot>,
+    >,
     /// Active `(enrollment, generation) -> current session_id`.
     active_sessions: std::collections::HashMap<(String, String), String>,
     /// Open SSE senders per generation so tests can push snapshots or disconnect cleanly.
     downlinks: std::collections::HashMap<String, mpsc::UnboundedSender<String>>,
-    /// Generations whose next `PUT /v1/relay/state` returns 500 to force disconnect after apply.
-    fail_next_put: std::collections::HashSet<String>,
+    /// `(generation, completed_change_seq)` targets whose next matching PUT returns 500 to force
+    /// disconnect after a specific apply completes.
+    fail_next_put: std::collections::HashSet<(String, u64)>,
+    /// Failed (500) PUTs recorded as `(generation, session_id, body)` for explicit assertions.
+    failed_puts: Vec<(String, String, Value)>,
     /// Generations temporarily blocked from connecting (to simulate Control outage before apply).
     blocked_generations: std::collections::HashSet<String>,
     /// Accepted (204) state reports.
     accepted_reports: Vec<AcceptedStateReport>,
-    /// Rejected (409) stale/mismatched state PUT count.
+    /// Rejected (409) stale/mismatched/unpublished state PUT count.
     rejected_409_count: usize,
     /// Every `(generation, session_id)` admitted on `GET /v1/relay/events`.
     admitted_sessions: Vec<(String, String)>,
@@ -3978,7 +3984,9 @@ struct CompletionControlState {
 impl CompletionControlState {
     /// Certifies withdrawal `withdrawal_seq` of a hostname grant on `(enrollment, generation)`
     /// ONLY if an accepted report on the CURRENT session for `(enrollment, generation)` carries
-    /// `completed_change_seq = C >= withdrawal_seq` AND snapshot `C` itself still omits `hostname`.
+    /// `completed_change_seq = C >= withdrawal_seq` matching a snapshot published to that
+    /// `(enrollment, generation)` AND every published snapshot in `[withdrawal_seq, C]`
+    /// continuously omitted `hostname` (an intervening regrant invalidates `withdrawal_seq`).
     fn certifies_hostname_withdrawal(
         &self,
         enrollment: &str,
@@ -3986,12 +3994,19 @@ impl CompletionControlState {
         hostname: &str,
         withdrawal_seq: u64,
     ) -> bool {
-        let Some(current_session) = self
-            .active_sessions
-            .get(&(enrollment.to_owned(), generation.to_owned()))
-        else {
+        let key = (enrollment.to_owned(), generation.to_owned());
+        let Some(current_session) = self.active_sessions.get(&key) else {
             return false;
         };
+        let Some(gen_history) = self.history.get(&key) else {
+            return false;
+        };
+        if gen_history
+            .get(&withdrawal_seq)
+            .is_none_or(|snap| snap.granted_hostnames.contains(hostname))
+        {
+            return false;
+        }
         self.accepted_reports.iter().any(|report| {
             report.enrollment == enrollment
                 && report.generation == generation
@@ -4002,15 +4017,18 @@ impl CompletionControlState {
                     .and_then(Value::as_u64)
                     .is_some_and(|completed| {
                         completed >= withdrawal_seq
-                            && self
-                                .history
-                                .get(&completed)
-                                .is_some_and(|snap| !snap.granted_hostnames.contains(hostname))
+                            && gen_history.get(&completed).is_some_and(|snap| {
+                                report.body.get("revision").and_then(Value::as_str)
+                                    == Some(snap.revision.as_str())
+                            })
+                            && gen_history
+                                .range(withdrawal_seq..=completed)
+                                .all(|(_, snap)| !snap.granted_hostnames.contains(hostname))
                     })
         })
     }
 
-    /// Same ordered completion rule for a directional Caller grant `(caller, host)`.
+    /// Same ordered continuous-omission rule for a directional Caller grant `(caller, host)`.
     fn certifies_caller_withdrawal(
         &self,
         enrollment: &str,
@@ -4019,13 +4037,20 @@ impl CompletionControlState {
         host: &str,
         withdrawal_seq: u64,
     ) -> bool {
-        let Some(current_session) = self
-            .active_sessions
-            .get(&(enrollment.to_owned(), generation.to_owned()))
-        else {
+        let key = (enrollment.to_owned(), generation.to_owned());
+        let Some(current_session) = self.active_sessions.get(&key) else {
             return false;
         };
-        let key = (caller.to_owned(), host.to_owned());
+        let Some(gen_history) = self.history.get(&key) else {
+            return false;
+        };
+        let call_key = (caller.to_owned(), host.to_owned());
+        if gen_history
+            .get(&withdrawal_seq)
+            .is_none_or(|snap| snap.granted_calls.contains(&call_key))
+        {
+            return false;
+        }
         self.accepted_reports.iter().any(|report| {
             report.enrollment == enrollment
                 && report.generation == generation
@@ -4036,10 +4061,13 @@ impl CompletionControlState {
                     .and_then(Value::as_u64)
                     .is_some_and(|completed| {
                         completed >= withdrawal_seq
-                            && self
-                                .history
-                                .get(&completed)
-                                .is_some_and(|snap| !snap.granted_calls.contains(&key))
+                            && gen_history.get(&completed).is_some_and(|snap| {
+                                report.body.get("revision").and_then(Value::as_str)
+                                    == Some(snap.revision.as_str())
+                            })
+                            && gen_history
+                                .range(withdrawal_seq..=completed)
+                                .all(|(_, snap)| !snap.granted_calls.contains(&call_key))
                     })
         })
     }
@@ -4141,7 +4169,11 @@ impl CompletionControlFixture {
     fn publish_for_generation(&self, generation: &str, snapshot: PublishedSnapshot) {
         let sse = snapshot_sse(&snapshot.revision, &snapshot.input);
         let mut guard = self.state.lock().unwrap();
-        guard.history.insert(snapshot.change_seq, snapshot.clone());
+        guard
+            .history
+            .entry((self.enrollment.clone(), generation.to_owned()))
+            .or_default()
+            .insert(snapshot.change_seq, snapshot.clone());
         guard
             .per_generation_snapshot
             .insert(generation.to_owned(), snapshot);
@@ -4162,12 +4194,12 @@ impl CompletionControlFixture {
         }
     }
 
-    fn fail_next_put_for(&self, generation: &str) {
+    fn fail_next_put_for(&self, generation: &str, completed_change_seq: u64) {
         self.state
             .lock()
             .unwrap()
             .fail_next_put
-            .insert(generation.to_owned());
+            .insert((generation.to_owned(), completed_change_seq));
     }
 
     fn current_session_id(&self, generation: &str) -> Option<String> {
@@ -4307,7 +4339,30 @@ async fn handle_completion_control_request(
                 .unwrap());
         }
         let (bound_gen, bound_sid) = binding.unwrap();
-        if guard.fail_next_put.remove(&bound_gen) {
+        let report_revision = parsed.get("revision").and_then(Value::as_str);
+        let report_seq = parsed.get("completed_change_seq").and_then(Value::as_u64);
+        let published_match = match (report_revision, report_seq) {
+            (Some(rev), Some(seq)) => guard
+                .history
+                .get(&(enrollment.clone(), bound_gen.clone()))
+                .and_then(|gen_history| gen_history.get(&seq))
+                .is_some_and(|snap| snap.revision == rev),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !published_match {
+            guard.rejected_409_count += 1;
+            drop(guard);
+            notify.notify_waiters();
+            return Ok(Response::builder()
+                .status(StatusCode::CONFLICT)
+                .body(empty_body())
+                .unwrap());
+        }
+        if let Some(seq) = report_seq
+            && guard.fail_next_put.remove(&(bound_gen.clone(), seq))
+        {
+            guard.failed_puts.push((bound_gen, bound_sid, parsed));
             drop(guard);
             notify.notify_waiters();
             return Ok(Response::builder()
@@ -4335,85 +4390,103 @@ async fn handle_completion_control_request(
         .unwrap())
 }
 
-/// Send one raw mTLS HTTP/2 `PUT /v1/relay/state` (optionally after opening a downlink) to verify
-/// stale session ID and mismatched-generation rejections at the real Control fixture boundary.
-async fn send_raw_relay_state_put(
+/// Persistent raw mTLS HTTP/2 client against `CompletionControlFixture` so tests can keep an
+/// admitted downlink connection open, supersede its session on another connection, and submit
+/// late/mismatched/unpublished `PUT /v1/relay/state` requests on the actual bound connection.
+struct RawControlH2Client {
     control_port: u16,
-    ca_cert_path: &std::path::Path,
-    relay_key_path: &std::path::Path,
-    open_generation: Option<&str>,
-    session_id_header: &str,
-    body: Value,
-) -> StatusCode {
-    let ca_pem = fs::read(ca_cert_path).unwrap();
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(&ca_pem) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    let key_pem = fs::read_to_string(relay_key_path).unwrap();
-    let credentials = runewarp::IdentityKey::from_pem(&key_pem)
+    sender: hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>,
+    driver: JoinHandle<Result<(), hyper::Error>>,
+    _downlink: Option<Response<Incoming>>,
+}
+
+impl RawControlH2Client {
+    async fn connect(
+        control_port: u16,
+        ca_cert_path: &std::path::Path,
+        relay_key_path: &std::path::Path,
+    ) -> Self {
+        let ca_pem = fs::read(ca_cert_path).unwrap();
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let key_pem = fs::read_to_string(relay_key_path).unwrap();
+        let credentials = runewarp::IdentityKey::from_pem(&key_pem)
+            .unwrap()
+            .tls_credentials(runewarp::IdentityRole::Relay)
+            .unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .tls_credentials(runewarp::IdentityRole::Relay)
+        .with_root_certificates(roots)
+        .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
         .unwrap();
-    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_client_auth_cert(credentials.cert_chain, credentials.private_key)
-    .unwrap();
-    tls_cfg.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
-    let tcp = TcpStream::connect(localhost(control_port)).await.unwrap();
-    let tls = TlsConnector::from(Arc::new(tls_cfg))
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+        tls_cfg.alpn_protocols = vec![CONTROL_ALPN_H2.to_vec()];
+        let tcp = TcpStream::connect(localhost(control_port)).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await
             .unwrap();
-    let driver = tokio::spawn(conn);
-    let (admitted_session_id, _events_resp) = if let Some(generation) = open_generation {
+        let (sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(conn);
+        Self {
+            control_port,
+            sender,
+            driver,
+            _downlink: None,
+        }
+    }
+
+    async fn open_downlink(&mut self, generation: &str) -> String {
         let req = Request::builder()
             .method("GET")
             .uri(format!(
-                "https://localhost:{control_port}{RELAY_EVENTS_PATH}"
+                "https://localhost:{}{RELAY_EVENTS_PATH}",
+                self.control_port
             ))
             .header("runewarp-contract", "2")
             .header("runewarp-relay-generation", generation)
             .body(http_body_util::Full::new(Bytes::new()))
             .unwrap();
-        let resp = sender.send_request(req).await.unwrap();
+        let resp = self.sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         let sid = resp
             .headers()
             .get("runewarp-session-id")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        (sid, Some(resp))
-    } else {
-        (None, None)
-    };
-    let effective_sid = if session_id_header.is_empty() {
-        admitted_session_id.as_deref().unwrap_or("")
-    } else {
-        session_id_header
-    };
-    let req = Request::builder()
-        .method("PUT")
-        .uri(format!(
-            "https://localhost:{control_port}{RELAY_STATE_PATH}"
-        ))
-        .header(CONTENT_TYPE, "application/json")
-        .header("runewarp-session-id", effective_sid)
-        .body(http_body_util::Full::new(Bytes::from(
-            serde_json::to_vec(&body).unwrap(),
-        )))
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    let status = resp.status();
-    driver.abort();
-    status
+            .expect("admitted downlink must carry runewarp-session-id")
+            .to_owned();
+        self._downlink = Some(resp);
+        sid
+    }
+
+    async fn put_state(&mut self, session_id: &str, body: Value) -> StatusCode {
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "https://localhost:{}{RELAY_STATE_PATH}",
+                self.control_port
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .header("runewarp-session-id", session_id)
+            .body(http_body_util::Full::new(Bytes::from(
+                serde_json::to_vec(&body).unwrap(),
+            )))
+            .unwrap();
+        self.sender.send_request(req).await.unwrap().status()
+    }
+}
+
+impl Drop for RawControlH2Client {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
 }
 
 #[tokio::test]
@@ -5054,46 +5127,121 @@ target = "host/private-udp"
     rev_tcp.read_exact(&mut rev_reply).await.unwrap();
     assert_eq!(&rev_reply, b"rev2");
 
-    // --- PHASE 2: Stale session ID and mismatched/replaced generation PUTs are rejected with 409
-    // without mutating or closing active sessions ---
-    let stale_status = send_raw_relay_state_put(
-        control.port,
-        &control_paths.ca_cert,
-        &relay_key_path,
-        None,
-        &session_old_1,
-        json!({
-            "revision": "rev-withdrawn",
-            "generation": gen_old,
-            "draining": false,
-            "tunnels": {},
-            "visitors": 0,
-            "completed_change_seq": 2,
-        }),
-    )
-    .await;
+    // --- PHASE 2: Stale session ID on an open admitted connection, unpublished generation seq,
+    // and mismatched-generation PUTs are rejected with 409 without mutating or closing active
+    // replacement sessions ---
+    let stale_gen = runewarp::RelayRuntimeGeneration::generate().to_string();
+    control.publish_for_generation(
+        &stale_gen,
+        make_snapshot(1, "rev-stale-check", false, false),
+    );
+    let mut stale_old_conn =
+        RawControlH2Client::connect(control.port, &control_paths.ca_cert, &relay_key_path).await;
+    let stale_sid_old = stale_old_conn.open_downlink(&stale_gen).await;
+    // Supersede stale_sid_old on a fresh connection while keeping stale_old_conn open.
+    let mut stale_new_conn =
+        RawControlH2Client::connect(control.port, &control_paths.ca_cert, &relay_key_path).await;
+    let stale_sid_new = stale_new_conn.open_downlink(&stale_gen).await;
+    assert_ne!(stale_sid_old, stale_sid_new);
+    // Submitting stale_sid_old over the original admitted connection MUST be rejected with 409
+    // by the active-session check, without certifying stale_gen or breaking stale_new_conn.
+    let stale_status = stale_old_conn
+        .put_state(
+            &stale_sid_old,
+            json!({
+                "revision": "rev-stale-check",
+                "generation": stale_gen,
+                "draining": false,
+                "tunnels": {},
+                "visitors": 0,
+                "completed_change_seq": 1,
+            }),
+        )
+        .await;
     assert_eq!(stale_status, StatusCode::CONFLICT);
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &stale_gen,
+            API_HOSTNAME,
+            1
+        ),
+        "stale session PUT over superseded admitted connection must not certify withdrawal"
+    );
+    // The replacement session remains usable and certifies stale_gen on its valid PUT.
+    let replacement_status = stale_new_conn
+        .put_state(
+            &stale_sid_new,
+            json!({
+                "revision": "rev-stale-check",
+                "generation": stale_gen,
+                "draining": false,
+                "tunnels": {},
+                "visitors": 0,
+                "completed_change_seq": 1,
+            }),
+        )
+        .await;
+    assert_eq!(replacement_status, StatusCode::NO_CONTENT);
+    assert!(
+        control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &stale_gen,
+            API_HOSTNAME,
+            1
+        ),
+        "replacement session must remain usable after rejecting stale session PUT"
+    );
+    drop(stale_old_conn);
+    drop(stale_new_conn);
 
+    // Unpublished sequence on a valid current session with matching session and generation headers
+    // MUST be rejected (seq 2 was published ONLY to gen_old, never to third_gen).
     let third_gen = runewarp::RelayRuntimeGeneration::generate().to_string();
-    let wrong_gen_status = send_raw_relay_state_put(
-        control.port,
-        &control_paths.ca_cert,
-        &relay_key_path,
-        Some(&third_gen),
-        "",
-        json!({
-            "revision": "rev-withdrawn",
-            "generation": gen_old,
-            "draining": false,
-            "tunnels": {},
-            "visitors": 0,
-            "completed_change_seq": 2,
-        }),
-    )
-    .await;
+    let mut third_conn =
+        RawControlH2Client::connect(control.port, &control_paths.ca_cert, &relay_key_path).await;
+    let third_sid = third_conn.open_downlink(&third_gen).await;
+    let unpublished_seq_status = third_conn
+        .put_state(
+            &third_sid,
+            json!({
+                "revision": "rev-withdrawn",
+                "generation": third_gen,
+                "draining": false,
+                "tunnels": {},
+                "visitors": 0,
+                "completed_change_seq": 2,
+            }),
+        )
+        .await;
+    assert_eq!(unpublished_seq_status, StatusCode::CONFLICT);
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &third_gen,
+            API_HOSTNAME,
+            2
+        ),
+        "change_seq never published to third_gen must not certify third_gen"
+    );
+
+    // Mismatched body generation on a valid admitted connection MUST be rejected with 409 without
+    // touching gen_new's live session.
+    let wrong_gen_status = third_conn
+        .put_state(
+            &third_sid,
+            json!({
+                "revision": "rev-withdrawn",
+                "generation": gen_old,
+                "draining": false,
+                "tunnels": {},
+                "visitors": 0,
+                "completed_change_seq": 2,
+            }),
+        )
+        .await;
     assert_eq!(wrong_gen_status, StatusCode::CONFLICT);
-    // Neither gen_new nor third_gen is certified by the rejected wrong-generation report, and
-    // gen_new's live session_new_1 stays untouched.
+    drop(third_conn);
     assert_eq!(
         control.current_session_id(&gen_new).as_deref(),
         Some(session_new_1.as_str())
@@ -5116,8 +5264,8 @@ target = "host/private-udp"
     );
 
     // --- PHASE 3: Identical regrant (seq 3, rev-granted) -> Repeated withdrawal #2 (seq 4,
-    // IDENTICAL revision "rev-withdrawn" as withdrawal #1!) + disconnect AFTER apply (failed PUT)
-    // -> reconnect with EQUAL Revision and certify ONLY from the fresh session with seq 4 ---
+    // IDENTICAL revision "rev-withdrawn" as withdrawal #1!) + disconnect AFTER apply (failed PUT
+    // specifically for seq 4) -> reconnect with EQUAL Revision and certify ONLY from fresh session ---
     control.publish_for_generation(&gen_old, make_snapshot(3, "rev-granted", true, true));
     control
         .wait_for(|st| {
@@ -5156,9 +5304,9 @@ target = "host/private-udp"
     .await
     .expect("regranted private TCP establishes");
 
-    // Force the first state PUT for withdrawal #2 to fail with 500 AFTER apply completes, so the
-    // Relay disconnects and reconnects receiving the EQUAL revision "rev-withdrawn" and seq 4.
-    control.fail_next_put_for(&gen_old);
+    // Force the first state PUT specifically for seq 4 to fail with 500 AFTER apply completes, so
+    // an earlier fact update for seq 3 cannot consume the failure.
+    control.fail_next_put_for(&gen_old, 4);
     control.publish_for_generation(&gen_old, make_snapshot(4, "rev-withdrawn", false, false));
 
     // Withdrawal #1's completed report (revision "rev-withdrawn", completed_change_seq 2) MUST NOT
@@ -5173,7 +5321,8 @@ target = "host/private-udp"
         "equal revision text from withdrawal #1 (seq 2) must not certify withdrawal #2 (seq 4)"
     );
 
-    // Wait for reconnect on a fresh session (session_old_3) to re-apply and report seq 4.
+    // Wait for reconnect on a fresh session (session_old_3) to re-apply and report seq 4, and
+    // verify the failed 500 PUT carried seq 4, rev-withdrawn, and session_old_2.
     control
         .wait_for(|st| {
             st.certifies_hostname_withdrawal(&control.enrollment, &gen_old, API_HOSTNAME, 4)
@@ -5186,6 +5335,19 @@ target = "host/private-udp"
                 )
         })
         .await;
+    {
+        let st = control.state.lock().unwrap();
+        assert!(
+            st.failed_puts.iter().any(|(gen_id, sid, body)| {
+                gen_id == &gen_old
+                    && sid == &session_old_2
+                    && body["revision"] == json!("rev-withdrawn")
+                    && body["completed_change_seq"] == json!(4)
+            }),
+            "failed 500 PUT must explicitly target seq 4 on session_old_2: {:?}",
+            st.failed_puts
+        );
+    }
     let session_old_3 = control.current_session_id(&gen_old).unwrap();
     assert_ne!(session_old_3, session_old_2);
     assert_ne!(session_old_3, session_old_1);
@@ -5206,8 +5368,9 @@ target = "host/private-udp"
     rev_tcp.read_exact(&mut rev_reply).await.unwrap();
     assert_eq!(&rev_reply, b"rev3");
 
-    // --- PHASE 4: Consecutive withdrawals coalescing (seq 5 regrant -> seq 6 withdraw API ->
-    // seq 7 withdraw caller too; completing seq 7 safely certifies BOTH seq 6 and seq 7) ---
+    // --- PHASE 4: Consecutive uninterrupted withdrawals coalesce (seq 6 -> seq 7 certifies both),
+    // while a skipped withdrawal followed by an intervening regrant and later withdrawal (seq 2
+    // skipped -> seq 3 regrant -> seq 4 withdrawal on gen_new) certifies ONLY seq 4, never seq 2 ---
     control.publish_for_generation(&gen_old, make_snapshot(5, "rev-granted", true, true));
     control
         .wait_for(|st| {
@@ -5232,6 +5395,62 @@ target = "host/private-udp"
                 )
         })
         .await;
+
+    // On live gen_new: disconnect before seq 2 (withdrawal W1) so W1 is skipped, publish seq 3
+    // (regrant R), reconnect and complete seq 3, then publish and complete seq 4 (withdrawal W2).
+    // W2 (seq 4) IS certified, while superseded W1 (seq 2) MUST NOT be certified by report 4!
+    control.block_generation(&gen_new, true);
+    control.publish_for_generation(&gen_new, make_snapshot(2, "rev-withdrawn", false, false));
+    control.publish_for_generation(&gen_new, make_snapshot(3, "rev-granted", true, true));
+    control.block_generation(&gen_new, false);
+    control
+        .wait_for(|st| {
+            st.accepted_reports
+                .iter()
+                .any(|r| r.generation == gen_new && r.body["completed_change_seq"] == json!(3))
+        })
+        .await;
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_new,
+            API_HOSTNAME,
+            2
+        ),
+        "regrant seq 3 must not certify skipped withdrawal seq 2"
+    );
+    control.publish_for_generation(&gen_new, make_snapshot(4, "rev-withdrawn", false, false));
+    control
+        .wait_for(|st| {
+            st.certifies_hostname_withdrawal(&control.enrollment, &gen_new, API_HOSTNAME, 4)
+                && st.certifies_caller_withdrawal(
+                    &control.enrollment,
+                    &gen_new,
+                    &caller_id,
+                    &host_id,
+                    4,
+                )
+        })
+        .await;
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &gen_new,
+            API_HOSTNAME,
+            2
+        ),
+        "later withdrawal seq 4 after intervening regrant seq 3 must not certify superseded withdrawal seq 2"
+    );
+    assert!(
+        !control.state.lock().unwrap().certifies_caller_withdrawal(
+            &control.enrollment,
+            &gen_new,
+            &caller_id,
+            &host_id,
+            2
+        ),
+        "later caller withdrawal seq 4 after intervening regrant seq 3 must not certify superseded withdrawal seq 2"
+    );
 
     // Clean shutdown.
     drop(app_tcp);

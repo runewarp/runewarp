@@ -18,9 +18,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use super::contract::ContractMarkerError;
-use super::limits::ManagedSessionLimits;
 use super::role::{EndpointSessionRole, ManagedSessionRole, events_path, state_path};
-use super::state::{HostedServicesState, ManagedStateDocument, RoleState};
+use super::state::{HostedServicesState, ManagedStateDocument};
 use super::status::{
     SseResponseClass, StateResponseClass, classify_sse_response, classify_state_incoming,
 };
@@ -191,32 +190,22 @@ impl ManagedSessionConnection {
         }
     }
 
-    /// Render the coherent Managed state document payload while idle (no apply in flight),
-    /// so the serialized facts always match `revision` and `completed_change_seq`.
-    pub async fn render_state_payload(
+    /// Synchronously encode a coherent Managed state document payload from already-rendered role
+    /// facts so the serialized facts match `revision` and `completed_change_seq`.
+    pub fn encode_state_payload(
         revision: &str,
         completed_change_seq: Option<u64>,
         hosting_seq: Option<u64>,
-        role_state: Option<&dyn RoleState>,
+        fields: &[(&'static str, serde_json::Value)],
+        hosted_services: Option<&[String]>,
     ) -> Vec<u8> {
-        let (fields, hosted_services) = match role_state {
-            Some(role_state) => {
-                let fields = role_state.fields().await;
-                let services = match hosting_seq {
-                    Some(_) => Some(role_state.hosted_services().await.unwrap_or_default()),
-                    None => None,
-                };
-                (fields, services)
-            }
-            None => (Vec::new(), hosting_seq.map(|_| Vec::new())),
-        };
-        let services = match (hosting_seq, hosted_services.as_deref()) {
+        let services = match (hosting_seq, hosted_services) {
             (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
             _ => None,
         };
         serde_json::to_vec(&ManagedStateDocument {
             revision,
-            fields: &fields,
+            fields,
             completed_change_seq,
             services,
         })
@@ -230,14 +219,13 @@ impl ManagedSessionConnection {
     pub fn begin_put_state_payload(
         &self,
         payload: Vec<u8>,
-        limits: &ManagedSessionLimits,
+        request_deadline: Duration,
+        response_deadline: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>> {
         let mut sender = self.sender.clone();
         let authority = self.authority.clone();
         let role = self.role;
         let session_id = self.session_id.clone();
-        let request_deadline = limits.state_request_deadline;
-        let response_deadline = limits.state_response_deadline;
         Box::pin(async move {
             put_applied_revision_on_sender(
                 &mut sender,

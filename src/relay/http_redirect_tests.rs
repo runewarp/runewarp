@@ -1023,3 +1023,48 @@ async fn disabling_http_redirect_or_narrowing_visitor_networks_cancels_in_flight
 
     relay.stop().await
 }
+
+#[tokio::test]
+async fn withdrawal_releases_redirect_admission_capacity_before_returning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let relay = start(Options {
+        admission: RelayAdmission::Managed,
+        limits: HttpRedirectLimits {
+            deadline: Duration::from_secs(30),
+            max_connections: 1,
+            max_connections_per_source: 1,
+        },
+        ..Options::default()
+    })
+    .await?;
+    relay
+        .apply(&[tunnel(
+            Some("tunnel-1"),
+            &["revoked.example.test", "keep.example.test"],
+        )])
+        .await?;
+
+    let (reached, _resume) = relay.write_pause.pause_next("revoked.example.test");
+    let mut client = TcpStream::connect(relay.redirect).await?;
+    client
+        .write_all(&get("revoked.example.test", "/sole-slot"))
+        .await?;
+    timeout(Duration::from_secs(2), reached).await??;
+
+    // Withdrawal must release the sole global and per-source redirect permit before returning.
+    timeout(
+        Duration::from_secs(2),
+        relay.apply(&[tunnel(Some("tunnel-1"), &["keep.example.test"])]),
+    )
+    .await
+    .expect("withdrawal must cancel and await paused redirect")?;
+
+    let kept = status_of(relay.redirect, &get("keep.example.test", "/reused")).await?;
+    assert_eq!(kept.status, 308);
+    assert_eq!(
+        relay.metric("runewarp_relay_http_redirects_total{outcome=\"admission_limited\"}"),
+        "0"
+    );
+    assert!(read_to_close(&mut client).await?.is_empty());
+    relay.stop().await
+}

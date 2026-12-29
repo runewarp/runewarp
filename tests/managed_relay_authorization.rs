@@ -3133,7 +3133,13 @@ impl Drop for ActiveBackendGuard {
 async fn spawn_multiprotocol_tls_backend(
     cert: &CertificateDer<'static>,
     key_der: &[u8],
-) -> (SocketAddr, Arc<AtomicUsize>, Arc<Notify>, JoinHandle<()>) {
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<Notify>,
+    Arc<Notify>,
+    JoinHandle<()>,
+) {
     let mut server_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
@@ -3147,14 +3153,17 @@ async fn spawn_multiprotocol_tls_backend(
     let addr = listener.local_addr().unwrap();
     let active = Arc::new(AtomicUsize::new(0));
     let zero_notify = Arc::new(Notify::new());
+    let hold_reached = Arc::new(Notify::new());
     let task_active = active.clone();
     let task_zero = zero_notify.clone();
+    let task_hold = hold_reached.clone();
 
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             let active = task_active.clone();
             let zero_notify = task_zero.clone();
+            let hold_reached = task_hold.clone();
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(stream).await else {
                     return;
@@ -3167,14 +3176,18 @@ async fn spawn_multiprotocol_tls_backend(
                 let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
                 if is_h2 {
                     let service = hyper::service::service_fn(
-                        |req: hyper::Request<hyper::body::Incoming>| async move {
-                            if req.uri().path() == "/hold" {
-                                // Hold this stream open until the connection is reset.
-                                std::future::pending::<()>().await;
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let hold_reached = hold_reached.clone();
+                            async move {
+                                if req.uri().path() == "/hold" {
+                                    hold_reached.notify_waiters();
+                                    // Hold this stream open until the connection is reset.
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                                    http_body_util::Full::new(bytes::Bytes::from_static(b"h2-ok")),
+                                ))
                             }
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                                http_body_util::Full::new(bytes::Bytes::from_static(b"h2-ok")),
-                            ))
                         },
                     );
                     let _ = hyper::server::conn::http2::Builder::new(
@@ -3249,7 +3262,7 @@ async fn spawn_multiprotocol_tls_backend(
             });
         }
     });
-    (addr, active, zero_notify, task)
+    (addr, active, zero_notify, hold_reached, task)
 }
 
 async fn spawn_tls_echo_backend(
@@ -3379,7 +3392,7 @@ async fn http_redirect_status(addr: SocketAddr, host: &str) -> io::Result<Option
 async fn managed_relay_withdrawal_races_tcp_websocket_http2_redirects_and_sni_preserving_unrelated_and_private()
  {
     let mut harness = ManagedRelayHarness::start_localhost().await;
-    let (api_backend_addr, api_active, api_zero, api_backend_task) =
+    let (api_backend_addr, api_active, api_zero, api_hold_reached, api_backend_task) =
         spawn_multiprotocol_tls_backend(&harness.api_backend_cert, &harness.api_backend_key).await;
     let (app_backend_addr, app_backend_task) =
         spawn_tls_echo_backend(&harness.app_backend_cert, &harness.app_backend_key).await;
@@ -3584,6 +3597,9 @@ target = "host/private"
         .await
         .expect("initial HTTP/2 request succeeds");
     assert_eq!(resp.status(), hyper::StatusCode::OK);
+    let hold_notified = api_hold_reached.notified();
+    tokio::pin!(hold_notified);
+    hold_notified.as_mut().enable();
     let held_h2_stream = tokio::spawn(
         h2_sender.send_request(
             hyper::Request::builder()
@@ -3592,7 +3608,9 @@ target = "host/private"
                 .unwrap(),
         ),
     );
-    sleep(Duration::from_millis(30)).await;
+    timeout(Duration::from_secs(2), hold_notified)
+        .await
+        .expect("HTTP/2 /hold request must reach backend before withdrawal");
     assert_eq!(api_active.load(Ordering::SeqCst), 3);
 
     // 4. Establish unrelated distinct TLS backend stream on APP_HOSTNAME.
@@ -3632,25 +3650,32 @@ target = "host/private"
 
     // 6. Start racing HTTP redirects and new SNI placement against withdrawal.
     let racing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (redirects_started_tx, redirects_started_rx) = oneshot::channel::<()>();
     let race_redirects = tokio::spawn({
         let racing = racing.clone();
         let redirect_addr = harness.http_redirect_addr;
         async move {
+            let mut started = Some(redirects_started_tx);
             while racing.load(Ordering::Relaxed) {
                 let app_status = http_redirect_status(redirect_addr, APP_HOSTNAME)
                     .await
                     .expect("unrelated redirect must never transport-fail");
                 assert_eq!(app_status, Some(308));
                 let _ = http_redirect_status(redirect_addr, API_HOSTNAME).await;
+                if let Some(tx) = started.take() {
+                    let _ = tx.send(());
+                }
                 tokio::task::yield_now().await;
             }
         }
     });
+    let (sni_started_tx, sni_started_rx) = oneshot::channel::<()>();
     let race_new_sni = tokio::spawn({
         let racing = racing.clone();
         let visitor_addr = harness.visitor_addr;
         let cert = harness.api_backend_cert.clone();
         async move {
+            let mut started = Some(sni_started_tx);
             while racing.load(Ordering::Relaxed) {
                 if let Ok(mut stream) =
                     connect_tls_client(visitor_addr, &cert, API_HOSTNAME, &[]).await
@@ -3659,10 +3684,21 @@ target = "host/private"
                     let mut buf = [0_u8; 4];
                     let _ = stream.read(&mut buf).await;
                 }
+                if let Some(tx) = started.take() {
+                    let _ = tx.send(());
+                }
                 tokio::task::yield_now().await;
             }
         }
     });
+    timeout(Duration::from_secs(2), redirects_started_rx)
+        .await
+        .expect("redirect racer must start before withdrawal")
+        .expect("redirect racer started");
+    timeout(Duration::from_secs(2), sni_started_rx)
+        .await
+        .expect("SNI racer must start before withdrawal")
+        .expect("SNI racer started");
 
     // 7. Withdraw API_HOSTNAME while preserving APP_HOSTNAME and Caller grant.
     harness.push_authorization("rev-2-withdraw", &withdrawn_input);
@@ -3754,15 +3790,97 @@ target = "host/private"
     fresh_private.read_exact(&mut priv_reply).await.unwrap();
     assert_eq!(&priv_reply, b"priv3");
 
-    // 8. Immediate identical regrant cannot resurrect old withdrawn connections, while new ones work.
+    // 8. Regrant, establish fresh TCP/WebSocket/HTTP/2 connections, then push withdrawal and an
+    //    immediate identical regrant back-to-back: old connections cannot be resurrected.
     harness.push_authorization("rev-3-regrant", &initial_input);
     wait_for_applied(&mut harness.event_rx, "rev-3-regrant").await;
+
+    let mut regrant_tcp = connect_tls_client(
+        harness.visitor_addr,
+        &harness.api_backend_cert,
+        API_HOSTNAME,
+        &[],
+    )
+    .await
+    .expect("fresh API TCP connects after regrant");
+    regrant_tcp.write_all(b"TCP2").await.unwrap();
+    regrant_tcp.read_exact(&mut tcp_reply).await.unwrap();
+    assert_eq!(&tcp_reply, b"TCP2");
+
+    let mut regrant_ws = connect_tls_client(
+        harness.visitor_addr,
+        &harness.api_backend_cert,
+        API_HOSTNAME,
+        &[b"http/1.1"],
+    )
+    .await
+    .expect("fresh API WebSocket connects after regrant");
+    regrant_ws
+        .write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {API_HOSTNAME}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    ws_hdr.clear();
+    while !ws_hdr.ends_with(b"\r\n\r\n") {
+        regrant_ws.read_exact(&mut byte).await.unwrap();
+        ws_hdr.push(byte[0]);
+    }
+    assert_eq!(
+        ws_roundtrip(&mut regrant_ws, b"ws-2").await.unwrap(),
+        b"ws-2"
+    );
+
+    let regrant_h2_tls = connect_tls_client(
+        harness.visitor_addr,
+        &harness.api_backend_cert,
+        API_HOSTNAME,
+        &[b"h2"],
+    )
+    .await
+    .expect("fresh API HTTP/2 connects after regrant");
+    let (mut regrant_h2_sender, regrant_h2_conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(regrant_h2_tls),
+    )
+    .await
+    .expect("regrant HTTP/2 handshake succeeds");
+    let regrant_h2_driver = tokio::spawn(regrant_h2_conn);
+    let resp = regrant_h2_sender
+        .send_request(
+            hyper::Request::builder()
+                .uri(format!("https://{API_HOSTNAME}/ping"))
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .expect("regrant HTTP/2 request succeeds");
+    assert_eq!(resp.status(), hyper::StatusCode::OK);
+
+    // Withdraw and immediately regrant identically before inspecting the old connections.
+    harness.push_authorization("rev-4-withdraw", &withdrawn_input);
+    wait_for_applied(&mut harness.event_rx, "rev-4-withdraw").await;
+    harness.push_authorization("rev-5-regrant", &initial_input);
+    wait_for_applied(&mut harness.event_rx, "rev-5-regrant").await;
+
     assert!(
-        ws_roundtrip(&mut api_ws, b"ws-resurrect").await.is_err(),
+        matches!(
+            timeout(Duration::from_secs(2), regrant_tcp.read(&mut rest)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        ),
+        "immediate identical regrant must not resurrect old TCP stream"
+    );
+    assert!(
+        ws_roundtrip(&mut regrant_ws, b"ws-resurrect")
+            .await
+            .is_err(),
         "immediate identical regrant must not resurrect old WebSocket"
     );
     assert!(
-        h2_sender
+        regrant_h2_sender
             .send_request(
                 hyper::Request::builder()
                     .uri(format!("https://{API_HOSTNAME}/resurrect"))
@@ -3773,8 +3891,9 @@ target = "host/private"
             .is_err(),
         "immediate identical regrant must not resurrect old HTTP/2 connection"
     );
+    let _ = timeout(Duration::from_secs(2), regrant_h2_driver).await;
 
-    // Fresh connections after regrant succeed.
+    // Fresh connections after immediate regrant succeed.
     let mut fresh_api = connect_tls_client(
         harness.visitor_addr,
         &harness.api_backend_cert,
@@ -3782,10 +3901,10 @@ target = "host/private"
         &[],
     )
     .await
-    .expect("fresh API TLS connects after regrant");
-    fresh_api.write_all(b"TCP2").await.unwrap();
+    .expect("fresh API TLS connects after immediate regrant");
+    fresh_api.write_all(b"TCP3").await.unwrap();
     fresh_api.read_exact(&mut tcp_reply).await.unwrap();
-    assert_eq!(&tcp_reply, b"TCP2");
+    assert_eq!(&tcp_reply, b"TCP3");
     assert_eq!(
         http_redirect_status(harness.http_redirect_addr, API_HOSTNAME)
             .await

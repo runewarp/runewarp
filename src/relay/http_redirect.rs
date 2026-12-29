@@ -292,46 +292,50 @@ async fn serve_connection(
     let decided = Arc::new(Mutex::new(None::<HttpRedirectOutcome>));
     let cancel = RedirectCancel::default();
     let gate = WriteGate::new(cancel.clone());
-    let io = GatedIo {
-        inner: stream,
-        gate: gate.clone(),
-        #[cfg(test)]
-        pause: None,
-        #[cfg(test)]
-        pause_slot: context.write_pause.clone(),
-        #[cfg(test)]
-        decided_hostname: Arc::new(Mutex::new(None)),
-    };
-    #[cfg(test)]
-    let service_hostname = io.decided_hostname.clone();
-    let service_context = context.clone();
-    let service_decided = decided.clone();
-    let service_active = active_redirect.clone();
-    let service_cancel = cancel.clone();
-    let service =
-        hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
-            // The body is never polled, so hyper never sends `100 Continue` and never reads it.
-            let (outcome, response, guard) =
-                respond(&service_context, &request, source, &service_cancel);
-            #[cfg(test)]
-            if outcome == HttpRedirectOutcome::Redirected
-                && let Some(parsed) = decision::parse_request(&request)
-            {
-                *service_hostname
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                    Some(parsed.hostname.as_str().to_owned());
-            }
-            *service_active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = guard;
-            *service_decided
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
-            gate.open();
-            std::future::ready(Ok::<_, std::convert::Infallible>(response))
-        });
+    // Bind `permit` inside this block after `active_redirect` so normal completion, cancellation,
+    // timeout, and task abort all drop the socket and admission permit before `ActiveHttpRedirect`
+    // notifies a waiting authorization withdrawal.
     let served = {
+        let _permit = permit;
+        let io = GatedIo {
+            inner: stream,
+            gate: gate.clone(),
+            #[cfg(test)]
+            pause: None,
+            #[cfg(test)]
+            pause_slot: context.write_pause.clone(),
+            #[cfg(test)]
+            decided_hostname: Arc::new(Mutex::new(None)),
+        };
+        #[cfg(test)]
+        let service_hostname = io.decided_hostname.clone();
+        let service_context = context.clone();
+        let service_decided = decided.clone();
+        let service_active = active_redirect.clone();
+        let service_cancel = cancel.clone();
+        let service =
+            hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                // The body is never polled, so hyper never sends `100 Continue` and never reads it.
+                let (outcome, response, guard) =
+                    respond(&service_context, &request, source, &service_cancel);
+                #[cfg(test)]
+                if outcome == HttpRedirectOutcome::Redirected
+                    && let Some(parsed) = decision::parse_request(&request)
+                {
+                    *service_hostname
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(parsed.hostname.as_str().to_owned());
+                }
+                *service_active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = guard;
+                *service_decided
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                gate.open();
+                std::future::ready(Ok::<_, std::convert::Infallible>(response))
+            });
         let conn = hyper::server::conn::http1::Builder::new()
             .keep_alive(false)
             // No `Date`, so unknown and revoked hostnames get byte-identical answers.
@@ -344,9 +348,9 @@ async fn serve_connection(
             result = conn => Ok(result),
         }
     };
-    // `conn` (and its `TcpStream` inside `GatedIo`) is already dropped here. Release the
-    // active-redirect registration now so a waiting authorization withdrawal observes the
-    // socket closed before returning.
+    // `conn` (its `TcpStream` inside `GatedIo`) and `permit` are already dropped here. Release
+    // the active-redirect registration now so a waiting authorization withdrawal observes both
+    // socket closure and admission capacity release before returning.
     drop(
         active_redirect
             .lock()

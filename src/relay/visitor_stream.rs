@@ -532,6 +532,9 @@ impl VisitorIntake {
                     trace,
                 },
         } = *visitor;
+        // Shadow `visitor_stream` after `tunnel_connection` so even a task abort during
+        // `run_pending().await` drops the Visitor TCP socket before the pending reservation.
+        let visitor_stream = visitor_stream;
         let pending_open_permit = match self.admission_policy.try_admit_pending_stream_open() {
             Ok(permit) => permit,
             Err(rejection) => {

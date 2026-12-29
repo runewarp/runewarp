@@ -458,7 +458,7 @@ impl AfterEndpointVisitorSpan<'_> {
                 );
                 result
             }
-            Self::Terminated(terminated) => terminated.proxy(handler).await,
+            Self::Terminated(terminated) => terminated.proxy(handler, connection_closed).await,
             Self::AcmeChallenge {
                 stream,
                 public_hostname,
@@ -558,7 +558,11 @@ struct Terminated<'a> {
 }
 
 impl Terminated<'_> {
-    async fn proxy(self, handler: &TunnelConnectionStreamHandler) -> io::Result<()> {
+    async fn proxy(
+        self,
+        handler: &TunnelConnectionStreamHandler,
+        connection_closed: impl Future<Output = ()> + Send,
+    ) -> io::Result<()> {
         let Self {
             mut tls_stream,
             backend_stream,
@@ -587,9 +591,14 @@ impl Terminated<'_> {
             .await?;
         }
 
-        copy_bidirectional(&mut tls_stream, &mut backend_stream)
-            .await
-            .map(|_| ())
+        tokio::select! {
+            biased;
+            result = copy_bidirectional(&mut tls_stream, &mut backend_stream) => result.map(|_| ()),
+            () = connection_closed => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Tunnel connection closed",
+            )),
+        }
     }
 }
 
@@ -695,7 +704,7 @@ mod tests {
         RelayTunnel,
         test_support::{
             EndpointPeer, RelayRead as RecvStream, RelayStreams, RelayWrite as SendStream,
-            endpoint_stream, establish_peers, read_to_end, test_relay_tunnel_config,
+            endpoint_stream, establish_peers_with_budget, read_to_end, test_relay_tunnel_config,
         },
     };
     use quinn::Endpoint;
@@ -704,7 +713,7 @@ mod tests {
     use rustls::{ClientConnection, RootCertStore};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use tokio::net::TcpListener;
-    use tokio::sync::Mutex as AsyncMutex;
+    use tokio::sync::{Mutex as AsyncMutex, Semaphore};
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -1704,6 +1713,7 @@ mod tests {
         _endpoint_quic: Endpoint,
         relay_connection: Arc<RelayTunnel>,
         endpoint_connection: EndpointPeer,
+        budget: Arc<Semaphore>,
     }
 
     impl TunnelConnectionFixture {
@@ -1713,6 +1723,7 @@ mod tests {
 
         /// Connect with `permits` Endpoint-instance permits backing Visitor credit.
         async fn connect_with_permits(permits: usize) -> io::Result<Self> {
+            let budget = Arc::new(Semaphore::new(permits));
             let (certificate, private_key) = make_self_signed_cert("tunnel.example.test")?;
             let identity = generate_endpoint_identity().map_err(io::Error::other)?;
             let relay_endpoint = Endpoint::server(
@@ -1765,13 +1776,15 @@ mod tests {
             let (relay_connection, endpoint_connection) =
                 tokio::try_join!(accept_connection, connect_endpoint)?;
             let (relay_connection, endpoint_connection) =
-                establish_peers(relay_connection, endpoint_connection, permits).await?;
+                establish_peers_with_budget(relay_connection, endpoint_connection, budget.clone())
+                    .await?;
 
             Ok(Self {
                 _relay_endpoint: relay_endpoint,
                 _endpoint_quic: endpoint_quic,
                 relay_connection,
                 endpoint_connection,
+                budget,
             })
         }
     }
@@ -2228,6 +2241,196 @@ mod tests {
         // Only the idle backend-to-Tunnel direction is left when the connection goes.
         proxied.fixture.relay_connection.close(b"lost");
         assert_passthrough_ended(proxied.handler_task, &proxied.metrics).await
+    }
+
+    #[tokio::test]
+    async fn terminated_tunnel_connection_loss_after_visitor_half_close_ends_the_stream_while_the_backend_stays_open()
+    -> io::Result<()> {
+        let mut proxied = ProxiedTerminated::start().await?;
+        proxied.visitor_tls.shutdown().await?;
+        let eof = timeout(Duration::from_secs(1), proxied.backend.read(&mut [0_u8; 1]))
+            .await
+            .map_err(|_| timeout_error("the Visitor TLS half-close should reach the backend"))??;
+        assert_eq!(eof, 0);
+        assert_series(
+            &proxied.metrics,
+            &[("runewarp_endpoint_visitors_active", 1.0)],
+        );
+        assert_eq!(proxied.fixture.budget.available_permits(), 0);
+
+        // Only the idle backend-to-Visitor direction is left when the Tunnel connection goes.
+        proxied.fixture.relay_connection.close(b"lost");
+        let result = timeout(Duration::from_secs(2), proxied.handler_task)
+            .await
+            .map_err(|_| timeout_error("the terminated stream should end promptly"))?
+            .map_err(|error| join_error("stream handler task failed", error))?;
+        let error = result.expect_err("Tunnel connection loss should return an error");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(error.to_string(), "Tunnel connection closed");
+
+        assert_series(
+            &proxied.metrics,
+            &[("runewarp_endpoint_visitors_active", 0.0)],
+        );
+        assert_eq!(
+            proxied.fixture.budget.available_permits(),
+            1,
+            "stream capacity permit should return to the Endpoint budget"
+        );
+
+        // Writing to the Local backend socket fails once the Endpoint drops its TCP half.
+        timeout(Duration::from_secs(2), async {
+            while proxied.backend.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| timeout_error("backend TCP socket should close promptly"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminated_visitor_half_close_still_receives_backend_response() -> io::Result<()> {
+        let mut proxied = ProxiedTerminated::start().await?;
+        proxied.visitor_tls.shutdown().await?;
+        let eof = timeout(Duration::from_secs(1), proxied.backend.read(&mut [0_u8; 1]))
+            .await
+            .map_err(|_| timeout_error("the Visitor TLS half-close should reach the backend"))??;
+        assert_eq!(eof, 0);
+
+        timeout(Duration::from_secs(1), proxied.backend.write_all(b"pong"))
+            .await
+            .map_err(|_| timeout_error("backend should send response after half-close"))??;
+        timeout(Duration::from_secs(1), proxied.backend.shutdown())
+            .await
+            .map_err(|_| timeout_error("backend should close cleanly"))??;
+
+        let mut response = Vec::new();
+        timeout(
+            Duration::from_secs(1),
+            proxied.visitor_tls.read_to_end(&mut response),
+        )
+        .await
+        .map_err(|_| timeout_error("Visitor should receive response to EOF"))??;
+        assert_eq!(response, b"pong");
+
+        timeout(Duration::from_secs(2), proxied.handler_task)
+            .await
+            .map_err(|_| timeout_error("handler should finish cleanly after both halves close"))?
+            .map_err(|error| join_error("stream handler task failed", error))??;
+        assert_series(
+            &proxied.metrics,
+            &[("runewarp_endpoint_visitors_active", 0.0)],
+        );
+        drop(proxied.visitor_tls);
+        assert_credit_reusable(&proxied.fixture).await
+    }
+
+    /// One Terminate-mode Visitor stream proxied to a connected plaintext backend. Each peer stays
+    /// open and idle until a test acts on it.
+    struct ProxiedTerminated {
+        handler_task: JoinHandle<io::Result<()>>,
+        metrics: EndpointMetrics,
+        visitor_tls: tokio_rustls::client::TlsStream<TestTunnelStream>,
+        backend: tokio::net::TcpStream,
+        fixture: TunnelConnectionFixture,
+    }
+
+    impl ProxiedTerminated {
+        async fn start() -> io::Result<Self> {
+            let hostname = "app.example.test";
+            let (service_cert, service_key) = make_self_signed_cert(hostname)?;
+            let tls_config = Arc::new(
+                crate::crypto::server_config_builder()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![service_cert.clone()],
+                        private_key_from_der(&service_key),
+                    )
+                    .map_err(io::Error::other)?,
+            );
+            let mut tls_configs = crate::hostname::PublicHostnameMap::default();
+            tls_configs
+                .insert(
+                    crate::PublicHostnamePattern::try_from(hostname).expect("valid pattern"),
+                    tls_config,
+                )
+                .expect("unique pattern");
+            let backend_listener = TcpListener::bind(localhost(0)).await?;
+            let metrics = EndpointMetrics::new(false);
+            let stream_handler = TunnelConnectionStreamHandler::for_services(
+                vec![ServiceConfig {
+                    name: "svc-24-term".to_owned(),
+                    public_hostnames: Some(vec![public_hostname(hostname).into()]),
+                    backend_address: backend_listener.local_addr()?.to_string(),
+                    tls_mode: EndpointTlsMode::Terminate,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                TerminationTlsConfigs::new(tls_configs, HashMap::new()),
+                EndpointStreamLimits::default(),
+            )
+            .with_metrics(metrics.clone());
+            // One permit: the stream holds the Endpoint's only Visitor credit.
+            let fixture = TunnelConnectionFixture::connect_with_permits(1).await?;
+            let endpoint_connection = fixture.endpoint_connection.clone();
+            let handler_task = tokio::spawn(async move {
+                let (send, recv) =
+                    timeout(Duration::from_secs(1), endpoint_connection.accept_stream())
+                        .await
+                        .map_err(|_| timeout_error("handler should accept a tunnel stream"))??;
+                let connection_closed = endpoint_connection.closed().await;
+                stream_handler
+                    .handle_traced(
+                        endpoint_stream(send, recv),
+                        super::endpoint_visitor_span(),
+                        connection_closed,
+                    )
+                    .await
+            });
+            let (mut relay_send, relay_recv) = timeout(
+                Duration::from_secs(1),
+                fixture.relay_connection.open_stream(),
+            )
+            .await
+            .map_err(|_| timeout_error("test should open a tunnel stream"))??;
+            relay_send.write_all(&internal_stream_bytes(&[])).await?;
+            relay_send.flush().await?;
+            let connector = TlsConnector::from(Arc::new(
+                crate::crypto::client_config_builder()
+                    .with_root_certificates(root_store_with(&service_cert)?)
+                    .with_no_client_auth(),
+            ));
+            let server_name =
+                ServerName::try_from(hostname.to_owned()).map_err(io::Error::other)?;
+            let mut visitor_tls = timeout(
+                Duration::from_secs(1),
+                connector.connect(server_name, TestTunnelStream::new(relay_send, relay_recv)),
+            )
+            .await
+            .map_err(|_| timeout_error("TLS handshake over the tunnel should complete"))?
+            .map_err(io::Error::other)?;
+            timeout(Duration::from_secs(1), visitor_tls.write_all(b"ping"))
+                .await
+                .map_err(|_| timeout_error("TLS client should send request bytes"))??;
+            let (mut backend, _) = timeout(Duration::from_secs(1), backend_listener.accept())
+                .await
+                .map_err(|_| timeout_error("backend should accept"))??;
+            let mut forwarded = [0_u8; 4];
+            timeout(Duration::from_secs(1), backend.read_exact(&mut forwarded))
+                .await
+                .map_err(|_| timeout_error("backend should receive plaintext request"))??;
+            assert_eq!(&forwarded, b"ping");
+            assert_series(&metrics, &[("runewarp_endpoint_visitors_active", 1.0)]);
+            assert_eq!(fixture.budget.available_permits(), 0);
+            Ok(Self {
+                handler_task,
+                metrics,
+                visitor_tls,
+                backend,
+                fixture,
+            })
+        }
     }
 
     /// One passthrough Visitor stream proxied to a connected backend. Each peer stays open and

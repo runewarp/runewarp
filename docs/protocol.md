@@ -409,7 +409,7 @@ Runewarp uses symmetric close behavior:
   - a direction whose source fails (a stream reset, a TCP error or connection loss) cancels the other at once: its unfinished Tunnel write half resets and its TCP socket closes, even while that peer stays open and idle. This releases the Relay's Visitor lease and active routed-stream permit, or the Endpoint's Visitor credit permit, without waiting for the other peer
   - losing the Tunnel connection ends the proxy the same way, even when the only direction left is waiting on an idle TCP peer after the Tunnel's FIN
   - the proxy returns an error when either direction failed
-- in Terminate mode, an error in either direction ends both
+- in Terminate mode, an error in either direction ends both, and losing the Tunnel connection ends the proxy even when the Local backend stays open and idle after the Visitor half-closes
 - a Visitor remains in flight until both TCP directions finish; receiving the backend response or its TLS close notification does not close the Visitor's TCP write direction, which can keep graceful shutdown or Managed drain waiting until the deadline
 - no peer depends on a received STOP_SENDING or RESET_STREAM code; any stop or reset ends that direction or stream
 

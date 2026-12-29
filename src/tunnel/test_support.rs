@@ -87,11 +87,19 @@ pub(crate) async fn establish_peers(
     endpoint: quinn::Connection,
     permits: usize,
 ) -> io::Result<(Arc<RelayTunnel>, EndpointPeer)> {
+    establish_peers_with_budget(relay, endpoint, Arc::new(Semaphore::new(permits))).await
+}
+
+pub(crate) async fn establish_peers_with_budget(
+    relay: quinn::Connection,
+    endpoint: quinn::Connection,
+    budget: Arc<Semaphore>,
+) -> io::Result<(Arc<RelayTunnel>, EndpointPeer)> {
     let hostname = crate::RelayHostname::try_from("tunnel.example.test").expect("test hostname");
     let (relay, endpoint) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             RelayTunnel::establish(relay, hostname.clone(), RelayRuntimeGeneration::generate()),
-            EndpointTunnel::establish(endpoint, &hostname, Arc::new(Semaphore::new(permits))),
+            EndpointTunnel::establish(endpoint, &hostname, budget),
         )
     })
     .await

@@ -404,6 +404,12 @@ pub(crate) struct TunnelRouter {
     /// Test-only pause between choosing a Tunnel pool and inserting into it.
     #[cfg(test)]
     registration_pause: Arc<StdMutex<Option<RegistrationPause>>>,
+    /// Test-only pause right before `Setup::commit` acquires the pools lock.
+    #[cfg(test)]
+    link_commit_pause: Arc<StdMutex<Option<RegistrationPause>>>,
+    /// Test-only pause in `admit` between `callable_pool` and `reserve_pending_link_work`.
+    #[cfg(test)]
+    link_admit_pause: Arc<StdMutex<Option<RegistrationPause>>>,
 }
 
 #[cfg(test)]
@@ -446,6 +452,72 @@ impl TunnelRouter {
         }
     }
 
+    /// Pause the next link setup right before `Setup::commit` (after `offer.accept()`).
+    #[cfg(test)]
+    pub(crate) fn pause_next_link_commit(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .link_commit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RegistrationPause {
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn link_commit_paused(&self) {
+        let pause = self
+            .link_commit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
+
+    /// Pause the next link admission between pool lookup and pending reservation.
+    #[cfg(test)]
+    pub(crate) fn pause_next_link_admit(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .link_admit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RegistrationPause {
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn link_admit_paused(&self) {
+        let pause = self
+            .link_admit_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
+
     /// Whether new Visitor placement could still be admitted.
     pub(crate) fn admits_new_visitor_work(&self) -> bool {
         !self
@@ -475,7 +547,6 @@ impl TunnelRouter {
 
     pub(super) fn reserve_pending_link_work(
         &self,
-        snapshot: &Arc<AuthorizationSnapshot>,
         caller: EndpointIdentity,
         target: EndpointIdentity,
     ) -> Result<PendingLinkWork, crate::tunnel::LinkRefusal> {
@@ -484,7 +555,11 @@ impl TunnelRouter {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.sealed || !Arc::ptr_eq(snapshot, &self.authorization.current()) {
+        let current = self.authorization.current();
+        let allowed = current
+            .tunnel_index_for_endpoint_identity(&target)
+            .is_some_and(|index| current.allows_caller(index, &caller));
+        if inner.sealed || !allowed {
             return Err(crate::tunnel::LinkRefusal::Unavailable);
         }
         let pending_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -602,6 +677,8 @@ impl TunnelRouter {
             closing_all: Arc::new(AtomicBool::new(false)),
             metrics: RelayMetrics::for_test(),
             registration_pause: Arc::default(),
+            link_commit_pause: Arc::default(),
+            link_admit_pause: Arc::default(),
         })
     }
 
@@ -682,6 +759,10 @@ impl TunnelRouter {
             metrics,
             #[cfg(test)]
             registration_pause: Arc::default(),
+            #[cfg(test)]
+            link_commit_pause: Arc::default(),
+            #[cfg(test)]
+            link_admit_pause: Arc::default(),
         })
     }
 
@@ -821,6 +902,11 @@ impl TunnelRouter {
         // the previous pool layout. Readers acquire this lock before reading
         // the authorization snapshot for the same reason.
         let mut pools = self.tunnel_pools.write().await;
+        // Retire affected committed links and fail affected link requests before publishing
+        // `prepared` while holding `tunnel_pools.write()` (which excludes `Setup::commit`),
+        // so no affected link can forward a Flow packet after the new snapshot is visible.
+        self.revoke_calls(&pools, prepared.snapshot()).await;
+
         let (next, streams_reset, cancelled) = {
             let mut inner = self
                 .visitor_work
@@ -855,10 +941,6 @@ impl TunnelRouter {
                 },
             )
         };
-        // In the same step, under the same lock as link commits: nothing the old policy allowed
-        // and the new one does not outlives this commit. First, while every connection is still
-        // in its pool: one that closes below may leave it at any time.
-        self.revoke_calls(&pools, &next).await;
 
         let removed_identities = previous
             .trusted_endpoint_identities()

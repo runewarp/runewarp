@@ -11,7 +11,6 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::admission::{LinkPermits, RelayAdmissionPolicy};
-use super::authorization::AuthorizationSnapshot;
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
 use super::tunnel_router::{PendingLinkWork, TunnelRouter};
 use crate::EndpointIdentity;
@@ -64,8 +63,8 @@ async fn admit(
     if !router.admits_new_visitor_work() {
         return Err(LinkRefusal::Unavailable);
     }
-    let (pool, snapshot) = router
-        .callable_pool_with_snapshot(caller, request.target())
+    let pool = router
+        .callable_pool(caller, request.target())
         .await
         .ok_or(LinkRefusal::Unavailable)?;
     let host = pool
@@ -73,8 +72,9 @@ async fn admit(
         .await
         .ok_or(LinkRefusal::Unavailable)?;
     request.check_caller()?;
-    let pending =
-        router.reserve_pending_link_work(&snapshot, caller.clone(), request.target().clone())?;
+    #[cfg(test)]
+    router.link_admit_paused().await;
+    let pending = router.reserve_pending_link_work(caller.clone(), request.target().clone())?;
     if !request.is_serving() {
         return Err(LinkRefusal::Unavailable);
     }
@@ -182,6 +182,8 @@ impl Setup {
     /// back however it ends.
     async fn commit(&self, accepted: Accepted, permits: LinkPermits) -> Result<(), LinkRefusal> {
         let Accepted { host, leg, load } = accepted;
+        #[cfg(test)]
+        self.router.link_commit_paused().await;
         // Held throughout: a policy change comes before this and is seen, or finds the link made.
         let (_pools, snapshot) = self.router.pools_and_authorization().await;
         let allowed = snapshot
@@ -212,23 +214,11 @@ impl TunnelRouter {
         caller: &EndpointIdentity,
         target: &EndpointIdentity,
     ) -> Option<TunnelPool> {
-        self.callable_pool_with_snapshot(caller, target)
-            .await
-            .map(|(pool, _)| pool)
-    }
-
-    /// The connections that host `target`'s Tunnel together with the Authorization snapshot that
-    /// admitted the lookup, if `caller` may call it.
-    async fn callable_pool_with_snapshot(
-        &self,
-        caller: &EndpointIdentity,
-        target: &EndpointIdentity,
-    ) -> Option<(TunnelPool, Arc<AuthorizationSnapshot>)> {
         let (pools, snapshot) = self.pools_and_authorization().await;
         let tunnel_index = snapshot.tunnel_index_for_endpoint_identity(target)?;
         if !snapshot.allows_caller(tunnel_index, caller) {
             return None;
         }
-        Some((pools.get(tunnel_index)?.clone(), snapshot))
+        pools.get(tunnel_index).cloned()
     }
 }

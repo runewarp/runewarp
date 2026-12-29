@@ -421,31 +421,53 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     assert_eq!(reverse_db_udp.exchange(b"db-u").await, b"db:db-u");
     home.visited(&relay, APP, b"Visitor before").await;
 
-    // Race new TCP and UDP Flows from laptop against withdrawing laptop's Caller grant on home.
+    // Race active TCP and UDP Flow traffic/opens from laptop against withdrawing laptop's Caller
+    // grant on home. Synchronize both racers so they are actively running before withdrawal starts.
     let ssh_addr = laptop_ssh_fwd.address();
     let game_udp_addr = laptop_game_udp_fwd.address();
-    let tcp_racer = tokio::spawn(async move {
-        let mut sockets = Vec::new();
-        for _ in 0..8 {
-            if let Ok(mut s) = TcpStream::connect(ssh_addr).await {
-                let _ = s.write_all(b"race").await;
-                sockets.push(s);
+    let racers_started = Arc::new(tokio::sync::Barrier::new(3));
+    let keep_racing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tcp_racer = tokio::spawn({
+        let started = racers_started.clone();
+        let keep_racing = keep_racing.clone();
+        async move {
+            let mut sockets = Vec::new();
+            let mut first = Echo::connect(ssh_addr).await;
+            first.round(b"race0").await;
+            sockets.push(first);
+            started.wait().await;
+            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && sockets.len() < 12 {
+                if let Ok(mut stream) = TcpStream::connect(ssh_addr).await {
+                    let _ = stream.write_all(b"race").await;
+                    sockets.push(Echo(stream));
+                }
+                sleep(Duration::from_millis(2)).await;
             }
-            sleep(Duration::from_millis(2)).await;
+            sockets
         }
-        sockets
     });
-    let udp_racer = tokio::spawn(async move {
-        let client = UdpClient::new(game_udp_addr).await;
-        for _ in 0..8 {
-            client.send(b"race-udp").await;
-            sleep(Duration::from_millis(2)).await;
+    let udp_racer = tokio::spawn({
+        let started = racers_started.clone();
+        let keep_racing = keep_racing.clone();
+        async move {
+            let client = UdpClient::new(game_udp_addr).await;
+            assert_eq!(client.exchange(b"race-u0").await, b"game:race-u0");
+            started.wait().await;
+            let mut sent = 0usize;
+            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && sent < 12 {
+                client.send(b"race-udp").await;
+                sent += 1;
+                sleep(Duration::from_millis(2)).await;
+            }
+            client
         }
     });
 
+    racers_started.wait().await;
     relay
         .replace(&policy(&home_key, &laptop_key, &[&friend_key]))
         .await;
+    keep_racing.store(false, std::sync::atomic::Ordering::Relaxed);
 
     // Both endpoints retire laptop's link promptly and end established TCP and UDP forwarding.
     reaches(&laptop_caller_link, Health::Retired, Duration::from_secs(2)).await;
@@ -461,17 +483,30 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     .expect("laptop UDP conversation ends");
 
     let mut raced_sockets = tcp_racer.await.expect("tcp racer");
-    udp_racer.await.expect("udp racer");
+    let raced_udp_client = udp_racer.await.expect("udp racer");
     for sock in &mut raced_sockets {
-        let mut buf = [0u8; 16];
-        let _ = timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+        // Every raced TCP socket must close promptly (draining at most pre-withdrawal bytes).
+        timeout(Duration::from_secs(2), async {
+            let mut buf = [0u8; 64];
+            loop {
+                match sock.0.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("raced TCP socket closes after withdrawal");
     }
 
-    // After withdrawal, new TCP and UDP Flows from laptop cannot reach home's backends.
+    // After withdrawal, new TCP and UDP Flows (including from the raced UDP client) cannot reach
+    // home's backends.
     let ssh_after_withdraw = ssh_tcp.accepted();
     let game_udp_after_withdraw = game_udp.received().len();
     let mut blocked_ssh = Echo::connect(laptop_ssh_fwd.address()).await;
     blocked_ssh.ends(Duration::from_secs(2)).await;
+    raced_udp_client.send(b"after-withdraw-raced").await;
+    assert_eq!(raced_udp_client.reply(BRIEF * 2).await, None);
     let blocked_udp = UdpClient::new(laptop_game_udp_fwd.address()).await;
     blocked_udp.send(b"after-withdraw").await;
     assert_eq!(blocked_udp.reply(BRIEF * 2).await, None);
@@ -493,8 +528,8 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     assert_eq!(reverse_db_udp.exchange(b"db-u2").await, b"db:db-u2");
     home.visited(&relay, APP, b"Visitor after").await;
 
-    // Immediately reapply the identical Caller grant: fresh TCP + UDP Flows work on a new link,
-    // while Service allow-peers still denies laptop -> secret.
+    // Reapply the identical Caller grant, establish a new link, then immediately withdraw and
+    // reapply back-to-back without waiting for the old link to settle first.
     relay
         .replace(&policy(&home_key, &laptop_key, &[&laptop_key, &friend_key]))
         .await;
@@ -505,6 +540,33 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
         laptop_game_udp_new.exchange(b"regranted-u").await,
         b"game:regranted-u"
     );
+    let regranted_caller_link = laptop.link(&home_key).await.expect("regranted link");
+    let regranted_hosted_link = home.hosted().await;
+
+    // Back-to-back withdraw + immediate identical regrant: old link and Flows still retire.
+    relay
+        .replace(&policy(&home_key, &laptop_key, &[&friend_key]))
+        .await;
+    relay
+        .replace(&policy(&home_key, &laptop_key, &[&laptop_key, &friend_key]))
+        .await;
+    reaches(
+        &regranted_caller_link,
+        Health::Retired,
+        Duration::from_secs(2),
+    )
+    .await;
+    reaches(
+        &regranted_hosted_link,
+        Health::Retired,
+        Duration::from_secs(2),
+    )
+    .await;
+    laptop_ssh_new.ends(Duration::from_secs(2)).await;
+
+    // Fresh Flows work on a new link, while Service allow-peers still denies laptop -> secret.
+    let mut laptop_ssh_final = Echo::connect(laptop_ssh_fwd.address()).await;
+    laptop_ssh_final.round(b"laptop ssh final").await;
     let mut still_denied_tcp = Echo::connect(laptop_secret_tcp_fwd.address()).await;
     still_denied_tcp.ends(STEP).await;
     assert_eq!(

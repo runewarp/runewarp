@@ -347,39 +347,47 @@ async fn revoking_one_caller_preserves_other_caller_reverse_direction_and_drain(
 }
 
 #[tokio::test]
-async fn racing_offer_accept_with_withdrawal_and_immediate_regrant_never_leaks_a_link() {
+async fn accepted_uncommitted_offer_is_cancelled_and_rejected_across_immediate_regrant() {
     let (home, laptop) = (key(), key());
     let relay = Harness::new(&mutual(&home, &laptop, &[&laptop]));
     let home_peer = relay.join_ready(&home, PEER).await;
     let laptop_peer = relay.join_ready(&laptop, PEER).await;
 
-    for _ in 0..8 {
-        let opening = tokio::spawn({
-            let (caller, home) = (laptop_peer.tunnel.contexts(), home.clone());
-            async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
-        });
-        let offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
-            .await
-            .expect("offer arrives")
-            .expect("host connected");
+    // Deterministically pause Setup right after host acceptance, before Setup::commit.
+    let (reached, _resume) = relay.router.pause_next_link_commit();
+    let opening = tokio::spawn({
+        let (caller, home) = (laptop_peer.tunnel.contexts(), home.clone());
+        async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
+    });
+    let offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
+        .await
+        .expect("offer arrives")
+        .expect("host connected");
+    let mut host_ctx = offer.accept().expect("host accepts offer");
+    timeout(STEP, reached)
+        .await
+        .expect("setup reaches accepted-but-uncommitted commit boundary")
+        .expect("pause signaled");
+    assert_eq!(relay.admission.links_held(), (1, 1));
 
-        // Race host acceptance against withdrawal followed immediately by identical regrant.
-        let accept_task = tokio::spawn(async move { offer.accept() });
-        relay.replace(&mutual(&home, &laptop, &[])).await;
-        assert_eq!(relay.admission.links_held(), (0, 0));
-        relay.replace(&mutual(&home, &laptop, &[&laptop])).await;
+    // Withdraw and immediately reapply the identical grant while Setup is paused at commit.
+    relay.replace(&mutual(&home, &laptop, &[])).await;
+    assert_eq!(
+        relay.admission.links_held(),
+        (0, 0),
+        "accepted-but-uncommitted setup must release before withdrawal commit returns"
+    );
+    relay.replace(&mutual(&home, &laptop, &[&laptop])).await;
 
-        if let Some(mut host_ctx) = accept_task.await.expect("accept task") {
-            ended(&mut host_ctx).await;
-        }
-        if let Ok(mut caller_ctx) = opening.await.expect("opening task") {
-            // If the commit won the race before withdrawal, withdrawal retired both legs.
-            ended(&mut caller_ctx).await;
-        }
-        assert_eq!(relay.admission.links_held(), (0, 0));
-    }
+    assert_eq!(
+        opening.await.expect("opening task").err(),
+        Some(LinkRefusal::Unavailable),
+        "old accepted-but-uncommitted setup must not resurrect on identical regrant"
+    );
+    ended(&mut host_ctx).await;
+    assert_eq!(relay.admission.links_held(), (0, 0));
 
-    // A fresh link under the reapplied grant still works cleanly.
+    // A fresh link under the reapplied grant succeeds cleanly.
     let (mut called, mut hosted) = linked(
         &laptop_peer.tunnel.contexts(),
         &home,
@@ -387,5 +395,41 @@ async fn racing_offer_accept_with_withdrawal_and_immediate_regrant_never_leaks_a
     )
     .await;
     exchange(&mut called, &mut hosted).await;
+    holds(&relay, 1).await;
+}
+
+#[tokio::test]
+async fn unrelated_authorization_change_preserves_unaffected_pending_admission() {
+    let (home, laptop, friend) = (key(), key(), key());
+    let relay = Harness::new(&mutual(&home, &laptop, &[&laptop, &friend]));
+    let home_peer = relay.join_ready(&home, PEER).await;
+    let _laptop_peer = relay.join_ready(&laptop, PEER).await;
+    let friend_peer = relay.join_ready(&friend, NONE).await;
+
+    // Pause friend's admission between pool lookup and pending reservation.
+    let (reached, resume) = relay.router.pause_next_link_admit();
+    let friend_open = tokio::spawn({
+        let (caller, home) = (friend_peer.tunnel.contexts(), home.clone());
+        async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
+    });
+    timeout(STEP, reached)
+        .await
+        .expect("friend reaches admit pause")
+        .expect("pause signaled");
+
+    // Revoke laptop while keeping friend authorized.
+    relay.replace(&mutual(&home, &laptop, &[&friend])).await;
+    let _ = resume.send(());
+
+    let offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
+        .await
+        .expect("friend offer still arrives")
+        .expect("host connected");
+    let mut friend_hosted = offer.accept().expect("host accepts friend");
+    let mut friend_called = friend_open
+        .await
+        .expect("friend open task")
+        .expect("unaffected friend link still opens");
+    exchange(&mut friend_called, &mut friend_hosted).await;
     holds(&relay, 1).await;
 }

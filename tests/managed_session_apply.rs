@@ -3915,7 +3915,8 @@ async fn blocked_role_state_rendering_does_not_block_reconciliation_and_honors_r
     fixture.shutdown().await;
 
     // Part B: A RoleState::fields() that stays blocked past state_request_deadline must time out
-    // and reconnect rather than stalling reporting indefinitely.
+    // and reconnect rather than stalling reporting indefinitely, even when Control keeps repeating
+    // the exact same (revision, change_seq) snapshot before each deadline.
     let timeout_fixture =
         ControlFixture::start(&material, vec![snapshot_sse("rev-timeout", &grant_input)]).await;
     let limits = ManagedSessionLimits {
@@ -3929,18 +3930,22 @@ async fn blocked_role_state_rendering_does_not_block_reconciliation_and_honors_r
         limits,
     )
     .unwrap();
+    let timeout_fields_started = Arc::new(Notify::new());
     let mut timeout_adapter = BlockingRenderRelayAdapter {
         applied_seqs: Arc::new(Mutex::new(Vec::new())),
         state: Arc::new(BlockingRenderRelayState {
             tunnels: Mutex::new(json!({})),
             changed: Arc::new(Notify::new()),
             block_fields: Arc::new(AtomicBool::new(true)),
-            fields_started: Arc::new(Notify::new()),
+            fields_started: timeout_fields_started.clone(),
             fields_release: Arc::new(Notify::new()),
         }),
     };
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
     let (stop2_tx, stop2_rx) = tokio::sync::oneshot::channel::<()>();
+    let timeout_started_wait = timeout_fields_started.notified();
+    tokio::pin!(timeout_started_wait);
+    timeout_started_wait.as_mut().enable();
     let runner2 = tokio::spawn(async move {
         let _ = timeout_session
             .run(
@@ -3958,18 +3963,37 @@ async fn blocked_role_state_rendering_does_not_block_reconciliation_and_honors_r
             .await;
     });
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(3), timeout_started_wait)
+        .await
+        .expect("rev-timeout render should begin and block inside RoleState::fields()");
+
+    // Repeatedly push the identical ("rev-timeout", change_seq=1) snapshot every 60 ms (well under
+    // the 250 ms deadline). If repeated snapshots reset the active render deadline, the session
+    // would stay stuck forever instead of reconnecting within ~250 ms.
+    let mut repeat_interval = tokio::time::interval(Duration::from_millis(60));
+    repeat_interval.tick().await;
+    let mut repeats_sent = 0_usize;
+    tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if matches!(
-                rx2.recv().await,
-                Some(ManagedSessionEvent::Reconnecting { .. })
-            ) {
-                break;
+            tokio::select! {
+                _ = repeat_interval.tick() => {
+                    timeout_fixture.push_snapshot(snapshot_sse("rev-timeout", &grant_input));
+                    repeats_sent += 1;
+                }
+                event = rx2.recv() => {
+                    if matches!(event, Some(ManagedSessionEvent::Reconnecting { .. })) {
+                        break;
+                    }
+                }
             }
         }
     })
     .await
-    .expect("blocked RoleState::fields() must time out under state_request_deadline and reconnect");
+    .expect("blocked RoleState::fields() must time out under state_request_deadline even when identical snapshots repeat");
+    assert!(
+        repeats_sent >= 2,
+        "test must send repeated identical snapshots while rendering is blocked (sent {repeats_sent})"
+    );
 
     let _ = stop2_tx.send(());
     runner2.await.unwrap();

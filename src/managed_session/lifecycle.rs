@@ -493,15 +493,21 @@ impl<I> ConnectionLifecycle<I> {
         }
     }
 
-    /// Queue a state document for `(revision, completed_change_seq)`. It replaces any unsent or
-    /// still-rendering document and starts once idle, no request is in flight, and spacing allows.
+    /// Queue a state document for `(revision, completed_change_seq)`. Preserves any active render
+    /// already targeting the exact same `(revision, completed_change_seq)` so identical repeated
+    /// snapshots cannot reset its deadline; replaces any stale render for a different snapshot.
     fn schedule_report(
         &mut self,
         revision: String,
         completed_change_seq: Option<u64>,
         phase: ConnectionPhase,
     ) {
-        self.report.rendering = None;
+        let same_render = self.report.rendering.as_ref().is_some_and(|render| {
+            render.revision == revision && render.completed_change_seq == completed_change_seq
+        });
+        if !same_render {
+            self.report.rendering = None;
+        }
         self.report.revision = Some(revision);
         self.report.completed_change_seq = completed_change_seq;
         self.report.pending = true;
@@ -573,7 +579,7 @@ impl<I> ConnectionLifecycle<I> {
                 &[],
                 include_hosted_services.then_some(&[][..]),
                 now,
-                self.limits.state_request_deadline,
+                now + self.limits.state_request_deadline,
             );
         }
     }
@@ -586,8 +592,7 @@ impl<I> ConnectionLifecycle<I> {
         match result {
             Ok((fields, hosted_services)) => {
                 let now = Instant::now();
-                let remaining = rendered.deadline.saturating_duration_since(now);
-                if remaining.is_zero() {
+                if now >= rendered.deadline {
                     return Err(ManagedSessionError::StateAcknowledgmentTimeout);
                 }
                 self.start_state_put(
@@ -596,7 +601,7 @@ impl<I> ConnectionLifecycle<I> {
                     &fields,
                     hosted_services.as_deref(),
                     now,
-                    remaining,
+                    rendered.deadline,
                 );
                 Ok(())
             }
@@ -614,7 +619,7 @@ impl<I> ConnectionLifecycle<I> {
         fields: &[(&'static str, serde_json::Value)],
         hosted_services: Option<&[String]>,
         started_at: Instant,
-        request_deadline: Duration,
+        request_deadline: Instant,
     ) {
         self.report.last_started = Some(started_at);
         let hosting_seq = match self.role {

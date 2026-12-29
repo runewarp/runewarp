@@ -5225,22 +5225,60 @@ target = "host/private-udp"
         "change_seq never published to third_gen must not certify third_gen"
     );
 
-    // Mismatched body generation on a valid admitted connection MUST be rejected with 409 without
-    // touching gen_new's live session.
+    // Mismatched body generation on a valid admitted connection with a PUBLISHED (seq, revision)
+    // for third_gen MUST be rejected with 409 solely by the body_gen == bound_gen check, without
+    // certifying third_gen or touching gen_new's live session; correcting only `generation` must
+    // then succeed with 204 and certify third_gen.
+    control.publish_for_generation(
+        &third_gen,
+        make_snapshot(10, "rev-third-valid", false, false),
+    );
     let wrong_gen_status = third_conn
         .put_state(
             &third_sid,
             json!({
-                "revision": "rev-withdrawn",
+                "revision": "rev-third-valid",
                 "generation": gen_old,
                 "draining": false,
                 "tunnels": {},
                 "visitors": 0,
-                "completed_change_seq": 2,
+                "completed_change_seq": 10,
             }),
         )
         .await;
     assert_eq!(wrong_gen_status, StatusCode::CONFLICT);
+    assert!(
+        !control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &third_gen,
+            API_HOSTNAME,
+            10
+        ),
+        "mismatched body generation must not certify third_gen even when (seq, revision) is published to third_gen"
+    );
+    let corrected_gen_status = third_conn
+        .put_state(
+            &third_sid,
+            json!({
+                "revision": "rev-third-valid",
+                "generation": third_gen,
+                "draining": false,
+                "tunnels": {},
+                "visitors": 0,
+                "completed_change_seq": 10,
+            }),
+        )
+        .await;
+    assert_eq!(corrected_gen_status, StatusCode::NO_CONTENT);
+    assert!(
+        control.state.lock().unwrap().certifies_hostname_withdrawal(
+            &control.enrollment,
+            &third_gen,
+            API_HOSTNAME,
+            10
+        ),
+        "correcting only body generation on third_conn must succeed and certify third_gen"
+    );
     drop(third_conn);
     assert_eq!(
         control.current_session_id(&gen_new).as_deref(),

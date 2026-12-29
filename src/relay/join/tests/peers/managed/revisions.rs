@@ -374,6 +374,34 @@ async fn a_directory_that_names_a_caller_admits_nobody() {
     assert_eq!(ssh.accepted(), accepted);
 }
 
+async fn wait_visitor_report_and_spacing(
+    control: &Fixture,
+    router: &crate::relay::tunnel_router::TunnelRouter,
+    session: usize,
+    expected_seq: u64,
+    states_before: usize,
+) {
+    timeout(2 * STEP, async {
+        loop {
+            let states = control.states();
+            if states.len() > states_before
+                && let Some(latest) = states
+                    .iter()
+                    .rfind(|state| state.connection == session)
+                    .and_then(|state| state.body.as_ref())
+                && latest["completed_change_seq"] == json!(expected_seq)
+                && latest["visitors"] == json!(router.in_flight_visitor_count())
+            {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("visitor registration must be reported before waiting past spacing");
+    sleep(Duration::from_millis(1100)).await;
+}
+
 #[tokio::test]
 async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
     use crate::relay::tunnel_router::TunnelRouteOutcome;
@@ -411,10 +439,8 @@ async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
     })
     .await;
 
-    // Wait past the 1s state-request spacing so reporting is immediately eligible when seq 2 runs.
-    sleep(Duration::from_millis(1100)).await;
-
     // Case 1: release active Visitor first while pending link setup remains held.
+    let states_before_1 = relay.control.states().len();
     let permit_1 = relay
         .harness
         .admission
@@ -434,6 +460,10 @@ async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
             world.home_key.endpoint_identity.clone(),
         )
         .expect("pending link 1 reserves");
+
+    // Visitor registration triggers a state report; wait for that report and then wait past the 1s
+    // state-request spacing so reporting is immediately eligible when seq 2 runs.
+    wait_visitor_report_and_spacing(&relay.control, router, 0, 1, states_before_1).await;
 
     let rev2 = relay.control.publish(
         &json!({
@@ -469,7 +499,7 @@ async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
     })
     .await;
 
-    // Regrant (seq 3) and wait past 1s spacing so reporting is eligible again for seq 4.
+    // Regrant (seq 3).
     let rev3 = relay.control.publish(
         &json!({
             "tunnels": [initial_home, laptop.clone()],
@@ -482,9 +512,9 @@ async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
         state["revision"] == json!(rev3) && state["completed_change_seq"] == json!(3)
     })
     .await;
-    sleep(Duration::from_millis(1100)).await;
 
     // Case 2: release pending link first while active Visitor remains held.
+    let states_before_2 = relay.control.states().len();
     let permit_2 = relay
         .harness
         .admission
@@ -504,6 +534,9 @@ async fn withdrawal_waits_for_visitor_and_pending_link_cleanup_independently() {
             world.home_key.endpoint_identity.clone(),
         )
         .expect("pending link 2 reserves");
+
+    // Wait for Visitor registration's state report, then wait past the 1s spacing before seq 4.
+    wait_visitor_report_and_spacing(&relay.control, router, 0, 3, states_before_2).await;
 
     let rev4 = relay.control.publish(
         &json!({
@@ -571,11 +604,9 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
     })
     .await;
 
-    // Wait past the 1s state-request spacing so reporting on connection 0 is immediately eligible.
-    sleep(Duration::from_millis(1100)).await;
-
     // Hold real affected active Visitor work on APP and a pending link setup for laptop -> home,
     // plus an unrelated active Visitor on keep_host that must survive.
+    let states_before = relay.control.states().len();
     let app_hostname = crate::PublicHostname::try_from(APP).expect("app hostname");
     let keep_hostname = crate::PublicHostname::try_from(keep_host).expect("keep hostname");
     let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -613,6 +644,10 @@ async fn disconnect_during_apply_cleanup_never_orphans_pools_or_certifies_premat
             world.home_key.endpoint_identity.clone(),
         )
         .expect("pending link reserves");
+
+    // Wait for both Visitor registrations to be reported, then wait past the 1s state-request
+    // spacing so reporting on connection 0 is immediately eligible before publishing seq 2.
+    wait_visitor_report_and_spacing(&relay.control, router, 0, 1, states_before).await;
 
     // Push seq 2 withdrawing APP and laptop's caller grant with `drain: true`, an irreversible
     // post-cleanup effect unique to seq 2's on_committed callback so reconnect can prove the

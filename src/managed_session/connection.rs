@@ -15,6 +15,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use super::contract::ContractMarkerError;
@@ -215,11 +216,12 @@ impl ManagedSessionConnection {
     /// Start a state-document request on a concurrent stream with an already-rendered payload.
     ///
     /// Uses a cloned HTTP/2 sender so the SSE body can keep being read while the request is in
-    /// flight. Deadlines bound request headers and body classification separately.
+    /// flight. `request_deadline` is the absolute deadline carried from render start so
+    /// serialization and scheduling delays cannot extend the request budget.
     pub fn begin_put_state_payload(
         &self,
         payload: Vec<u8>,
-        request_deadline: Duration,
+        request_deadline: Instant,
         response_deadline: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>> {
         let mut sender = self.sender.clone();
@@ -247,9 +249,12 @@ async fn put_applied_revision_on_sender(
     role: ManagedSessionRole,
     payload: Vec<u8>,
     session_id: http::HeaderValue,
-    request_deadline: Duration,
+    request_deadline: Instant,
     response_deadline: Duration,
 ) -> Result<(), ConnectionError> {
+    if Instant::now() >= request_deadline {
+        return Err(ConnectionError::StateRequestTimeout);
+    }
     let uri = Uri::builder()
         .scheme("https")
         .authority(authority.to_owned())
@@ -265,7 +270,7 @@ async fn put_applied_revision_on_sender(
         .body(body)
         .expect("state request is valid by construction");
 
-    let response = tokio::time::timeout(request_deadline, sender.send_request(request))
+    let response = tokio::time::timeout_at(request_deadline, sender.send_request(request))
         .await
         .map_err(|_| ConnectionError::StateRequestTimeout)?
         .map_err(ConnectionError::Http)?;

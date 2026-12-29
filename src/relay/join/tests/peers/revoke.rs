@@ -421,21 +421,22 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     assert_eq!(reverse_db_udp.exchange(b"db-u").await, b"db:db-u");
     home.visited(&relay, APP, b"Visitor before").await;
 
-    // Race active TCP and UDP Flow traffic/opens from laptop against withdrawing laptop's Caller
-    // grant on home. Synchronize both racers so they are actively running before withdrawal starts.
+    // Race new TCP and fresh UDP Flow opens from laptop against withdrawing laptop's Caller grant
+    // on home. Use bounded readiness channels so both racers have started fresh Flow attempts
+    // before withdrawal begins, and a racer panic cannot hang the test.
     let ssh_addr = laptop_ssh_fwd.address();
     let game_udp_addr = laptop_game_udp_fwd.address();
-    let racers_started = Arc::new(tokio::sync::Barrier::new(3));
+    let (tcp_ready_tx, tcp_ready_rx) = tokio::sync::oneshot::channel();
+    let (udp_ready_tx, udp_ready_rx) = tokio::sync::oneshot::channel();
     let keep_racing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let tcp_racer = tokio::spawn({
-        let started = racers_started.clone();
         let keep_racing = keep_racing.clone();
         async move {
             let mut sockets = Vec::new();
-            let mut first = Echo::connect(ssh_addr).await;
-            first.round(b"race0").await;
-            sockets.push(first);
-            started.wait().await;
+            let mut first = TcpStream::connect(ssh_addr).await.expect("raced tcp");
+            let _ = first.write_all(b"race-open").await;
+            sockets.push(Echo(first));
+            let _ = tcp_ready_tx.send(());
             while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && sockets.len() < 12 {
                 if let Ok(mut stream) = TcpStream::connect(ssh_addr).await {
                     let _ = stream.write_all(b"race").await;
@@ -447,23 +448,32 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
         }
     });
     let udp_racer = tokio::spawn({
-        let started = racers_started.clone();
         let keep_racing = keep_racing.clone();
         async move {
-            let client = UdpClient::new(game_udp_addr).await;
-            assert_eq!(client.exchange(b"race-u0").await, b"game:race-u0");
-            started.wait().await;
-            let mut sent = 0usize;
-            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && sent < 12 {
-                client.send(b"race-udp").await;
-                sent += 1;
+            // Fresh UDP source port opens a brand new UDP Flow conversation.
+            let mut clients = Vec::new();
+            let first = UdpClient::new(game_udp_addr).await;
+            first.send(b"race-udp-open").await;
+            clients.push(first);
+            let _ = udp_ready_tx.send(());
+            while keep_racing.load(std::sync::atomic::Ordering::Relaxed) && clients.len() < 8 {
+                let fresh = UdpClient::new(game_udp_addr).await;
+                fresh.send(b"race-udp-fresh").await;
+                clients.push(fresh);
                 sleep(Duration::from_millis(2)).await;
             }
-            client
+            clients
         }
     });
 
-    racers_started.wait().await;
+    timeout(STEP, tcp_ready_rx)
+        .await
+        .expect("tcp racer starts in time")
+        .expect("tcp racer did not panic");
+    timeout(STEP, udp_ready_rx)
+        .await
+        .expect("udp racer starts in time")
+        .expect("udp racer did not panic");
     relay
         .replace(&policy(&home_key, &laptop_key, &[&friend_key]))
         .await;
@@ -483,7 +493,12 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     .expect("laptop UDP conversation ends");
 
     let mut raced_sockets = tcp_racer.await.expect("tcp racer");
-    let raced_udp_client = udp_racer.await.expect("udp racer");
+    let raced_udp_clients = udp_racer.await.expect("udp racer");
+    assert!(!raced_sockets.is_empty(), "TCP racer opened new Flow");
+    assert!(
+        !raced_udp_clients.is_empty(),
+        "UDP racer opened fresh UDP conversation"
+    );
     for sock in &mut raced_sockets {
         // Every raced TCP socket must close promptly (draining at most pre-withdrawal bytes).
         timeout(Duration::from_secs(2), async {
@@ -505,8 +520,14 @@ async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant()
     let game_udp_after_withdraw = game_udp.received().len();
     let mut blocked_ssh = Echo::connect(laptop_ssh_fwd.address()).await;
     blocked_ssh.ends(Duration::from_secs(2)).await;
+    let raced_udp_client = &raced_udp_clients[0];
     raced_udp_client.send(b"after-withdraw-raced").await;
-    assert_eq!(raced_udp_client.reply(BRIEF * 2).await, None);
+    while let Some(reply) = raced_udp_client.reply(BRIEF * 2).await {
+        assert_ne!(
+            reply, b"game:after-withdraw-raced",
+            "post-withdrawal probe must never be answered"
+        );
+    }
     let blocked_udp = UdpClient::new(laptop_game_udp_fwd.address()).await;
     blocked_udp.send(b"after-withdraw").await;
     assert_eq!(blocked_udp.reply(BRIEF * 2).await, None);

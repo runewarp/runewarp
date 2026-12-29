@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use super::admission::{LinkPermits, RelayAdmissionPolicy};
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
-use super::tunnel_router::TunnelRouter;
+use super::tunnel_router::{PendingLinkWork, TunnelRouter};
 use crate::EndpointIdentity;
 use crate::metrics::LinkOutcome;
 use crate::tunnel::{Contexts, HostLeg, LegCharge, LinkRefusal, LinkRequest, OpenContextError};
@@ -33,13 +33,13 @@ pub(super) async fn serve_links(
         };
         let Some(request) = request else { return };
         match admit(&router, &admission, &caller, &request).await {
-            Ok((host, permits)) => {
+            Ok((host, permits, pending)) => {
                 let setup = Setup {
                     router: router.clone(),
                     caller: caller.clone(),
                     request,
                 };
-                setups.spawn(setup.run(host, permits));
+                setups.spawn(setup.run(host, permits, pending));
             }
             Err(refusal) => {
                 router.metrics().link_request_answered(refusal);
@@ -55,19 +55,31 @@ async fn admit(
     admission: &RelayAdmissionPolicy,
     caller: &EndpointIdentity,
     request: &LinkRequest,
-) -> Result<(SelectedTunnelConnection, LinkPermits), LinkRefusal> {
+) -> Result<(SelectedTunnelConnection, LinkPermits, PendingLinkWork), LinkRefusal> {
+    if !request.is_serving() {
+        return Err(LinkRefusal::Unavailable);
+    }
     // A draining Relay asks no host: the link could not commit.
     if !router.admits_new_visitor_work() {
         return Err(LinkRefusal::Unavailable);
     }
-    let host = match router.callable_pool(caller, request.target()).await {
-        Some(pool) => pool.select_host(request.target()).await,
-        None => None,
-    };
-    let host = host.ok_or(LinkRefusal::Unavailable)?;
+    let pool = router
+        .callable_pool(caller, request.target())
+        .await
+        .ok_or(LinkRefusal::Unavailable)?;
+    let host = pool
+        .select_host(request.target())
+        .await
+        .ok_or(LinkRefusal::Unavailable)?;
     request.check_caller()?;
+    #[cfg(test)]
+    router.link_admit_paused().await;
+    let pending = router.reserve_pending_link_work(caller.clone(), request.target().clone())?;
+    if !request.is_serving() {
+        return Err(LinkRefusal::Unavailable);
+    }
     let permits = admission.try_admit_link().ok_or(LinkRefusal::Busy)?;
-    Ok((host, permits))
+    Ok((host, permits, pending))
 }
 
 /// One admitted request until it is answered.
@@ -78,7 +90,21 @@ struct Setup {
 }
 
 impl Setup {
-    async fn run(mut self, host: SelectedTunnelConnection, permits: LinkPermits) {
+    async fn run(
+        self,
+        host: SelectedTunnelConnection,
+        permits: LinkPermits,
+        pending: PendingLinkWork,
+    ) {
+        let router = self.router.clone();
+        if pending.run(self.run_inner(host, permits)).await.is_err() {
+            router
+                .metrics()
+                .link_request_answered(LinkRefusal::Unavailable);
+        }
+    }
+
+    async fn run_inner(mut self, host: SelectedTunnelConnection, permits: LinkPermits) {
         match self.place(host, permits).await {
             Ok(()) => self
                 .router
@@ -156,6 +182,8 @@ impl Setup {
     /// back however it ends.
     async fn commit(&self, accepted: Accepted, permits: LinkPermits) -> Result<(), LinkRefusal> {
         let Accepted { host, leg, load } = accepted;
+        #[cfg(test)]
+        self.router.link_commit_paused().await;
         // Held throughout: a policy change comes before this and is seen, or finds the link made.
         let (_pools, snapshot) = self.router.pools_and_authorization().await;
         let allowed = snapshot
@@ -168,7 +196,7 @@ impl Setup {
         let legs = self.router.charge_link().ok_or(LinkRefusal::Unavailable)?;
         let legs = legs.map(|leg| Box::new(leg) as LegCharge);
         self.request
-            .commit(leg, Arc::new((permits.link, load)), legs)
+            .commit(&self.caller, leg, Arc::new((permits.link, load)), legs)
     }
 }
 

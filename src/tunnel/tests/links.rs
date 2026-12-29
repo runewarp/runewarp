@@ -349,6 +349,7 @@ async fn a_leg_that_ended_before_the_commit_is_never_joined() {
     drop(accepted.expect("wanted"));
     sleep(Duration::from_millis(100)).await;
     let outcome_of_commit = request.commit(
+        &caller.endpoint_identity,
         leg.expect("accepted"),
         Arc::new(()),
         [Box::new(()), Box::new(())],

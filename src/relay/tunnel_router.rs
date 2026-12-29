@@ -159,15 +159,66 @@ impl Drop for ActiveHttpRedirect {
     }
 }
 
+struct PendingLinkWorkRecord {
+    caller: EndpointIdentity,
+    target: EndpointIdentity,
+    abort_handle: AbortHandle,
+    abort_requested: bool,
+}
+
+/// Tracks a pending Endpoint link setup from admission through offer and commit.
+pub(super) struct PendingLinkWork {
+    pending_id: u64,
+    state: Arc<ActiveVisitorWorkState>,
+    abort_registration: Option<AbortRegistration>,
+}
+
+impl PendingLinkWork {
+    pub(super) async fn run<F>(mut self, future: F) -> Result<F::Output, Aborted>
+    where
+        F: Future,
+    {
+        let registration = self
+            .abort_registration
+            .take()
+            .expect("pending link work abort registration is consumed once");
+        // Drop the inner setup future (and its HostLeg, LinkPermits, ActiveStreamGuard and
+        // LinkRequest) before `self` drops and notifies release.
+        let output = Abortable::new(future, registration).await;
+        drop(self);
+        output
+    }
+}
+
+impl Drop for PendingLinkWork {
+    fn drop(&mut self) {
+        let removed = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_links
+            .remove(&self.pending_id)
+            .is_some();
+        if removed {
+            self.state.work_released.notify_waiters();
+        }
+    }
+}
+
 struct CancelledVisitorWork {
     pending: Vec<u64>,
     streams: Vec<u64>,
     redirects: Vec<u64>,
+    pending_links: Vec<u64>,
 }
 
 impl CancelledVisitorWork {
     fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.streams.is_empty() && self.redirects.is_empty()
+        self.pending.is_empty()
+            && self.streams.is_empty()
+            && self.redirects.is_empty()
+            && self.pending_links.is_empty()
     }
 }
 
@@ -185,6 +236,8 @@ struct ActiveVisitorWorkSet {
     pending_work: HashMap<u64, PendingVisitorWorkRecord>,
     /// Active authorized HTTP redirects (decision through socket close). Never counted as Visitors.
     redirects: HashMap<u64, ActiveHttpRedirectRecord>,
+    /// Pending Endpoint link setups (admission through offer and commit).
+    pending_links: HashMap<u64, PendingLinkWorkRecord>,
     /// Legs of committed links, two for each, until each leg retires.
     link_legs: usize,
     sealed: bool,
@@ -420,6 +473,38 @@ impl TunnelRouter {
         Some([(); 2].map(|()| LinkLegCharge(self.visitor_work.clone())))
     }
 
+    pub(super) fn reserve_pending_link_work(
+        &self,
+        snapshot: &Arc<AuthorizationSnapshot>,
+        caller: EndpointIdentity,
+        target: EndpointIdentity,
+    ) -> Result<PendingLinkWork, crate::tunnel::LinkRefusal> {
+        let mut inner = self
+            .visitor_work
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.sealed || !Arc::ptr_eq(snapshot, &self.authorization.current()) {
+            return Err(crate::tunnel::LinkRefusal::Unavailable);
+        }
+        let pending_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        inner.pending_links.insert(
+            pending_id,
+            PendingLinkWorkRecord {
+                caller,
+                target,
+                abort_handle,
+                abort_requested: false,
+            },
+        );
+        Ok(PendingLinkWork {
+            pending_id,
+            state: self.visitor_work.clone(),
+            abort_registration: Some(abort_registration),
+        })
+    }
+
     fn reserve_pending_visitor_work(
         &self,
         snapshot: &Arc<AuthorizationSnapshot>,
@@ -500,6 +585,7 @@ impl TunnelRouter {
                     work: HashMap::new(),
                     pending_work: HashMap::new(),
                     redirects: HashMap::new(),
+                    pending_links: HashMap::new(),
                     link_legs: 0,
                     sealed: false,
                 }),
@@ -578,6 +664,7 @@ impl TunnelRouter {
                     work: HashMap::new(),
                     pending_work: HashMap::new(),
                     redirects: HashMap::new(),
+                    pending_links: HashMap::new(),
                     link_legs: 0,
                     sealed: false,
                 }),
@@ -754,6 +841,9 @@ impl TunnelRouter {
                     redirect.visitor_source,
                 ) != super::http_redirect::HostnameRedirect::Enabled
             });
+            let pending_links = cancel_pending_links_matching(&mut inner.pending_links, |link| {
+                !pending_link_remains_authorized(link, &next)
+            });
             (
                 next,
                 streams_reset,
@@ -761,6 +851,7 @@ impl TunnelRouter {
                     pending,
                     streams,
                     redirects,
+                    pending_links,
                 },
             )
         };
@@ -954,13 +1045,15 @@ impl TunnelRouter {
 
     /// End every link and link request whose caller may no longer call its target under `next`.
     async fn revoke_calls(&self, pools: &[TunnelPool], next: &AuthorizationSnapshot) {
+        let allowed = |caller: &EndpointIdentity, target: &EndpointIdentity| {
+            next.tunnel_index_for_endpoint_identity(target)
+                .is_some_and(|index| next.allows_caller(index, caller))
+        };
         for pool in pools.iter().chain([&self.callers]) {
             for connection in pool.connections().await {
-                let caller = connection.endpoint_identity();
-                connection.contexts().revoke_calls(|target| {
-                    next.tunnel_index_for_endpoint_identity(target)
-                        .is_some_and(|index| next.allows_caller(index, caller))
-                });
+                connection
+                    .contexts()
+                    .revoke_calls(connection.endpoint_identity(), allowed);
             }
         }
     }
@@ -1354,6 +1447,10 @@ impl TunnelRouter {
                         .redirects
                         .iter()
                         .all(|id| !inner.redirects.contains_key(id))
+                    && cancelled
+                        .pending_links
+                        .iter()
+                        .all(|id| !inner.pending_links.contains_key(id))
             };
             if released {
                 return;
@@ -1467,6 +1564,32 @@ fn cancel_redirects_matching(
         }
     }
     affected
+}
+
+fn cancel_pending_links_matching(
+    pending: &mut HashMap<u64, PendingLinkWorkRecord>,
+    mut should_cancel: impl FnMut(&PendingLinkWorkRecord) -> bool,
+) -> Vec<u64> {
+    let mut affected = Vec::new();
+    for (&id, record) in pending.iter_mut() {
+        if should_cancel(record) {
+            if !record.abort_requested {
+                record.abort_requested = true;
+                record.abort_handle.abort();
+            }
+            affected.push(id);
+        }
+    }
+    affected
+}
+
+fn pending_link_remains_authorized(
+    pending: &PendingLinkWorkRecord,
+    snapshot: &AuthorizationSnapshot,
+) -> bool {
+    snapshot
+        .tunnel_index_for_endpoint_identity(&pending.target)
+        .is_some_and(|index| snapshot.allows_caller(index, &pending.caller))
 }
 
 fn stream_remains_authorized(

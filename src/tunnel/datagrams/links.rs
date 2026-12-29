@@ -129,20 +129,29 @@ impl Table {
 }
 
 impl Contexts {
-    /// Relay: end every link and request this connection's Endpoint made to a key that `allowed`
-    /// no longer admits, in one step. Both legs of each link end before this returns. An
-    /// `opened` still queued for one goes out ahead of its `close`, which the Endpoint takes only
-    /// for a context it was told of. A request whose setup runs stops it, and an offer its host
-    /// has yet to answer is withdrawn. Returns how many links and requests ended.
-    pub(crate) fn revoke_calls(&self, allowed: impl Fn(&EndpointIdentity) -> bool) -> usize {
-        let revoked =
-            |target: &Option<EndpointIdentity>| target.as_ref().is_some_and(|key| !allowed(key));
+    /// Relay: end every link (whether this connection is its caller or host) and every request
+    /// this connection's Endpoint made whose `(caller, target)` pair `allowed` no longer admits,
+    /// in one step. Both legs of each link end before this returns. An `opened` still queued for
+    /// one goes out ahead of its `close`, which the Endpoint takes only for a context it was told
+    /// of. A request whose setup runs stops it, and an offer its host has yet to answer is
+    /// withdrawn. Returns how many links and requests ended.
+    pub(crate) fn revoke_calls(
+        &self,
+        identity: &EndpointIdentity,
+        allowed: impl Fn(&EndpointIdentity, &EndpointIdentity) -> bool,
+    ) -> usize {
         let mut table = self.table();
         let links: Vec<u64> = table
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                matches!(&entry.phase, Phase::Live(Delivery::Forward(route)) if revoked(&route.target))
+            .filter(|(_, entry)| match (&entry.leg, &entry.phase) {
+                (Leg::Caller, Phase::Live(Delivery::Forward(route))) => {
+                    !allowed(identity, &route.peer)
+                }
+                (Leg::Host, Phase::Live(Delivery::Forward(route))) => {
+                    !allowed(&route.peer, identity)
+                }
+                _ => false,
             })
             .map(|(id, _)| *id)
             .collect();
@@ -151,7 +160,11 @@ impl Contexts {
             .places
             .iter()
             .filter(|(_, place)| {
-                matches!(place.state, Request::Serving { .. }) && revoked(&place.target)
+                matches!(place.state, Request::Serving { .. })
+                    && place
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| !allowed(identity, target))
             })
             .map(|(id, _)| *id)
             .collect();
@@ -435,6 +448,17 @@ impl LinkRequest {
         self.contexts.check_packets()
     }
 
+    /// Whether this request is still open and has not been cancelled, revoked, sealed or answered.
+    pub(crate) fn is_serving(&self) -> bool {
+        matches!(
+            self.contexts.table().requests.places.get(&self.id),
+            Some(Place {
+                state: Request::Serving { .. },
+                ..
+            })
+        )
+    }
+
     /// Resolve once the request is over: cancelled, sealed or its connection gone.
     pub(crate) async fn abandoned(&mut self) {
         let _ = (&mut self.abandoned).await;
@@ -455,6 +479,7 @@ impl LinkRequest {
     /// `leg_charges`, the caller's first, until that leg has retired.
     pub(crate) fn commit(
         &self,
+        caller_identity: &EndpointIdentity,
         mut host: HostLeg,
         charge: LinkCharge,
         leg_charges: [LegCharge; 2],
@@ -502,7 +527,7 @@ impl LinkRequest {
                 phase: Phase::Live(Delivery::Forward(Route {
                     contexts: host.contexts.clone(),
                     id: host.id,
-                    target: Some(self.target.clone()),
+                    peer: self.target.clone(),
                     next_notice: None,
                     notice_waiting: false,
                     _charge: charge.clone(),
@@ -519,7 +544,7 @@ impl LinkRequest {
             entry.phase = Phase::Live(Delivery::Forward(Route {
                 contexts: self.contexts.clone(),
                 id,
-                target: None,
+                peer: caller_identity.clone(),
                 next_notice: None,
                 notice_waiting: false,
                 _charge: charge,
@@ -660,8 +685,8 @@ impl Drop for HostLeg {
 pub(super) struct Route {
     contexts: Arc<Contexts>,
     id: u64,
-    /// On the caller's leg: the key it called.
-    target: Option<EndpointIdentity>,
+    /// The other Endpoint's identity: the target on the caller's leg, the caller on the host's.
+    peer: EndpointIdentity,
     /// When this leg's sender may next hear that its packets do not fit the other leg.
     next_notice: Option<Instant>,
     /// A notice is queued and not yet written, so another would say nothing new.

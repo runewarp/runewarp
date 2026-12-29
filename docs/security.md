@@ -145,7 +145,7 @@ The Relay and Endpoint bound work at each public or authenticated trust boundary
 - a panicking Visitor intake or handshake task releases its admission slots and never stops the Relay; its `relay task panicked` log line omits the panic message (see [Panic reports](#panic-reports))
 - HTTP redirect intake has its own bounded global and per-source pool, so plaintext floods cannot consume Visitor TLS admission
 - saturation rejects the newest work and never evicts a healthy Tunnel connection
-- authorization replacement commits routing and handshake admission together, cancels affected pending Visitor placements, active Visitor streams, and in-flight HTTP redirects, and awaits release of their forwarding resources before returning without disturbing unrelated names or private traffic
+- authorization replacement commits routing and handshake admission together, cancels affected pending Visitor placements, active Visitor streams, in-flight HTTP redirects, and pending Endpoint link setups, retires both legs of affected committed Endpoint links to stop new Flows and local forwarding immediately, and awaits release of their local forwarding and pending setup resources before returning without disturbing unrelated names, other callers, authorized reverse directions, or drains
 - existing healthy connections remain accounted for when managed pool continuity changes
 - repetitive saturation and authentication warnings are rate-limited and exclude buffered ClientHello bytes and remote Tunnel socket addresses
 

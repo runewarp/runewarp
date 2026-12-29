@@ -11,8 +11,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::admission::{LinkPermits, RelayAdmissionPolicy};
+use super::authorization::AuthorizationSnapshot;
 use super::tunnel_pool::{ActiveStreamGuard, SelectedTunnelConnection, TunnelPool};
-use super::tunnel_router::TunnelRouter;
+use super::tunnel_router::{PendingLinkWork, TunnelRouter};
 use crate::EndpointIdentity;
 use crate::metrics::LinkOutcome;
 use crate::tunnel::{Contexts, HostLeg, LegCharge, LinkRefusal, LinkRequest, OpenContextError};
@@ -33,13 +34,13 @@ pub(super) async fn serve_links(
         };
         let Some(request) = request else { return };
         match admit(&router, &admission, &caller, &request).await {
-            Ok((host, permits)) => {
+            Ok((host, permits, pending)) => {
                 let setup = Setup {
                     router: router.clone(),
                     caller: caller.clone(),
                     request,
                 };
-                setups.spawn(setup.run(host, permits));
+                setups.spawn(setup.run(host, permits, pending));
             }
             Err(refusal) => {
                 router.metrics().link_request_answered(refusal);
@@ -55,19 +56,30 @@ async fn admit(
     admission: &RelayAdmissionPolicy,
     caller: &EndpointIdentity,
     request: &LinkRequest,
-) -> Result<(SelectedTunnelConnection, LinkPermits), LinkRefusal> {
+) -> Result<(SelectedTunnelConnection, LinkPermits, PendingLinkWork), LinkRefusal> {
+    if !request.is_serving() {
+        return Err(LinkRefusal::Unavailable);
+    }
     // A draining Relay asks no host: the link could not commit.
     if !router.admits_new_visitor_work() {
         return Err(LinkRefusal::Unavailable);
     }
-    let host = match router.callable_pool(caller, request.target()).await {
-        Some(pool) => pool.select_host(request.target()).await,
-        None => None,
-    };
-    let host = host.ok_or(LinkRefusal::Unavailable)?;
+    let (pool, snapshot) = router
+        .callable_pool_with_snapshot(caller, request.target())
+        .await
+        .ok_or(LinkRefusal::Unavailable)?;
+    let host = pool
+        .select_host(request.target())
+        .await
+        .ok_or(LinkRefusal::Unavailable)?;
     request.check_caller()?;
+    let pending =
+        router.reserve_pending_link_work(&snapshot, caller.clone(), request.target().clone())?;
+    if !request.is_serving() {
+        return Err(LinkRefusal::Unavailable);
+    }
     let permits = admission.try_admit_link().ok_or(LinkRefusal::Busy)?;
-    Ok((host, permits))
+    Ok((host, permits, pending))
 }
 
 /// One admitted request until it is answered.
@@ -78,7 +90,21 @@ struct Setup {
 }
 
 impl Setup {
-    async fn run(mut self, host: SelectedTunnelConnection, permits: LinkPermits) {
+    async fn run(
+        self,
+        host: SelectedTunnelConnection,
+        permits: LinkPermits,
+        pending: PendingLinkWork,
+    ) {
+        let router = self.router.clone();
+        if pending.run(self.run_inner(host, permits)).await.is_err() {
+            router
+                .metrics()
+                .link_request_answered(LinkRefusal::Unavailable);
+        }
+    }
+
+    async fn run_inner(mut self, host: SelectedTunnelConnection, permits: LinkPermits) {
         match self.place(host, permits).await {
             Ok(()) => self
                 .router
@@ -168,7 +194,7 @@ impl Setup {
         let legs = self.router.charge_link().ok_or(LinkRefusal::Unavailable)?;
         let legs = legs.map(|leg| Box::new(leg) as LegCharge);
         self.request
-            .commit(leg, Arc::new((permits.link, load)), legs)
+            .commit(&self.caller, leg, Arc::new((permits.link, load)), legs)
     }
 }
 
@@ -186,11 +212,23 @@ impl TunnelRouter {
         caller: &EndpointIdentity,
         target: &EndpointIdentity,
     ) -> Option<TunnelPool> {
+        self.callable_pool_with_snapshot(caller, target)
+            .await
+            .map(|(pool, _)| pool)
+    }
+
+    /// The connections that host `target`'s Tunnel together with the Authorization snapshot that
+    /// admitted the lookup, if `caller` may call it.
+    async fn callable_pool_with_snapshot(
+        &self,
+        caller: &EndpointIdentity,
+        target: &EndpointIdentity,
+    ) -> Option<(TunnelPool, Arc<AuthorizationSnapshot>)> {
         let (pools, snapshot) = self.pools_and_authorization().await;
         let tunnel_index = snapshot.tunnel_index_for_endpoint_identity(target)?;
         if !snapshot.allows_caller(tunnel_index, caller) {
             return None;
         }
-        pools.get(tunnel_index).cloned()
+        Some((pools.get(tunnel_index)?.clone(), snapshot))
     }
 }

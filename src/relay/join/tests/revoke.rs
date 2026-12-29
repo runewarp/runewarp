@@ -141,13 +141,14 @@ async fn a_revoked_caller_loses_a_setup_its_host_has_yet_to_answer() {
 
     relay.replace(&mutual(&home, &laptop, &[])).await;
 
+    // Pending setup reservations and host offer work must be released before commit returns.
+    assert_eq!(relay.admission.links_held(), (0, 0));
     assert_eq!(
         opening.await.expect("open").err(),
         Some(LinkRefusal::Unavailable),
         "the same answer as for any target the caller may not reach"
     );
     assert!(started.elapsed() < LINK_SETUP_BUDGET / 2, "not a timeout");
-    holds(&relay, 0).await;
     // The host's answer comes too late to make a link, whichever arrives first.
     if let Some(mut late) = offer.accept() {
         ended(&mut late).await;
@@ -221,4 +222,170 @@ async fn an_invalid_policy_keeps_every_link_and_grant() {
     exchange(&mut called, &mut hosted).await;
     assert_eq!(relay.admission.links_held(), (1, 0));
     laptop_peer.reaches(&home, &home_peer).await;
+}
+
+#[tokio::test]
+async fn revoking_and_immediately_regranting_rejects_old_pending_setup_and_admits_new_link() {
+    let (home, laptop) = (key(), key());
+    let relay = Harness::new(&mutual(&home, &laptop, &[&laptop]));
+    let home_peer = relay.join_ready(&home, PEER).await;
+    let laptop_peer = relay.join_ready(&laptop, PEER).await;
+
+    let old_open = tokio::spawn({
+        let (caller, home) = (laptop_peer.tunnel.contexts(), home.clone());
+        async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
+    });
+    let old_offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
+        .await
+        .expect("old offer arrives")
+        .expect("host connected");
+    assert_eq!(relay.admission.links_held(), (1, 1));
+
+    // Withdraw the directed Caller grant and immediately reapply the identical grant.
+    relay.replace(&mutual(&home, &laptop, &[])).await;
+    assert_eq!(
+        relay.admission.links_held(),
+        (0, 0),
+        "pending setup permits released before withdrawal commit returns"
+    );
+    relay.replace(&mutual(&home, &laptop, &[&laptop])).await;
+
+    assert_eq!(
+        old_open.await.expect("old open finishes").err(),
+        Some(LinkRefusal::Unavailable),
+        "old pending request must stay rejected after immediate identical regrant"
+    );
+    if let Some(mut late) = old_offer.accept() {
+        ended(&mut late).await;
+    }
+    assert_eq!(relay.admission.links_held(), (0, 0));
+
+    // A fresh request under the reapplied grant succeeds cleanly.
+    let (mut fresh_called, mut fresh_hosted) = linked(
+        &laptop_peer.tunnel.contexts(),
+        &home,
+        &home_peer.tunnel.contexts(),
+    )
+    .await;
+    exchange(&mut fresh_called, &mut fresh_hosted).await;
+    holds(&relay, 1).await;
+}
+
+#[tokio::test]
+async fn revoking_one_caller_preserves_other_caller_reverse_direction_and_drain() {
+    let (home, laptop, friend) = (key(), key(), key());
+    let relay = Harness::new(&mutual(&home, &laptop, &[&laptop, &friend]));
+    let home_peer = relay.join_ready(&home, PEER).await;
+    let laptop_peer = relay.join_ready(&laptop, PEER).await;
+    let friend_peer = relay.join_ready(&friend, NONE).await;
+
+    // Committed links: laptop -> home, friend -> home, and reverse home -> laptop.
+    let (mut laptop_called, mut laptop_hosted) = linked(
+        &laptop_peer.tunnel.contexts(),
+        &home,
+        &home_peer.tunnel.contexts(),
+    )
+    .await;
+    let (mut friend_called, mut friend_hosted) = linked(
+        &friend_peer.tunnel.contexts(),
+        &home,
+        &home_peer.tunnel.contexts(),
+    )
+    .await;
+    let (mut reverse_called, mut reverse_hosted) = linked(
+        &home_peer.tunnel.contexts(),
+        &laptop,
+        &laptop_peer.tunnel.contexts(),
+    )
+    .await;
+    exchange(&mut laptop_called, &mut laptop_hosted).await;
+    exchange(&mut friend_called, &mut friend_hosted).await;
+    exchange(&mut reverse_called, &mut reverse_hosted).await;
+
+    // Plus a pending setup from laptop -> home held unanswered at the host.
+    let pending_laptop = tokio::spawn({
+        let (caller, home) = (laptop_peer.tunnel.contexts(), home.clone());
+        async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
+    });
+    let pending_offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
+        .await
+        .expect("pending offer arrives")
+        .expect("host connected");
+    assert_eq!(relay.admission.links_held(), (4, 1));
+
+    // Withdraw only laptop -> home; keep friend -> home and home -> laptop.
+    relay.replace(&mutual(&home, &laptop, &[&friend])).await;
+
+    // Immediately on return: laptop's committed link and pending setup are both gone,
+    // while friend -> home and home -> laptop remain intact.
+    assert_eq!(relay.admission.links_held(), (2, 0));
+    assert_eq!(
+        pending_laptop.await.expect("pending open finishes").err(),
+        Some(LinkRefusal::Unavailable)
+    );
+    if let Some(mut late) = pending_offer.accept() {
+        ended(&mut late).await;
+    }
+    ended(&mut laptop_called).await;
+    ended(&mut laptop_hosted).await;
+    assert_eq!(laptop_called.send(b"late"), Err(DatagramDrop::Retired));
+    assert_eq!(laptop_hosted.send(b"late"), Err(DatagramDrop::Retired));
+
+    // Other caller on the same host and authorized reverse direction stay live.
+    exchange(&mut friend_called, &mut friend_hosted).await;
+    exchange(&mut reverse_called, &mut reverse_hosted).await;
+    laptop_peer.cannot_reach(&home).await;
+
+    // Graceful placement withdrawal on the surviving caller still confirms via drain once its link closes.
+    drop(friend_called);
+    drop(friend_hosted);
+    let withdrawal = timeout(STEP, friend_peer.tunnel.withdrawal())
+        .await
+        .expect("withdraw completes");
+    assert_eq!(withdrawal, crate::tunnel::WithdrawalOutcome::Confirmed);
+    holds(&relay, 1).await;
+}
+
+#[tokio::test]
+async fn racing_offer_accept_with_withdrawal_and_immediate_regrant_never_leaks_a_link() {
+    let (home, laptop) = (key(), key());
+    let relay = Harness::new(&mutual(&home, &laptop, &[&laptop]));
+    let home_peer = relay.join_ready(&home, PEER).await;
+    let laptop_peer = relay.join_ready(&laptop, PEER).await;
+
+    for _ in 0..8 {
+        let opening = tokio::spawn({
+            let (caller, home) = (laptop_peer.tunnel.contexts(), home.clone());
+            async move { open(&caller, &home, LINK_SETUP_BUDGET).await }
+        });
+        let offer = timeout(STEP, home_peer.tunnel.contexts().next_offer())
+            .await
+            .expect("offer arrives")
+            .expect("host connected");
+
+        // Race host acceptance against withdrawal followed immediately by identical regrant.
+        let accept_task = tokio::spawn(async move { offer.accept() });
+        relay.replace(&mutual(&home, &laptop, &[])).await;
+        assert_eq!(relay.admission.links_held(), (0, 0));
+        relay.replace(&mutual(&home, &laptop, &[&laptop])).await;
+
+        if let Some(mut host_ctx) = accept_task.await.expect("accept task") {
+            ended(&mut host_ctx).await;
+        }
+        if let Ok(mut caller_ctx) = opening.await.expect("opening task") {
+            // If the commit won the race before withdrawal, withdrawal retired both legs.
+            ended(&mut caller_ctx).await;
+        }
+        assert_eq!(relay.admission.links_held(), (0, 0));
+    }
+
+    // A fresh link under the reapplied grant still works cleanly.
+    let (mut called, mut hosted) = linked(
+        &laptop_peer.tunnel.contexts(),
+        &home,
+        &home_peer.tunnel.contexts(),
+    )
+    .await;
+    exchange(&mut called, &mut hosted).await;
+    holds(&relay, 1).await;
 }

@@ -311,3 +311,205 @@ async fn revoking_a_service_ends_a_flow_still_waiting_for_its_backend() {
     }
     assert_eq!(accepted, filled);
 }
+
+#[tokio::test]
+async fn racing_tcp_and_udp_flows_with_caller_withdrawal_and_immediate_regrant() {
+    let (home_key, laptop_key, friend_key) = (key(), key(), key());
+    let relay = Harness::new(&policy(&home_key, &laptop_key, &[&laptop_key, &friend_key]));
+
+    let ssh_tcp = TcpBackend::echoing().await;
+    let game_tcp = TcpBackend::echoing().await;
+    let game_udp = UdpBackend::start(Ipv4Addr::LOCALHOST.into(), b"game:").await;
+    let secret_tcp = TcpBackend::echoing().await;
+    let secret_udp = UdpBackend::start(Ipv4Addr::LOCALHOST.into(), b"secret:").await;
+    let db_tcp = TcpBackend::echoing().await;
+    let db_udp = UdpBackend::start(Ipv4Addr::LOCALHOST.into(), b"db:").await;
+
+    let setup = |services| Setup {
+        services,
+        timing: PeerTiming::default(),
+        ..Setup::default()
+    };
+    let mut home = Node::with(
+        &home_key,
+        setup(vec![
+            service(
+                "ssh",
+                Some(ssh_tcp.address),
+                None,
+                &[&laptop_key, &friend_key],
+            ),
+            service(
+                "game",
+                Some(game_tcp.address),
+                Some(game_udp.address),
+                &[&laptop_key, &friend_key],
+            ),
+            // Permitted for friend, denied to laptop by Service allow-peers.
+            service(
+                "secret",
+                Some(secret_tcp.address),
+                Some(secret_udp.address),
+                &[&friend_key],
+            ),
+        ]),
+    );
+    let mut laptop = Node::with(
+        &laptop_key,
+        setup(vec![service(
+            "db",
+            Some(db_tcp.address),
+            Some(db_udp.address),
+            &[&home_key],
+        )]),
+    );
+    let mut friend = Node::with(&friend_key, setup(vec![]));
+
+    home.join(&relay, "relay.example.test", BOTH).await;
+    laptop.join(&relay, "relay.example.test", PEER).await;
+    friend.join(&relay, "relay.example.test", NONE).await;
+
+    let laptop_ssh_fwd = laptop.forward_tcp(&home_key, "ssh").await;
+    let laptop_game_tcp_fwd = laptop.forward_tcp(&home_key, "game").await;
+    let laptop_game_udp_fwd = laptop.forward_udp(&home_key, "game").await;
+    let laptop_secret_tcp_fwd = laptop.forward_tcp(&home_key, "secret").await;
+    let laptop_secret_udp_fwd = laptop.forward_udp(&home_key, "secret").await;
+
+    let friend_ssh_fwd = friend.forward_tcp(&home_key, "ssh").await;
+    let friend_secret_tcp_fwd = friend.forward_tcp(&home_key, "secret").await;
+    let friend_secret_udp_fwd = friend.forward_udp(&home_key, "secret").await;
+
+    let reverse_db_tcp_fwd = home.forward_tcp(&laptop_key, "db").await;
+    let reverse_db_udp_fwd = home.forward_udp(&laptop_key, "db").await;
+
+    // Establish permitted Flows for laptop, friend, reverse direction, and Visitor.
+    let mut laptop_ssh = Echo::connect(laptop_ssh_fwd.address()).await;
+    let mut laptop_game_tcp = Echo::connect(laptop_game_tcp_fwd.address()).await;
+    let laptop_game_udp = UdpClient::new(laptop_game_udp_fwd.address()).await;
+    laptop_ssh.round(b"laptop ssh before").await;
+    laptop_game_tcp.round(b"laptop game before").await;
+    assert_eq!(laptop_game_udp.exchange(b"ping").await, b"game:ping");
+
+    let laptop_caller_link = laptop.link(&home_key).await.expect("laptop link");
+    let laptop_hosted_link = home.hosted().await;
+
+    // Verify Service allow-peers denies laptop -> secret even while laptop has a Caller grant.
+    let mut denied_tcp = Echo::connect(laptop_secret_tcp_fwd.address()).await;
+    denied_tcp.ends(STEP).await;
+    let denied_udp = UdpClient::new(laptop_secret_udp_fwd.address()).await;
+    denied_udp.send(b"nope").await;
+    assert_eq!(denied_udp.reply(BRIEF * 2).await, None);
+    assert_eq!(secret_tcp.accepted(), 0);
+    assert_eq!(secret_udp.received().len(), 0);
+
+    // Friend on the same host reaches both ssh and secret (TCP + UDP).
+    let mut friend_ssh = Echo::connect(friend_ssh_fwd.address()).await;
+    let mut friend_secret_tcp = Echo::connect(friend_secret_tcp_fwd.address()).await;
+    let friend_secret_udp = UdpClient::new(friend_secret_udp_fwd.address()).await;
+    friend_ssh.round(b"friend ssh before").await;
+    friend_secret_tcp.round(b"friend secret before").await;
+    assert_eq!(
+        friend_secret_udp.exchange(b"friend-u").await,
+        b"secret:friend-u"
+    );
+    let _friend_hosted_link = home.hosted().await;
+
+    // Reverse direction home -> laptop/db (TCP + UDP) and Visitor on home.
+    let mut reverse_db_tcp = Echo::connect(reverse_db_tcp_fwd.address()).await;
+    let reverse_db_udp = UdpClient::new(reverse_db_udp_fwd.address()).await;
+    reverse_db_tcp.round(b"db before").await;
+    assert_eq!(reverse_db_udp.exchange(b"db-u").await, b"db:db-u");
+    home.visited(&relay, APP, b"Visitor before").await;
+
+    // Race new TCP and UDP Flows from laptop against withdrawing laptop's Caller grant on home.
+    let ssh_addr = laptop_ssh_fwd.address();
+    let game_udp_addr = laptop_game_udp_fwd.address();
+    let tcp_racer = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        for _ in 0..8 {
+            if let Ok(mut s) = TcpStream::connect(ssh_addr).await {
+                let _ = s.write_all(b"race").await;
+                sockets.push(s);
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        sockets
+    });
+    let udp_racer = tokio::spawn(async move {
+        let client = UdpClient::new(game_udp_addr).await;
+        for _ in 0..8 {
+            client.send(b"race-udp").await;
+            sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    relay
+        .replace(&policy(&home_key, &laptop_key, &[&friend_key]))
+        .await;
+
+    // Both endpoints retire laptop's link promptly and end established TCP and UDP forwarding.
+    reaches(&laptop_caller_link, Health::Retired, Duration::from_secs(2)).await;
+    reaches(&laptop_hosted_link, Health::Retired, Duration::from_secs(2)).await;
+    laptop_ssh.ends(Duration::from_secs(2)).await;
+    laptop_game_tcp.ends(Duration::from_secs(2)).await;
+    timeout(Duration::from_secs(2), async {
+        while laptop_game_udp_fwd.conversations() != 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("laptop UDP conversation ends");
+
+    let mut raced_sockets = tcp_racer.await.expect("tcp racer");
+    udp_racer.await.expect("udp racer");
+    for sock in &mut raced_sockets {
+        let mut buf = [0u8; 16];
+        let _ = timeout(Duration::from_secs(2), sock.read(&mut buf)).await;
+    }
+
+    // After withdrawal, new TCP and UDP Flows from laptop cannot reach home's backends.
+    let ssh_after_withdraw = ssh_tcp.accepted();
+    let game_udp_after_withdraw = game_udp.received().len();
+    let mut blocked_ssh = Echo::connect(laptop_ssh_fwd.address()).await;
+    blocked_ssh.ends(Duration::from_secs(2)).await;
+    let blocked_udp = UdpClient::new(laptop_game_udp_fwd.address()).await;
+    blocked_udp.send(b"after-withdraw").await;
+    assert_eq!(blocked_udp.reply(BRIEF * 2).await, None);
+    assert_eq!(ssh_tcp.accepted(), ssh_after_withdraw);
+    assert_eq!(game_udp.received().len(), game_udp_after_withdraw);
+    assert_eq!(
+        laptop.link(&home_key).await.err(),
+        Some(LinkError::Refused(LinkRefusal::Unavailable))
+    );
+
+    // Other caller on the same host, reverse direction, and Visitor all keep working.
+    friend_ssh.round(b"friend ssh after").await;
+    friend_secret_tcp.round(b"friend secret after").await;
+    assert_eq!(
+        friend_secret_udp.exchange(b"friend-u2").await,
+        b"secret:friend-u2"
+    );
+    reverse_db_tcp.round(b"db after").await;
+    assert_eq!(reverse_db_udp.exchange(b"db-u2").await, b"db:db-u2");
+    home.visited(&relay, APP, b"Visitor after").await;
+
+    // Immediately reapply the identical Caller grant: fresh TCP + UDP Flows work on a new link,
+    // while Service allow-peers still denies laptop -> secret.
+    relay
+        .replace(&policy(&home_key, &laptop_key, &[&laptop_key, &friend_key]))
+        .await;
+    let mut laptop_ssh_new = Echo::connect(laptop_ssh_fwd.address()).await;
+    laptop_ssh_new.round(b"laptop ssh regranted").await;
+    let laptop_game_udp_new = UdpClient::new(laptop_game_udp_fwd.address()).await;
+    assert_eq!(
+        laptop_game_udp_new.exchange(b"regranted-u").await,
+        b"game:regranted-u"
+    );
+    let mut still_denied_tcp = Echo::connect(laptop_secret_tcp_fwd.address()).await;
+    still_denied_tcp.ends(STEP).await;
+    assert_eq!(
+        secret_tcp.accepted(),
+        1,
+        "only friend ever reached secret_tcp"
+    );
+}

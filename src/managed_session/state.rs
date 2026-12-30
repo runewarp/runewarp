@@ -15,8 +15,8 @@ use serde_json::Value;
 /// object (`{"seq":18446744073709551615,"names":[...]}`).
 pub const MAX_HOSTED_SERVICE_INVENTORY_BYTES: usize = 64 * 1024;
 
-/// Role facts in wire order. A fact named `revision` or `services` is ignored: the session owns
-/// both.
+/// Role facts in wire order. Facts named `revision`, `completed_change_seq`, or `services` are
+/// ignored: the session owns all three.
 pub type StateFields = Vec<(&'static str, Value)>;
 
 /// Source of the facts one Managed role reports after `revision` in every Managed state document.
@@ -98,10 +98,11 @@ pub fn validate_hosted_service_inventory<'a>(
 }
 
 /// Managed state document body: `revision` first, then role facts in order, then optional
-/// hosting-only `services`.
+/// Relay-only `completed_change_seq`, then optional hosting-only `services`.
 pub(super) struct ManagedStateDocument<'a> {
     pub(super) revision: &'a str,
     pub(super) fields: &'a [(&'static str, Value)],
+    pub(super) completed_change_seq: Option<u64>,
     pub(super) services: Option<HostedServicesState<'a>>,
 }
 
@@ -110,9 +111,12 @@ impl Serialize for ManagedStateDocument<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("revision", self.revision)?;
         for (name, value) in self.fields {
-            if *name != "revision" && *name != "services" {
+            if *name != "revision" && *name != "completed_change_seq" && *name != "services" {
                 map.serialize_entry(name, value)?;
             }
+        }
+        if let Some(seq) = self.completed_change_seq {
+            map.serialize_entry("completed_change_seq", &seq)?;
         }
         if let Some(services) = &self.services {
             map.serialize_entry("services", services)?;
@@ -142,6 +146,7 @@ mod tests {
         let body = serde_json::to_string(&ManagedStateDocument {
             revision: "srv-42",
             fields: &fields,
+            completed_change_seq: None,
             services: None,
         })
         .unwrap();
@@ -158,6 +163,7 @@ mod tests {
         let body = serde_json::to_string(&ManagedStateDocument {
             revision: "ep-1",
             fields: &fields,
+            completed_change_seq: None,
             services: Some(HostedServicesState {
                 seq: 7,
                 names: &names,
@@ -167,6 +173,40 @@ mod tests {
         assert_eq!(
             body,
             r#"{"revision":"ep-1","relays":{},"services":{"seq":7,"names":["api","web"]}}"#
+        );
+    }
+
+    #[test]
+    fn documents_emit_completed_change_seq_after_role_facts_and_ignore_spoofed_role_field() {
+        let fields = vec![
+            ("generation", json!("g")),
+            ("completed_change_seq", json!(999)),
+            ("draining", json!(false)),
+            ("tunnels", json!({})),
+            ("visitors", json!(0)),
+        ];
+        let body = serde_json::to_string(&ManagedStateDocument {
+            revision: "rly-42",
+            fields: &fields,
+            completed_change_seq: Some(42),
+            services: None,
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            r#"{"revision":"rly-42","generation":"g","draining":false,"tunnels":{},"visitors":0,"completed_change_seq":42}"#
+        );
+
+        let omitted = serde_json::to_string(&ManagedStateDocument {
+            revision: "rly-42",
+            fields: &fields,
+            completed_change_seq: None,
+            services: None,
+        })
+        .unwrap();
+        assert_eq!(
+            omitted,
+            r#"{"revision":"rly-42","generation":"g","draining":false,"tunnels":{},"visitors":0}"#
         );
     }
 

@@ -107,6 +107,10 @@ impl RoleAdapter for AcceptingRelayAdapter {
         runewarp::parse_relay_input(input, limits)
     }
 
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
+    }
+
     async fn apply(&mut self, _input: Self::Input) -> Result<(), runewarp::ApplyError> {
         Ok(())
     }

@@ -29,6 +29,9 @@ pub struct RelayManagedInput {
     pub replacement_generation: Option<RelayRuntimeGeneration>,
     /// Start the one-way drain. `false` or absent leaves the Relay as it is.
     pub drain: bool,
+    /// Optional Control-assigned monotonic positive change sequence (`>= 1`) for ordered
+    /// withdrawal completion evidence.
+    pub change_seq: Option<u64>,
 }
 
 /// Validated Endpoint role input from a Managed-session snapshot.
@@ -79,6 +82,8 @@ struct RawRelayInput {
     replacement_generation: Option<String>,
     #[serde(default)]
     drain: bool,
+    #[serde(default, deserialize_with = "present")]
+    change_seq: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +166,7 @@ struct RelayEnvelope {
     tunnels: Vec<RawRelayTunnel>,
     replacement_generation: Option<RelayRuntimeGeneration>,
     drain: bool,
+    change_seq: Option<u64>,
 }
 
 /// Unknown fields are skipped and a repeated known field is rejected. A decode error maps to
@@ -197,10 +203,16 @@ fn decode_relay_input(
             })
         })
         .transpose()?;
+    if raw.change_seq == Some(0) {
+        return Err(InputError::InvalidShape(
+            "relay input change_seq must be a positive integer".into(),
+        ));
+    }
     Ok(RelayEnvelope {
         tunnels,
         replacement_generation,
         drain: raw.drain,
+        change_seq: raw.change_seq,
     })
 }
 
@@ -254,6 +266,7 @@ pub fn parse_relay_input(
         tunnels: tunnels.into_iter().zip(policies).collect(),
         replacement_generation: raw.replacement_generation,
         drain: raw.drain,
+        change_seq: raw.change_seq,
     })
 }
 
@@ -650,6 +663,7 @@ mod tests {
                 tunnels: vec![],
                 replacement_generation: None,
                 drain: false,
+                change_seq: None,
             }
         );
     }
@@ -665,6 +679,41 @@ mod tests {
             input.replacement_generation.map(|value| value.to_string()),
             Some("01928f3e-9c1d-7fed-9cba-9876543210fe".to_owned())
         );
+    }
+
+    #[test]
+    fn relay_input_accepts_positive_change_seq_and_rejects_zero_null_or_wrong_types() {
+        let absent = parse_relay_input(json!({"tunnels": []}), &default_limits()).unwrap();
+        assert_eq!(absent.change_seq, None);
+
+        let one =
+            parse_relay_input(json!({"tunnels": [], "change_seq": 1}), &default_limits()).unwrap();
+        assert_eq!(one.change_seq, Some(1));
+
+        let max = parse_relay_input(
+            json!({"tunnels": [], "change_seq": u64::MAX}),
+            &default_limits(),
+        )
+        .unwrap();
+        assert_eq!(max.change_seq, Some(u64::MAX));
+
+        for invalid in [
+            json!({"tunnels": [], "change_seq": 0}),
+            json!({"tunnels": [], "change_seq": null}),
+            json!({"tunnels": [], "change_seq": -1}),
+            json!({"tunnels": [], "change_seq": "1"}),
+            json!({"tunnels": [], "change_seq": 1.5}),
+            json!({"tunnels": [], "change_seq": true}),
+            json!({"tunnels": [], "change_seq": []}),
+            json!({"tunnels": [], "change_seq": {}}),
+        ] {
+            let error = parse_relay_input(invalid.clone(), &default_limits())
+                .expect_err(&format!("invalid change_seq must be rejected: {invalid}"));
+            assert!(
+                matches!(error, InputError::InvalidShape(_)),
+                "unexpected error for {invalid}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -909,6 +958,7 @@ mod tests {
                 )],
                 replacement_generation: None,
                 drain: false,
+                change_seq: None,
             }
         );
     }

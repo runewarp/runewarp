@@ -2802,6 +2802,10 @@ impl RoleAdapter for FixedStateAdapter<RelayManagedInput> {
         parse_relay_input(input, limits)
     }
 
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
+    }
+
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
         self.applied.lock().unwrap().push(input);
         Ok(())
@@ -3346,4 +3350,776 @@ async fn hosting_session_periodically_refreshes_with_monotonic_seq_and_caller_an
         relay_bodies[0]
     );
     relay_fixture.shutdown().await;
+}
+
+struct GatedRelayState {
+    tunnels: Mutex<Value>,
+    changed: Arc<Notify>,
+}
+
+impl RoleState for GatedRelayState {
+    fn fields(&self) -> BoxFuture<'_, StateFields> {
+        let tunnels = self.tunnels.lock().unwrap().clone();
+        Box::pin(async move {
+            vec![
+                ("generation", json!("01928f3e-7b6a-7c3d-8e4f-0123456789ab")),
+                ("draining", json!(false)),
+                ("tunnels", tunnels),
+                ("visitors", json!(0)),
+            ]
+        })
+    }
+
+    fn changed(&self) -> BoxFuture<'_, ()> {
+        let changed = self.changed.clone();
+        Box::pin(async move {
+            changed.notified().await;
+        })
+    }
+}
+
+struct GatedRelayOrderAdapter {
+    applied_seqs: Arc<Mutex<Vec<Option<u64>>>>,
+    gate_seq: Option<u64>,
+    apply_started: Arc<Notify>,
+    release: Arc<Notify>,
+    state: Arc<GatedRelayState>,
+}
+
+impl RoleAdapter for GatedRelayOrderAdapter {
+    type Input = RelayManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<Self::Input, runewarp::InputError> {
+        parse_relay_input(input, limits)
+    }
+
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
+    }
+
+    async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
+        let mut tunnels = serde_json::Map::new();
+        for (tunnel, _) in &input.tunnels {
+            if let Some(id) = &tunnel.id {
+                tunnels.insert(id.to_string(), json!(1));
+            }
+        }
+        *self.state.tunnels.lock().unwrap() = Value::Object(tunnels);
+        self.state.changed.notify_one();
+        if self.gate_seq == input.change_seq {
+            self.apply_started.notify_waiters();
+            self.release.notified().await;
+        }
+        self.applied_seqs.lock().unwrap().push(input.change_seq);
+        Ok(())
+    }
+
+    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
+        Some(self.state.clone())
+    }
+}
+
+#[tokio::test]
+async fn relay_equal_revision_with_new_change_seq_applies_and_rejects_stale_or_conflicting_seqs() {
+    let material = generate_control_mtls_material("runewarp-relay-order");
+    let fixture = ControlFixture::start(
+        &material,
+        vec![snapshot_sse(
+            "rev-same",
+            &json!({"tunnels": [], "change_seq": 1}).to_string(),
+        )],
+    )
+    .await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+    )
+    .unwrap();
+    let applied_seqs = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = GatedRelayOrderAdapter {
+        applied_seqs: applied_seqs.clone(),
+        gate_seq: None,
+        apply_started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        state: Arc::new(GatedRelayState {
+            tunnels: Mutex::new(json!({})),
+            changed: Arc::new(Notify::new()),
+        }),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        let _ = session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    wait_for_state_bodies(&fixture.metrics, 1).await;
+    assert_eq!(
+        fixture.metrics.state_bodies.lock().unwrap()[0]["completed_change_seq"],
+        json!(1)
+    );
+
+    // Equal revision with a newer change_seq must NOT skip apply; it must apply and report seq 2.
+    fixture.push_snapshot(snapshot_sse(
+        "rev-same",
+        &json!({"tunnels": [], "change_seq": 2}).to_string(),
+    ));
+    wait_for_state_bodies(&fixture.metrics, 2).await;
+    assert_eq!(
+        fixture.metrics.state_bodies.lock().unwrap()[1]["completed_change_seq"],
+        json!(2)
+    );
+    assert_eq!(*applied_seqs.lock().unwrap(), vec![Some(1), Some(2)]);
+
+    // Stale/regressed change_seq, conflicting revision on same change_seq, and invalid change_seq=0
+    // with equal revision must all be rejected without applying or regressing completed_change_seq.
+    fixture.push_snapshot(snapshot_sse(
+        "rev-stale",
+        &json!({"tunnels": [], "change_seq": 1}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-conflict",
+        &json!({"tunnels": [], "change_seq": 2}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-same",
+        &json!({"tunnels": [], "change_seq": 0}).to_string(),
+    ));
+
+    let mut rejected = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rejected.len() < 3 {
+            if let Some(ManagedSessionEvent::Rejected { revision }) = event_rx.recv().await {
+                rejected.push(revision);
+            }
+        }
+    })
+    .await
+    .expect("stale, conflicting, and zero change_seq snapshots must be rejected");
+    assert_eq!(rejected, vec!["rev-stale", "rev-conflict", "rev-same"]);
+    assert_eq!(*applied_seqs.lock().unwrap(), vec![Some(1), Some(2)]);
+
+    let _ = stop_tx.send(());
+    runner.await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_report_defers_while_applying_and_skips_superseded_or_rejected_change_seqs() {
+    let material = generate_control_mtls_material("runewarp-relay-coherent");
+    let host_key = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
+    let grant_input = json!({
+        "tunnels": [{
+            "id": "t1",
+            "visitor_hostnames": ["app.example.test"],
+            "allow_hosts": [host_key],
+        }],
+        "change_seq": 1,
+    })
+    .to_string();
+    let fixture =
+        ControlFixture::start(&material, vec![snapshot_sse("rev-grant", &grant_input)]).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+    )
+    .unwrap();
+    let applied_seqs = Arc::new(Mutex::new(Vec::new()));
+    let apply_started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut adapter = GatedRelayOrderAdapter {
+        applied_seqs: applied_seqs.clone(),
+        gate_seq: Some(2),
+        apply_started: apply_started.clone(),
+        release: release.clone(),
+        state: Arc::new(GatedRelayState {
+            tunnels: Mutex::new(json!({})),
+            changed: Arc::new(Notify::new()),
+        }),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        let _ = session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    wait_for_state_bodies(&fixture.metrics, 1).await;
+    assert_eq!(
+        fixture.metrics.state_bodies.lock().unwrap()[0],
+        json!({
+            "revision": "rev-grant",
+            "generation": "01928f3e-7b6a-7c3d-8e4f-0123456789ab",
+            "draining": false,
+            "tunnels": {"t1": 1},
+            "visitors": 0,
+            "completed_change_seq": 1,
+        })
+    );
+
+    // Wait past the 1s state-request spacing so a fact change while applying WOULD fire immediately
+    // if reporting were not deferred during apply.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let count_before_seq2 = fixture.metrics.state_bodies.lock().unwrap().len();
+
+    // Start seq 2 (withdraw t1). Its apply mutates RoleState tunnels to `{}` and notifies changed,
+    // then blocks on `release`.
+    let started = apply_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    fixture.push_snapshot(snapshot_sse(
+        "rev-withdraw-2",
+        &json!({"tunnels": [], "change_seq": 2}).to_string(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("seq 2 apply should start");
+
+    // While seq 2 is still applying:
+    // - seq 3 (withdraw) is queued
+    // - seq 4 (regrant) supersedes seq 3
+    // - stale seq 3 and invalid seq 5 are rejected without displacing seq 4
+    fixture.push_snapshot(snapshot_sse(
+        "rev-withdraw-3",
+        &json!({"tunnels": [], "change_seq": 3}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-regrant-4",
+        &json!({
+            "tunnels": [{
+                "id": "t1",
+                "visitor_hostnames": ["app.example.test"],
+                "allow_hosts": [host_key],
+            }],
+            "change_seq": 4,
+        })
+        .to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-stale-3",
+        &json!({"tunnels": [], "change_seq": 3}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-bad-5",
+        &json!({"tunnels": [{"id": "t1", "allow_hosts": [host_key]}], "change_seq": 5}).to_string(),
+    ));
+
+    let mut saw_superseded = false;
+    let mut rejected = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_superseded || rejected.len() < 2 {
+            match event_rx.recv().await {
+                Some(ManagedSessionEvent::Superseded { revision })
+                    if revision == "rev-withdraw-3" =>
+                {
+                    saw_superseded = true;
+                }
+                Some(ManagedSessionEvent::Rejected { revision }) => {
+                    rejected.push(revision);
+                }
+                Some(_) => {}
+                None => panic!("event stream ended early"),
+            }
+        }
+    })
+    .await
+    .expect("mid-apply supersession and rejections must be observed");
+    assert_eq!(rejected, vec!["rev-stale-3", "rev-bad-5"]);
+
+    // While seq 2 is still blocked in apply, NO new PUT may have been sent:
+    // neither old rev-grant paired with new `{}` tunnels nor premature completed_change_seq=2.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let bodies_while_applying = fixture.metrics.state_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies_while_applying.len(),
+        count_before_seq2,
+        "must not emit stale-revision/new-state or premature completion report while applying: {bodies_while_applying:?}"
+    );
+
+    // Release seq 2. Seq 2 finishes (coherent report with empty tunnels + seq 2), then seq 4
+    // applies (coherent report with t1 + seq 4). Seq 3 (superseded) and seq 5 (rejected) never apply.
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = fixture
+                .metrics
+                .state_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body["completed_change_seq"] == json!(4));
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("seq 4 completion must be reported");
+
+    let _ = stop_tx.send(());
+    runner.await.unwrap();
+    assert_eq!(
+        *applied_seqs.lock().unwrap(),
+        vec![Some(1), Some(2), Some(4)]
+    );
+    let bodies = fixture.metrics.state_bodies.lock().unwrap().clone();
+    for body in &bodies {
+        assert_ne!(
+            body.get("completed_change_seq"),
+            Some(&json!(3)),
+            "superseded seq 3 must never be reported: {bodies:?}"
+        );
+        assert_ne!(
+            body.get("completed_change_seq"),
+            Some(&json!(5)),
+            "rejected seq 5 must never be reported: {bodies:?}"
+        );
+        if body["revision"] == json!("rev-grant") {
+            assert_eq!(
+                body["tunnels"],
+                json!({"t1": 1}),
+                "rev-grant must never pair with post-withdrawal tunnels: {body}"
+            );
+        }
+        if body["revision"] == json!("rev-withdraw-2") {
+            assert_eq!(
+                body["tunnels"],
+                json!({}),
+                "rev-withdraw-2 must pair with empty tunnels, not regranted t1: {body}"
+            );
+        }
+        if body["revision"] == json!("rev-regrant-4") {
+            assert_eq!(
+                body["tunnels"],
+                json!({"t1": 1}),
+                "rev-regrant-4 must pair with regranted t1: {body}"
+            );
+        }
+    }
+    fixture.shutdown().await;
+}
+
+struct BlockingRenderRelayState {
+    tunnels: Mutex<Value>,
+    changed: Arc<Notify>,
+    block_fields: Arc<std::sync::atomic::AtomicBool>,
+    fields_started: Arc<Notify>,
+    fields_release: Arc<Notify>,
+}
+
+impl RoleState for BlockingRenderRelayState {
+    fn fields(&self) -> futures_util::future::BoxFuture<'_, StateFields> {
+        Box::pin(async move {
+            if self.block_fields.load(std::sync::atomic::Ordering::SeqCst) {
+                self.fields_started.notify_waiters();
+                self.fields_release.notified().await;
+            }
+            let tunnels = self.tunnels.lock().unwrap().clone();
+            vec![
+                ("generation", json!("01928f3e-7b6a-7c3d-8e4f-0123456789ab")),
+                ("draining", json!(false)),
+                ("tunnels", tunnels),
+                ("visitors", json!(0)),
+            ]
+        })
+    }
+
+    fn changed(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.changed.notified())
+    }
+}
+
+struct BlockingRenderRelayAdapter {
+    applied_seqs: Arc<Mutex<Vec<Option<u64>>>>,
+    state: Arc<BlockingRenderRelayState>,
+}
+
+impl RoleAdapter for BlockingRenderRelayAdapter {
+    type Input = RelayManagedInput;
+
+    fn parse_input(
+        input: &str,
+        limits: &ManagedSessionLimits,
+    ) -> Result<Self::Input, runewarp::managed_session::InputError> {
+        parse_relay_input(input, limits)
+    }
+
+    fn input_change_seq(input: &Self::Input) -> Option<u64> {
+        input.change_seq
+    }
+
+    async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
+        let mut tunnels = serde_json::Map::new();
+        for (tunnel, _) in &input.tunnels {
+            if let Some(id) = &tunnel.id {
+                tunnels.insert(id.as_str().to_owned(), json!(1));
+            }
+        }
+        *self.state.tunnels.lock().unwrap() = Value::Object(tunnels);
+        self.applied_seqs.lock().unwrap().push(input.change_seq);
+        self.state.changed.notify_one();
+        Ok(())
+    }
+
+    fn role_state(&self) -> Option<Arc<dyn RoleState>> {
+        Some(self.state.clone())
+    }
+}
+
+#[tokio::test]
+async fn blocked_role_state_rendering_does_not_block_reconciliation_and_honors_request_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Part A: A blocked RoleState::fields() render must NOT block receiving or applying a newer
+    // withdrawal snapshot, and the unfinished render must be discarded so old revision/change_seq
+    // never pairs with post-withdrawal state.
+    let material = generate_control_mtls_material("runewarp-relay-render-nonblocking");
+    let host_key = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
+    let grant_input = json!({
+        "tunnels": [{
+            "id": "t1",
+            "visitor_hostnames": ["app.example.test"],
+            "allow_hosts": [host_key],
+        }],
+        "change_seq": 1,
+    })
+    .to_string();
+    let fixture =
+        ControlFixture::start(&material, vec![snapshot_sse("rev-grant-1", &grant_input)]).await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+    )
+    .unwrap();
+    let block_fields = Arc::new(AtomicBool::new(true));
+    let fields_started = Arc::new(Notify::new());
+    let fields_release = Arc::new(Notify::new());
+    let applied_seqs = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = BlockingRenderRelayAdapter {
+        applied_seqs: applied_seqs.clone(),
+        state: Arc::new(BlockingRenderRelayState {
+            tunnels: Mutex::new(json!({})),
+            changed: Arc::new(Notify::new()),
+            block_fields: block_fields.clone(),
+            fields_started: fields_started.clone(),
+            fields_release: fields_release.clone(),
+        }),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_wait = fields_started.notified();
+    tokio::pin!(started_wait);
+    started_wait.as_mut().enable();
+    let runner = tokio::spawn(async move {
+        let _ = session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    // Wait until rev-grant-1 has applied and its async RoleState::fields() render is blocked.
+    tokio::time::timeout(Duration::from_secs(5), started_wait)
+        .await
+        .expect("rev-grant-1 render should begin and block inside RoleState::fields()");
+    assert!(
+        fixture.metrics.state_bodies.lock().unwrap().is_empty(),
+        "no PUT may be sent while RoleState::fields() is blocked"
+    );
+
+    // While rev-grant-1's render is STILL blocked, push withdrawal rev-withdraw-2.
+    // Reconciliation must stay responsive and apply rev-withdraw-2 without waiting for fields().
+    fixture.push_snapshot(snapshot_sse(
+        "rev-withdraw-2",
+        &json!({"tunnels": [], "change_seq": 2}).to_string(),
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                event_rx.recv().await,
+                Some(ManagedSessionEvent::Applied { revision }) if revision == "rev-withdraw-2"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("withdrawal rev-withdraw-2 must apply while prior RoleState::fields() is blocked");
+
+    // Unblock rendering: the cancelled rev-grant-1 render must never be sent, and the fresh
+    // rev-withdraw-2 report must carry seq 2 with empty tunnels.
+    block_fields.store(false, Ordering::SeqCst);
+    fields_release.notify_waiters();
+    wait_for_state_bodies(&fixture.metrics, 1).await;
+    {
+        let bodies = fixture.metrics.state_bodies.lock().unwrap().clone();
+        assert_eq!(
+            bodies.len(),
+            1,
+            "stale render must be discarded: {bodies:?}"
+        );
+        assert_eq!(bodies[0]["revision"], json!("rev-withdraw-2"));
+        assert_eq!(bodies[0]["completed_change_seq"], json!(2));
+        assert_eq!(bodies[0]["tunnels"], json!({}));
+    }
+    assert_eq!(*applied_seqs.lock().unwrap(), vec![Some(1), Some(2)]);
+
+    let _ = stop_tx.send(());
+    runner.await.unwrap();
+    fixture.shutdown().await;
+
+    // Part B: A RoleState::fields() that stays blocked past state_request_deadline must time out
+    // and reconnect rather than stalling reporting indefinitely, even when Control keeps repeating
+    // the exact same (revision, change_seq) snapshot before each deadline.
+    let timeout_fixture =
+        ControlFixture::start(&material, vec![snapshot_sse("rev-timeout", &grant_input)]).await;
+    let limits = ManagedSessionLimits {
+        state_request_deadline: Duration::from_millis(250),
+        ..ManagedSessionLimits::default()
+    };
+    let mut timeout_session = ManagedSession::with_limits(
+        timeout_fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+        limits,
+    )
+    .unwrap();
+    let timeout_fields_started = Arc::new(Notify::new());
+    let mut timeout_adapter = BlockingRenderRelayAdapter {
+        applied_seqs: Arc::new(Mutex::new(Vec::new())),
+        state: Arc::new(BlockingRenderRelayState {
+            tunnels: Mutex::new(json!({})),
+            changed: Arc::new(Notify::new()),
+            block_fields: Arc::new(AtomicBool::new(true)),
+            fields_started: timeout_fields_started.clone(),
+            fields_release: Arc::new(Notify::new()),
+        }),
+    };
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let (stop2_tx, stop2_rx) = tokio::sync::oneshot::channel::<()>();
+    let timeout_started_wait = timeout_fields_started.notified();
+    tokio::pin!(timeout_started_wait);
+    timeout_started_wait.as_mut().enable();
+    let runner2 = tokio::spawn(async move {
+        let _ = timeout_session
+            .run(
+                &mut timeout_adapter,
+                move |event| {
+                    let tx2 = tx2.clone();
+                    async move {
+                        let _ = tx2.send(event);
+                    }
+                },
+                async {
+                    let _ = stop2_rx.await;
+                },
+            )
+            .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), timeout_started_wait)
+        .await
+        .expect("rev-timeout render should begin and block inside RoleState::fields()");
+
+    // Repeatedly push the identical ("rev-timeout", change_seq=1) snapshot every 60 ms (well under
+    // the 250 ms deadline). If repeated snapshots reset the active render deadline, the session
+    // would stay stuck forever instead of reconnecting within ~250 ms.
+    let mut repeat_interval = tokio::time::interval(Duration::from_millis(60));
+    repeat_interval.tick().await;
+    let mut repeats_sent = 0_usize;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = repeat_interval.tick() => {
+                    timeout_fixture.push_snapshot(snapshot_sse("rev-timeout", &grant_input));
+                    repeats_sent += 1;
+                }
+                event = rx2.recv() => {
+                    if matches!(event, Some(ManagedSessionEvent::Reconnecting { .. })) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("blocked RoleState::fields() must time out under state_request_deadline even when identical snapshots repeat");
+    assert!(
+        repeats_sent >= 2,
+        "test must send repeated identical snapshots while rendering is blocked (sent {repeats_sent})"
+    );
+
+    let _ = stop2_tx.send(());
+    runner2.await.unwrap();
+    timeout_fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsequenced_snapshot_superseding_pending_preserves_change_seq_high_water() {
+    let material = generate_control_mtls_material("runewarp-relay-high-water");
+    let fixture = ControlFixture::start(
+        &material,
+        vec![snapshot_sse(
+            "rev-1",
+            &json!({"tunnels": [], "change_seq": 1}).to_string(),
+        )],
+    )
+    .await;
+    let dir = tempdir().unwrap();
+    let paths = write_control_ca_and_certs(dir.path(), &material);
+    let mut session = ManagedSession::new(
+        fixture.control_address(),
+        ManagedSessionRole::Relay(RelayRuntimeGeneration::generate()),
+        session_material(&paths.ca_cert, &paths.endpoint_key),
+    )
+    .unwrap();
+    let applied_seqs = Arc::new(Mutex::new(Vec::new()));
+    let apply_started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut adapter = GatedRelayOrderAdapter {
+        applied_seqs: applied_seqs.clone(),
+        gate_seq: Some(1),
+        apply_started: apply_started.clone(),
+        release: release.clone(),
+        state: Arc::new(GatedRelayState {
+            tunnels: Mutex::new(json!({})),
+            changed: Arc::new(Notify::new()),
+        }),
+    };
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let started = apply_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    let runner = tokio::spawn(async move {
+        let _ = session
+            .run(
+                &mut adapter,
+                move |event| {
+                    let event_tx = event_tx.clone();
+                    async move {
+                        let _ = event_tx.send(event);
+                    }
+                },
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("seq 1 apply should start and hold");
+
+    // While seq 1 applies: queue seq 5, supersede it with an unsequenced snapshot, then submit
+    // regressed seq 4 and conflicting seq 5 (different revision). Both must be rejected because
+    // the connection retains its high-water (5, "rev-5") across unsequenced supersession.
+    fixture.push_snapshot(snapshot_sse(
+        "rev-5",
+        &json!({"tunnels": [], "change_seq": 5}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-unseq",
+        &json!({"tunnels": []}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-4-stale",
+        &json!({"tunnels": [], "change_seq": 4}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-5-conflict",
+        &json!({"tunnels": [], "change_seq": 5}).to_string(),
+    ));
+    fixture.push_snapshot(snapshot_sse(
+        "rev-6",
+        &json!({"tunnels": [], "change_seq": 6}).to_string(),
+    ));
+
+    let mut superseded = Vec::new();
+    let mut rejected = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while superseded.len() < 2 || rejected.len() < 2 {
+            match event_rx.recv().await {
+                Some(ManagedSessionEvent::Superseded { revision }) => superseded.push(revision),
+                Some(ManagedSessionEvent::Rejected { revision }) => rejected.push(revision),
+                Some(_) => {}
+                None => panic!("event stream ended early"),
+            }
+        }
+    })
+    .await
+    .expect("supersessions and high-water rejections must be observed");
+    assert_eq!(superseded, vec!["rev-5", "rev-unseq"]);
+    assert_eq!(rejected, vec!["rev-4-stale", "rev-5-conflict"]);
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = fixture
+                .metrics
+                .state_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body["completed_change_seq"] == json!(6));
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("seq 6 completion must be reported");
+
+    let _ = stop_tx.send(());
+    runner.await.unwrap();
+    assert_eq!(*applied_seqs.lock().unwrap(), vec![Some(1), Some(6)]);
+    fixture.shutdown().await;
 }

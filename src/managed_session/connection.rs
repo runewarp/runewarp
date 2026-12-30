@@ -4,7 +4,6 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,12 +15,12 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use super::contract::ContractMarkerError;
-use super::limits::ManagedSessionLimits;
 use super::role::{EndpointSessionRole, ManagedSessionRole, events_path, state_path};
-use super::state::{HostedServicesState, ManagedStateDocument, RoleState};
+use super::state::{HostedServicesState, ManagedStateDocument};
 use super::status::{
     SseResponseClass, StateResponseClass, classify_sse_response, classify_state_incoming,
 };
@@ -192,46 +191,44 @@ impl ManagedSessionConnection {
         }
     }
 
-    /// Start a state-document request on a concurrent stream.
-    ///
-    /// Renders the role's facts when the request starts, so it reports the latest state. Uses a
-    /// cloned HTTP/2 sender so the SSE body can keep being read while the request is in flight.
-    /// Deadlines bound request headers and body classification separately.
-    pub fn begin_put_state(
-        &self,
-        revision: String,
+    /// Synchronously encode a coherent Managed state document payload from already-rendered role
+    /// facts so the serialized facts match `revision` and `completed_change_seq`.
+    pub fn encode_state_payload(
+        revision: &str,
+        completed_change_seq: Option<u64>,
         hosting_seq: Option<u64>,
-        role_state: Option<Arc<dyn RoleState>>,
-        limits: &ManagedSessionLimits,
+        fields: &[(&'static str, serde_json::Value)],
+        hosted_services: Option<&[String]>,
+    ) -> Vec<u8> {
+        let services = match (hosting_seq, hosted_services) {
+            (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
+            _ => None,
+        };
+        serde_json::to_vec(&ManagedStateDocument {
+            revision,
+            fields,
+            completed_change_seq,
+            services,
+        })
+        .expect("a string revision and JSON values always serialize")
+    }
+
+    /// Start a state-document request on a concurrent stream with an already-rendered payload.
+    ///
+    /// Uses a cloned HTTP/2 sender so the SSE body can keep being read while the request is in
+    /// flight. `request_deadline` is the absolute deadline carried from render start so
+    /// serialization and scheduling delays cannot extend the request budget.
+    pub fn begin_put_state_payload(
+        &self,
+        payload: Vec<u8>,
+        request_deadline: Instant,
+        response_deadline: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<(), ConnectionError>> + Send>> {
         let mut sender = self.sender.clone();
         let authority = self.authority.clone();
         let role = self.role;
         let session_id = self.session_id.clone();
-        let request_deadline = limits.state_request_deadline;
-        let response_deadline = limits.state_response_deadline;
         Box::pin(async move {
-            let (fields, hosted_services) = match role_state {
-                Some(role_state) => {
-                    let fields = role_state.fields().await;
-                    let services = match hosting_seq {
-                        Some(_) => Some(role_state.hosted_services().await.unwrap_or_default()),
-                        None => None,
-                    };
-                    (fields, services)
-                }
-                None => (Vec::new(), hosting_seq.map(|_| Vec::new())),
-            };
-            let services = match (hosting_seq, hosted_services.as_deref()) {
-                (Some(seq), Some(names)) => Some(HostedServicesState { seq, names }),
-                _ => None,
-            };
-            let payload = serde_json::to_vec(&ManagedStateDocument {
-                revision: &revision,
-                fields: &fields,
-                services,
-            })
-            .expect("a string revision and JSON values always serialize");
             put_applied_revision_on_sender(
                 &mut sender,
                 &authority,
@@ -252,9 +249,12 @@ async fn put_applied_revision_on_sender(
     role: ManagedSessionRole,
     payload: Vec<u8>,
     session_id: http::HeaderValue,
-    request_deadline: Duration,
+    request_deadline: Instant,
     response_deadline: Duration,
 ) -> Result<(), ConnectionError> {
+    if Instant::now() >= request_deadline {
+        return Err(ConnectionError::StateRequestTimeout);
+    }
     let uri = Uri::builder()
         .scheme("https")
         .authority(authority.to_owned())
@@ -270,7 +270,7 @@ async fn put_applied_revision_on_sender(
         .body(body)
         .expect("state request is valid by construction");
 
-    let response = tokio::time::timeout(request_deadline, sender.send_request(request))
+    let response = tokio::time::timeout_at(request_deadline, sender.send_request(request))
         .await
         .map_err(|_| ConnectionError::StateRequestTimeout)?
         .map_err(ConnectionError::Http)?;

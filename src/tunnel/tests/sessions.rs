@@ -238,6 +238,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             )],
             replacement_generation: None,
             drain: false,
+            change_seq: None,
         })
         .await
         .expect("authorize Endpoint");
@@ -258,6 +259,7 @@ async fn authorization_revocation_ends_the_session_and_connection() {
             tunnels: vec![],
             replacement_generation: None,
             drain: false,
+            change_seq: None,
         })
         .await
         .expect("revoke Endpoint");

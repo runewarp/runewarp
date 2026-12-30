@@ -20,6 +20,7 @@ impl AppliedRevision {
         self.revision.as_deref()
     }
 
+    #[cfg(test)]
     pub fn matches(&self, revision: &str) -> bool {
         self.revision.as_deref() == Some(revision)
     }
@@ -29,10 +30,33 @@ impl AppliedRevision {
     }
 }
 
+/// Latest successfully applied snapshot on one live Managed-session connection.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConnectionApplied {
+    revision: Option<String>,
+    change_seq: Option<u64>,
+}
+
+impl ConnectionApplied {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn matches(&self, revision: &str, change_seq: Option<u64>) -> bool {
+        self.revision.as_deref() == Some(revision) && self.change_seq == change_seq
+    }
+
+    pub(crate) fn set(&mut self, revision: impl Into<String>, change_seq: Option<u64>) {
+        self.revision = Some(revision.into());
+        self.change_seq = change_seq;
+    }
+}
+
 /// A validated snapshot ready for role-adapter apply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueuedSnapshot<I> {
     pub revision: String,
+    pub change_seq: Option<u64>,
     pub input: I,
 }
 
@@ -55,6 +79,10 @@ impl<I> SnapshotQueue<I> {
             pending: None,
             applying: false,
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Retain only the newest candidate while an apply is in flight.
@@ -106,6 +134,7 @@ mod tests {
     fn snapshot(revision: &str) -> QueuedSnapshot<&'static str> {
         QueuedSnapshot {
             revision: revision.to_owned(),
+            change_seq: None,
             input: "input",
         }
     }

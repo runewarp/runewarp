@@ -43,6 +43,14 @@ pub trait RoleAdapter: Send {
     /// Validate role-specific snapshot `input`, given as the raw JSON text of that object.
     fn parse_input(input: &str, limits: &ManagedSessionLimits) -> Result<Self::Input, InputError>;
 
+    /// Monotonic positive change sequence carried by a validated input, if present.
+    ///
+    /// Emitted on Relay state documents as `completed_change_seq` only after [`Self::apply`]
+    /// finishes locally. Endpoint sessions ignore this and emit no completion sequence.
+    fn input_change_seq(_input: &Self::Input) -> Option<u64> {
+        None
+    }
+
     /// Atomically apply a validated input. Returning `Err` rejects the
     /// candidate without acknowledging its revision.
     fn apply(&mut self, input: Self::Input) -> impl Future<Output = Result<(), ApplyError>> + Send;

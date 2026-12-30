@@ -507,6 +507,7 @@ readiness-listeners = ["127.0.0.1:0"]
             tunnels: vec![],
             replacement_generation: None,
             drain: false,
+            change_seq: None,
         })
         .await
         .expect("empty Tunnel collection remains a valid first apply");
@@ -577,6 +578,7 @@ readiness-listeners = ["127.0.0.1:0", "[::1]:0"]
             tunnels: vec![],
             replacement_generation: None,
             drain: false,
+            change_seq: None,
         })
         .await
         .unwrap();

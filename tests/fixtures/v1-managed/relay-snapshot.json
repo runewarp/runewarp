@@ -21,6 +21,7 @@
         "allow_peers": []
       }
     ],
-    "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe"
+    "replacement_generation": "01928f3e-9c1d-7fed-9cba-9876543210fe",
+    "change_seq": 42
   }
 }

@@ -183,6 +183,7 @@ impl QuicRelayInstance {
                     .collect(),
                 replacement_generation: replacement,
                 drain: false,
+                change_seq: None,
             })
             .await
             .expect("hint applies");

@@ -97,6 +97,7 @@ fn relay_snapshot_fixture_parses_visitor_peer_and_mixed_tunnels() {
         Some("01928f3e-9c1d-7fed-9cba-9876543210fe".to_owned())
     );
     assert!(!input.drain);
+    assert_eq!(input.change_seq, Some(42));
 }
 
 #[test]
@@ -121,9 +122,11 @@ fn relay_drain_and_empty_fixtures_parse() {
     let drain = parse_relay_input(fixture_input("relay-snapshot-drain.json")).unwrap();
     assert_eq!(drain.tunnels.len(), 1);
     assert!(drain.drain);
+    assert_eq!(drain.change_seq, Some(43));
     let empty = parse_relay_input(fixture_input("relay-snapshot-empty.json")).unwrap();
     assert!(empty.tunnels.is_empty());
     assert!(!empty.drain);
+    assert_eq!(empty.change_seq, Some(41));
 }
 
 #[test]

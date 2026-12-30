@@ -302,12 +302,16 @@ The **Control**-issued identity of one admitted **Managed session**, distinct fr
 _Avoid_: Process generation, authorization token, WebTransport session ID
 
 **Revision**:
-The **Control**-owned opaque identifier for one complete **Managed mode** input snapshot. **Core** compares revisions for equality only and reports the last applied Revision in every **Managed state document**.
+The **Control**-owned opaque identifier for immutable complete **Managed mode** role content (excluding Relay publication-ordering metadata such as `change_seq`). **Core** compares revisions for equality only and reports the last applied Revision in every **Managed state document**.
 _Avoid_: version number, sequence number, generation
 
 **Managed state document**:
-The complete current state a Managed **Relay instance** or **Endpoint instance** sends to **Control**, carrying its applied **Revision** and current role facts with no deltas. Hosting **Endpoint instances** also include their loaded opted-in **Service** inventory (`services`, distinct from Relay coverage in `relays`), while **Peer** caller sessions (`runewarp connect`) and **Relays** omit it.
+The complete current state a Managed **Relay instance** or **Endpoint instance** sends to **Control**, carrying its applied **Revision** and current role facts with no deltas. Managed **Relay instances** also carry `completed_change_seq` for **Withdrawal completion** when Control supplies `change_seq`. Hosting **Endpoint instances** also include their loaded opted-in **Service** inventory (`services`, distinct from Relay coverage in `relays`), while **Peer** caller sessions (`runewarp connect`) and **Relays** omit it.
 _Avoid_: State document, acknowledgment, heartbeat, status report
+
+**Withdrawal completion**:
+The session-bound, ordered evidence a Managed **Relay instance** reports (`completed_change_seq`) only after committing an **Authorization snapshot** and ending both affected public **Visitor** work and private **Endpoint link** forwarding locally. Distinct from **Revision** equality, aggregate counts, **Withdrawal quiescence**, and **Reported quiescence**.
+_Avoid_: applied revision, quiescence, lease, peer acknowledgement
 
 **Endpoint assignment convergence**:
 The Managed **Endpoint instance** aggregate of whether assigned **Relay addresses** have joined **Tunnel connections**: Unconverged when none are connected, Partially converged when some are connected, and Converged when all are connected or the assignment is empty. **Retiring** addresses are excluded.

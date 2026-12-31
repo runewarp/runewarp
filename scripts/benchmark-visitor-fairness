@@ -1,0 +1,141 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# One paired trial. Keep the generated keys and raw data private under target/.
+require "fileutils"
+require "json"
+require_relative "lib/visitor_fairness"
+require "net/http"
+require "socket"
+require "timeout"
+require "tmpdir"
+
+STDOUT.sync = true
+scenario = ARGV.fetch(0)
+abort "Expected {default,reduced}-{active,pending}" unless %w[default-active default-pending reduced-active reduced-pending].include?(scenario)
+reduced = scenario.start_with?("reduced")
+pending = scenario.end_with?("pending")
+holds = pending ? 256 : (reduced ? 500 : 1024)
+puts "Build"
+binary = nil
+IO.popen(%w[cargo test --release --lib --no-run --message-format=json-render-diagnostics]) do |io|
+  io.each_line do |line|
+    item = JSON.parse(line)
+    binary = item["executable"] if item["executable"] && item.dig("target", "name") == "runewarp"
+  end
+end
+abort "Release build failed" unless $?.success? && binary
+
+FileUtils.mkdir_p("target")
+root = Dir.mktmpdir("fairness-#{scenario}-", File.expand_path("target"))
+puts "\nTrial\n#{root}"
+bind = Addrinfo.udp("localhost", 0).ipv6? ? "[::1]:0" : "127.0.0.1:0"
+children = {}
+launch = lambda do |role, dir, extra = {}|
+  env = {"RUNEWARP_BENCH_DIR" => dir, "RUNEWARP_BENCH_ROLE" => role,
+         "RUNEWARP_BENCH_TUNNEL_BIND" => bind, "RUNEWARP_BENCH_METRICS" => "1",
+         "RUNEWARP_BENCH_ID" => "0", "RUNEWARP_BENCH_OTLP_ENDPOINT" => nil}
+  env.merge!(extra)
+  options = {out: "#{dir}/#{role}.log", err: [:child, :out]}
+  options[:rlimit_nofile] = [1088, 1088] if role == "relay" && reduced
+  pid = spawn(env, binary, "--ignored", "--exact", "capacity_benchmark::visitor_capacity_role", "--nocapture", options)
+  children[pid] = dir
+  pid
+end
+
+def read_json(path)
+  JSON.parse(File.read(path))
+end
+
+def ready(path)
+  Timeout.timeout(12) { sleep 0.05 until File.exist?(path) && yield(read_json(path)) }
+  read_json(path)
+end
+
+def scrape(address)
+  host, port = address.split(":")
+  http = Net::HTTP.new(host, port.to_i, nil)
+  http.open_timeout = http.read_timeout = 2
+  response = http.get("/metrics")
+  response.value
+  response.body.scan(/^(runewarp_(?:relay_admission_\S+|relay_visitors_rejected_total\S+|endpoint_(?:visitor_credit_available|stream_handlers_active|tunnel_connections|visitors_handled_total))) (\d+)$/).to_h.transform_values(&:to_i)
+end
+
+def finish(children, pid)
+  _, status = Process.wait2(pid)
+  dir = children.delete(pid)
+  raise "Child failed in #{dir}" unless status.success?
+end
+
+begin
+  Timeout.timeout(90) do
+    finish(children, launch.call("fairness-setup", root))
+    launch.call("relay", root)
+    relay = ready("#{root}/relay-0.ready") { true }
+    metrics = {"relay" => relay.fetch("metrics")}
+    limits = scrape(metrics.fetch("relay"))
+    active = limits.fetch('runewarp_relay_admission_limit{limit="active_routed_stream"}')
+    opens = limits.fetch('runewarp_relay_admission_limit{limit="pending_stream_open"}')
+    rate = pending ? VisitorFairness.waiter_rate(opens) : 0
+    raise "Insufficient Relay capacity" if active <= holds + 2 || (pending && rate.zero?)
+    puts "Active #{active}, pending #{opens}, holding #{holds}, #{rate} additional attempts/s"
+    %w[busy a b].each do |name|
+      dir = "#{root}/#{name}"
+      launch.call("backend", dir)
+      backend = ready("#{dir}/backend.ready") { true }
+      File.write("#{dir}/config.toml", <<~TOML)
+        metrics-listeners = ["127.0.0.1:0"]
+        relays = ["localhost:#{relay.fetch("tunnel").split(":").last}"]
+        ca-file = "../cert/relay.crt"
+        identity-key = "identity.key"
+        #{'max-visitor-streams = 256' if name == 'busy' && rate > 0}
+
+        [[service]]
+        name = "echo"
+        visitor-hostnames = ["*"]
+        backend = "tcp://#{backend.fetch("address")}"
+      TOML
+      launch.call("endpoint", dir)
+      ready("#{dir}/endpoint.counts.json") { |v| v.fetch("established_tunnel_connections") == 1 }
+      metrics[name] = read_json("#{dir}/endpoint.ready").fetch("metrics")
+    end
+    metrics.values.drop(1).each do |address|
+      sleep 0.05 until scrape(address).fetch("runewarp_endpoint_visitor_credit_available") == 256
+    end
+    pid = launch.call("fairness", root, "RUNEWARP_BENCH_TARGETS" => relay.fetch("visitor"),
+                      "RUNEWARP_BENCH_COUNT" => holds.to_s, "RUNEWARP_BENCH_WAITERS_PER_SECOND" => rate.to_s)
+    phase = "#{root}/phase"
+    File.open("#{root}/samples.jsonl", "w") do |file|
+      loop do
+        if Process.waitpid(pid, Process::WNOHANG)
+          children.delete(pid)
+          raise "Load failed" unless $?.success?
+          break
+        end
+        if File.exist?(phase)
+          window = read_json(phase)
+          sample = metrics.transform_values { |addr| scrape(addr) }
+          file.puts JSON.generate(sample.merge("phase" => window, "time" => Time.now.to_f)) if window == read_json(phase)
+        end
+        sleep 0.1
+      end
+    end
+    children.values.uniq.each { |dir| File.write("#{dir}/stop", "") }
+    children.keys.each { |child| finish(children, child) }
+  end
+ensure
+  children.each_key do |pid|
+    Process.kill("KILL", pid) rescue nil
+    Process.wait(pid) rescue nil
+  end
+end
+
+puts "\nResults"
+report = VisitorFairness.report(root)
+File.write("#{root}/summary.json", JSON.pretty_generate(report))
+%w[idle loaded recovery].each do |phase|
+  window = report.fetch(phase)
+  puts "#{phase.capitalize}   A #{VisitorFairness.result(window[:a])}   B #{VisitorFairness.result(window[:b])}"
+end
+puts "Intake drops #{report[:intake_drops].values.sum}, pending drops #{report[:pending_drops]}, active drops #{report[:active_drops]}, open timeouts #{report[:open_timeouts]}"
+puts "Check occupancy, credit and failures in #{root}/summary.json"

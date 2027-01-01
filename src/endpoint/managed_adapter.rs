@@ -7,7 +7,8 @@
 //! controller's [`crate::AddressController::run`] loop, which dispatches each
 //! command before answering the oneshot.
 
-use std::sync::Arc;
+use crate::EndpointRouting;
+use std::sync::{Arc, RwLock};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,9 +19,13 @@ use crate::managed_session::{
     parse_endpoint_input,
 };
 
+type Routing = Arc<RwLock<Option<EndpointRouting>>>;
+
 /// One assignment apply dispatched to the Address-controller owner.
 #[derive(Debug)]
 pub(crate) struct EndpointAssignmentApply {
+    pub(crate) routing: Option<(Routing, EndpointRouting)>,
+    pub(crate) forwarding: Option<Arc<Forwarding>>,
     pub(crate) addresses: Vec<RelayAddress>,
     pub(crate) done: oneshot::Sender<Result<(), ApplyError>>,
 }
@@ -28,6 +33,7 @@ pub(crate) struct EndpointAssignmentApply {
 /// Applies validated Endpoint Managed-session input onto Address-controller intent.
 #[derive(Debug)]
 pub struct EndpointAssignmentAdapter {
+    routing: Option<Routing>,
     apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
     /// Applies each revision's Relay addresses and reports what every assigned address joined.
     forwarding: Option<Arc<Forwarding>>,
@@ -37,14 +43,16 @@ impl EndpointAssignmentAdapter {
     pub(crate) fn new(apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>) -> Self {
         Self {
             apply_tx,
+            routing: None,
             forwarding: None,
         }
     }
 
-    /// Apply each revision's Relay addresses to `instance`'s Forwards and peer Services too, and
+    /// Publish Visitor routing and apply each revision's Relay addresses to `instance`'s Forwards and peer Services too, and
     /// report the connections it joined. Without it, a revision only moves the Address controller
     /// and the state document carries no `relays`.
-    pub fn with_instance(self, instance: &crate::EndpointInstancePrep) -> Self {
+    pub fn with_instance(mut self, instance: &crate::EndpointInstancePrep) -> Self {
+        self.routing = Some(instance.live_services().routing);
         self.with_forwarding(instance.forwarding())
     }
 
@@ -71,17 +79,15 @@ impl RoleAdapter for EndpointAssignmentAdapter {
         let (done_tx, done_rx) = oneshot::channel();
         self.apply_tx
             .send(EndpointAssignmentApply {
-                addresses: input.relays.clone(),
+                addresses: input.relays,
+                routing: self.routing.clone().map(|slot| (slot, input.routing)),
+                forwarding: self.forwarding.clone(),
                 done: done_tx,
             })
             .map_err(|_| ApplyError::new("address controller closed"))?;
         done_rx
             .await
-            .map_err(|_| ApplyError::new("address controller dropped apply acknowledgment"))??;
-        if let Some(forwarding) = &self.forwarding {
-            forwarding.apply_managed(input.relays);
-        }
-        Ok(())
+            .map_err(|_| ApplyError::new("address controller dropped apply acknowledgment"))?
     }
 
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
@@ -111,7 +117,7 @@ mod tests {
                 .apply(
                     EndpointAssignmentAdapter::parse_input(
                         &json!({
-                            "relays": ["a.example.test:443", "b.example.test"]
+                            "routing":{"policy":"local"},"relays": ["a.example.test:443", "b.example.test"]
                         })
                         .to_string(),
                         &ManagedSessionLimits::default(),
@@ -121,11 +127,12 @@ mod tests {
                 .await
         });
 
-        let EndpointAssignmentApply { addresses, done } =
-            timeout(Duration::from_secs(1), rx.recv())
-                .await
-                .expect("apply should dispatch")
-                .expect("channel open");
+        let EndpointAssignmentApply {
+            addresses, done, ..
+        } = timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("apply should dispatch")
+            .expect("channel open");
         assert_eq!(addresses.len(), 2);
         done.send(Ok(())).expect("apply still waiting");
         assert!(apply.await.expect("join").is_ok());
@@ -140,7 +147,7 @@ mod tests {
                 .apply(
                     EndpointAssignmentAdapter::parse_input(
                         &json!({
-                            "relays": []
+                            "routing":{"policy":"local"},"relays": []
                         })
                         .to_string(),
                         &ManagedSessionLimits::default(),
@@ -150,7 +157,9 @@ mod tests {
                 .await
         });
 
-        let EndpointAssignmentApply { addresses, done } = rx.recv().await.expect("dispatch");
+        let EndpointAssignmentApply {
+            addresses, done, ..
+        } = rx.recv().await.expect("dispatch");
         assert!(addresses.is_empty());
         done.send(Err(ApplyError::new("boom")))
             .expect("apply still waiting");
@@ -167,7 +176,7 @@ mod tests {
             .apply(
                 EndpointAssignmentAdapter::parse_input(
                     &json!({
-                        "relays": ["a.example.test"]
+                        "routing":{"policy":"local"},"relays": ["a.example.test"]
                     })
                     .to_string(),
                     &ManagedSessionLimits::default(),

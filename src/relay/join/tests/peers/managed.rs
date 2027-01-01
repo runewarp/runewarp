@@ -468,7 +468,7 @@ fn assigned(relays: &[&str], peers: &[(&str, &GeneratedEndpointIdentity)]) -> Va
         .iter()
         .map(|(name, key)| ((*name).to_owned(), json!(key.endpoint_identity.to_string())))
         .collect();
-    json!({"relays": relays, "peers": peers})
+    json!({"routing":{"policy":"local"},"relays": relays, "peers": peers})
 }
 
 /// An Endpoint daemon: the real address controller and workers, over real joins.

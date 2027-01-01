@@ -3958,7 +3958,7 @@ mod cli_enroll_fixture_tests {
                                                             obs.lock().unwrap().roles_seen.push(role);
                                                         }
                                                         let session_id = uuid::Uuid::now_v7().hyphenated().to_string();
-                                                        let body = "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"relays\":[],\"peers\":{}}}\n\n";
+                                                        let body = "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"routing\":{\"policy\":\"local\"},\"relays\":[],\"peers\":{}}}\n\n";
                                                         let (tx, rx) = tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, std::convert::Infallible>>(4);
                                                         let _ = tx.try_send(Ok(hyper::body::Frame::data(Bytes::from(body))));
                                                         tokio::spawn(async move {

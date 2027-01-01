@@ -851,6 +851,7 @@ mod tests {
     ) {
         adapter
             .apply(EndpointManagedInput {
+                routing: crate::EndpointRouting::Local,
                 relays: addresses,
                 peers: Vec::new(),
             })

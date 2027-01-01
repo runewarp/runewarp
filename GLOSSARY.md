@@ -102,6 +102,12 @@ _Avoid_: Backend, process, app
 The URL that names a **Service**'s **Local backend** and the transport used to reach it: `tcp://HOST:PORT`, or `udp://HOST:PORT` for a Service **Peers** use. It names the transport only; the **TLS mode** is chosen separately.
 _Avoid_: Backend address, tls://, Forward target
 
+**Hostname assignment**:
+A **Public hostname** or **Wildcard Public hostname** that **Control** associates with one **Service name** and certificate source on a particular **Endpoint**. The **Service target** and consent stay local.
+
+**Assignment-only routing**:
+A **Managed** Endpoint policy that excludes local hostname rules, including the **Catch-all Service**, even with no **Hostname assignments**.
+
 **Managed hostname opt-in**:
 The operator's permission for a named **Service** on a **Managed** Endpoint to receive assigned **Public hostnames** and appear by name in the hosting session's **Managed state document** (`services.names`). It grants neither **Public hostname authorization** nor **Peer** access, and never exposes backends, paths, keys, or policies.
 

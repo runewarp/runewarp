@@ -246,6 +246,13 @@ fn snapshot_sse(revision: &str, input: &str) -> String {
     format!("event: snapshot\ndata: {{\"revision\":\"{revision}\",\"input\":{input}}}\n\n")
 }
 
+fn local_snapshot(revision: &str, relays: &[&str]) -> String {
+    snapshot_sse(
+        revision,
+        &json!({"routing":{"policy":"local"}, "relays":relays}).to_string(),
+    )
+}
+
 async fn yield_tasks() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -633,8 +640,7 @@ async fn state_documents_carry_role_facts_and_coalesce_changes_to_one_per_second
 #[tokio::test]
 async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -726,8 +732,7 @@ async fn apply_acknowledges_revision_on_same_connection_with_exact_payload() {
 #[tokio::test(start_paused = true)]
 async fn applied_revision_is_not_repeated_without_another_snapshot() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -794,8 +799,7 @@ async fn applied_revision_is_not_repeated_without_another_snapshot() {
 #[tokio::test]
 async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     fixture.set_state_behavior(StateBehavior::FailOnceThenSuccess);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -853,7 +857,7 @@ async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
     .await
     .expect("failed state acknowledgment should replace the Managed session");
 
-    fixture.push_snapshot(snapshot_sse("rev-1", "{\"relays\":[]}"));
+    fixture.push_snapshot(local_snapshot("rev-1", &[]));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -886,8 +890,7 @@ async fn state_acknowledgment_failure_reconnects_and_reacks_equal_snapshot() {
 #[tokio::test]
 async fn state_acknowledgment_timeout_reconnects_session() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     fixture.set_state_behavior(StateBehavior::HangOnceThenSuccess);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -967,8 +970,7 @@ async fn state_acknowledgment_timeout_reconnects_session() {
 #[tokio::test]
 async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -1013,7 +1015,7 @@ async fn repeated_revision_skips_reconciliation_and_is_acknowledged_again() {
     .unwrap();
 
     let reports_before = fixture.metrics.state_bodies.lock().unwrap().len();
-    fixture.push_snapshot(snapshot_sse("rev-1", "{\"relays\":[]}"));
+    fixture.push_snapshot(local_snapshot("rev-1", &[]));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1043,7 +1045,7 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
         &material,
         vec![snapshot_sse(
             "rev-1",
-            r#"{"relays":["relay-a.example.test"]}"#,
+            r#"{"routing":{"policy":"local"},"relays":["relay-a.example.test"]}"#,
         )],
     )
     .await;
@@ -1119,7 +1121,7 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
     // Reconnect delivers fresh input under the exact same Revision text.
     fixture.push_snapshot(snapshot_sse(
         "rev-1",
-        r#"{"relays":["relay-b.example.test"]}"#,
+        r#"{"routing":{"policy":"assignment_only","assignments":[]},"relays":["relay-b.example.test"]}"#,
     ));
 
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1164,6 +1166,10 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
             "relay-a.example.test"
         );
         assert_eq!(
+            applied[1].routing,
+            runewarp::EndpointRouting::AssignmentOnly(vec![])
+        );
+        assert_eq!(
             applied[1].relays[0].hostname().as_str(),
             "relay-b.example.test"
         );
@@ -1174,8 +1180,7 @@ async fn reconnect_applies_fresh_input_and_reports_full_state_even_when_revision
 #[tokio::test]
 async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -1220,7 +1225,7 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     .unwrap();
 
     let reports_before = fixture.metrics.state_bodies.lock().unwrap().len();
-    fixture.push_snapshot(snapshot_sse("rev-bad", "{\"relays\":[\"127.0.0.1\"]}"));
+    fixture.push_snapshot(local_snapshot("rev-bad", &["127.0.0.1"]));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1236,7 +1241,7 @@ async fn invalid_input_is_not_acknowledged_and_preserves_prior_revision() {
     .expect("invalid input should be rejected locally");
 
     // An equal snapshot re-acknowledges the prior successfully applied revision.
-    fixture.push_snapshot(snapshot_sse("rev-1", "{\"relays\":[]}"));
+    fixture.push_snapshot(local_snapshot("rev-1", &[]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let ready = {
@@ -1278,7 +1283,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(
         &material,
-        vec![snapshot_sse("rev-a", "{\"relays\":[\"a.example.test\"]}")],
+        vec![local_snapshot("rev-a", &["a.example.test"])],
     )
     .await;
     let dir = tempdir().unwrap();
@@ -1326,7 +1331,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
         .unwrap();
     }
 
-    fixture.push_snapshot(snapshot_sse("rev-b", "{\"relays\":[\"b.example.test\"]}"));
+    fixture.push_snapshot(local_snapshot("rev-b", &["b.example.test"]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -1340,7 +1345,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
     .await
     .unwrap();
 
-    fixture.push_snapshot(snapshot_sse("rev-a", "{\"relays\":[\"a.example.test\"]}"));
+    fixture.push_snapshot(local_snapshot("rev-a", &["a.example.test"]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -1363,8 +1368,7 @@ async fn rollback_to_previously_applied_revision_is_applied() {
 #[tokio::test]
 async fn mid_apply_collapses_to_newest() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -1423,10 +1427,7 @@ async fn mid_apply_collapses_to_newest() {
     .unwrap();
 
     gate_next.store(true, Ordering::SeqCst);
-    fixture.push_snapshot(snapshot_sse(
-        "rev-hold",
-        "{\"relays\":[\"hold.example.test\"]}",
-    ));
+    fixture.push_snapshot(local_snapshot("rev-hold", &["hold.example.test"]));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         apply_started.notified().await;
@@ -1435,16 +1436,10 @@ async fn mid_apply_collapses_to_newest() {
     .expect("gated apply should start");
 
     // Supersede mid-apply: only the newest pending candidate should remain.
-    fixture.push_snapshot(snapshot_sse(
-        "rev-mid",
-        "{\"relays\":[\"mid.example.test\"]}",
-    ));
-    fixture.push_snapshot(snapshot_sse(
-        "rev-newest",
-        "{\"relays\":[\"newest.example.test\"]}",
-    ));
+    fixture.push_snapshot(local_snapshot("rev-mid", &["mid.example.test"]));
+    fixture.push_snapshot(local_snapshot("rev-newest", &["newest.example.test"]));
     // Invalid input must not displace the newest valid pending candidate.
-    fixture.push_snapshot(snapshot_sse("rev-bad", "{\"relays\":[\"127.0.0.1\"]}"));
+    fixture.push_snapshot(local_snapshot("rev-bad", &["127.0.0.1"]));
 
     let mut saw_superseded_mid = false;
     let mut saw_rejected_bad = false;
@@ -1557,7 +1552,7 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
         "state acknowledgment must not begin before the first successful apply"
     );
 
-    fixture.push_snapshot(snapshot_sse("rev-1", "{\"relays\":[]}"));
+    fixture.push_snapshot(local_snapshot("rev-1", &[]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -1598,8 +1593,7 @@ async fn state_acknowledgments_begin_only_after_first_successful_apply() {
 #[tokio::test]
 async fn body_bearing_204_reconnects_session() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     fixture.set_state_behavior(StateBehavior::BodyBearing204);
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -1666,9 +1660,9 @@ async fn cardinality_limit_violation_replaces_session() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(
         &material,
-        vec![snapshot_sse(
+        vec![local_snapshot(
             "rev-over",
-            "{\"relays\":[\"a.example.test\",\"b.example.test\"]}",
+            &["a.example.test", "b.example.test"],
         )],
     )
     .await;
@@ -1733,8 +1727,7 @@ async fn cardinality_limit_violation_replaces_session() {
 async fn reporting_coalesces_to_latest_pending_revision() {
     let material = generate_control_mtls_material("runewarp-endpoint-a");
     let release = Arc::new(Notify::new());
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     fixture.set_state_behavior(StateBehavior::HoldUntil(release.clone()));
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
@@ -1789,7 +1782,7 @@ async fn reporting_coalesces_to_latest_pending_revision() {
     .await
     .expect("first state report should be in flight and held");
 
-    fixture.push_snapshot(snapshot_sse("rev-2", "{\"relays\":[\"a.example.test\"]}"));
+    fixture.push_snapshot(local_snapshot("rev-2", &["a.example.test"]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -1803,7 +1796,7 @@ async fn reporting_coalesces_to_latest_pending_revision() {
     .await
     .expect("second snapshot should apply while first report is held");
 
-    fixture.push_snapshot(snapshot_sse("rev-3", "{\"relays\":[]}"));
+    fixture.push_snapshot(local_snapshot("rev-3", &[]));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(
@@ -2178,8 +2171,7 @@ async fn applies_export_managed_apply_spans_with_role_revision_and_outcome() {
     );
 
     let material = generate_control_mtls_material("runewarp-endpoint-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -2214,10 +2206,7 @@ async fn applies_export_managed_apply_spans_with_role_revision_and_outcome() {
         },
     )
     .await;
-    fixture.push_snapshot(snapshot_sse(
-        "rev-2",
-        "{\"relays\":[\"tunnel.example.test\"]}",
-    ));
+    fixture.push_snapshot(local_snapshot("rev-2", &["tunnel.example.test"]));
     wait_for_event(
         &mut event_rx,
         ManagedSessionEvent::Rejected {
@@ -2302,10 +2291,7 @@ async fn shutdown_during_the_rejection_callback_keeps_the_rejected_error_span() 
     let material = generate_control_mtls_material("runewarp-endpoint-a");
     let fixture = ControlFixture::start(
         &material,
-        vec![snapshot_sse(
-            "rev-1",
-            "{\"relays\":[\"tunnel.example.test\"]}",
-        )],
+        vec![local_snapshot("rev-1", &["tunnel.example.test"])],
     )
     .await;
     let dir = tempdir().unwrap();
@@ -2440,8 +2426,7 @@ async fn relay_managed_apply_spans_export_with_the_runtime_generation_resource()
     .unwrap();
 
     let material = generate_control_mtls_material("runewarp-relay-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -2616,8 +2601,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
     .unwrap();
 
     let material = generate_control_mtls_material("runewarp-relay-a");
-    let fixture =
-        ControlFixture::start(&material, vec![snapshot_sse("rev-1", "{\"relays\":[]}")]).await;
+    let fixture = ControlFixture::start(&material, vec![local_snapshot("rev-1", &[])]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);
     let session_material = session_material(&paths.ca_cert, &paths.endpoint_key);
@@ -2657,10 +2641,7 @@ async fn reject_one_apply_with_json_logs(export: bool) {
         },
     )
     .await;
-    fixture.push_snapshot(snapshot_sse(
-        "rev-2",
-        "{\"relays\":[\"tunnel.example.test\"]}",
-    ));
+    fixture.push_snapshot(local_snapshot("rev-2", &["tunnel.example.test"]));
     wait_for_event(
         &mut event_rx,
         ManagedSessionEvent::Rejected {
@@ -3136,8 +3117,8 @@ async fn reject_inputs_with_logs(json: bool) {
     .await;
 
     let endpoint_inputs = [
-        json!({"relays": [format!("{bad}.example.test")]}),
-        json!({"relays": ["leak.example.test", "LEAK.example.test.:443"]}),
+        json!({"routing":{"policy":"local"},"relays": [format!("{bad}.example.test")]}),
+        json!({"routing":{"policy":"local"},"relays": ["leak.example.test", "LEAK.example.test.:443"]}),
     ];
     reject_with_session(
         "runewarp-endpoint-a",
@@ -3229,7 +3210,10 @@ async fn hosting_session_periodically_refreshes_with_monotonic_seq_and_caller_an
     // 1. Hosting session periodically refreshes with strictly monotonic `seq` while `revision` is
     //    unchanged.
     let material = generate_control_mtls_material("runewarp-periodic-refresh");
-    let endpoint_snapshot = snapshot_sse("rev-1", &json!({"relays": []}).to_string());
+    let endpoint_snapshot = snapshot_sse(
+        "rev-1",
+        &json!({"routing":{"policy":"local"},"relays": []}).to_string(),
+    );
     let fixture = ControlFixture::start(&material, vec![endpoint_snapshot.clone()]).await;
     let dir = tempdir().unwrap();
     let paths = write_control_ca_and_certs(dir.path(), &material);

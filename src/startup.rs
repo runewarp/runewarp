@@ -529,7 +529,11 @@ impl EndpointInstancePrep {
             process_identity,
             peering,
             _forwards: forwards,
-            services: LiveServices::new(ServicesSnapshot::new(services, configs)),
+            services: LiveServices::with_routing(
+                ServicesSnapshot::new(services, configs),
+                (config.admission == crate::EndpointAdmission::Static)
+                    .then_some(crate::EndpointRouting::Local),
+            ),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
                 stream_limits,

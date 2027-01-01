@@ -136,7 +136,9 @@ fn nulls_and_wrong_types_never_read_as_omitted() {
         r#"{"home":null}"#,
         r#"{"home":["x"]}"#,
     ] {
-        endpoint_rejection(&format!(r#"{{"relays":[],"peers":{value}}}"#));
+        endpoint_rejection(&format!(
+            r#"{{"routing":{{"policy":"local"}},"relays":[],"peers":{value}}}"#
+        ));
     }
 }
 
@@ -187,13 +189,16 @@ fn caller_limits_count_each_tunnel_and_key_once() {
 
 #[test]
 fn an_omitted_directory_is_an_empty_one() {
-    for input in [r#"{"relays":[]}"#, r#"{"relays":[],"peers":{}}"#] {
+    for input in [
+        r#"{"routing":{"policy":"local"},"relays":[]}"#,
+        r#"{"routing":{"policy":"local"},"relays":[],"peers":{}}"#,
+    ] {
         let parsed = parse_endpoint_input(input, &default_limits()).expect("valid");
         assert!(parsed.relays.is_empty());
         assert!(parsed.peers.is_empty());
     }
     let input = json!({
-        "relays": ["b.example.test:8443", "A.example.test."],
+        "routing":{"policy":"local"},"relays": ["b.example.test:8443", "A.example.test."],
         "peers": {"home": IDENTITY_A, "nas-2": IDENTITY_B, "office": IDENTITY_A},
         "later": {"x": null},
     });
@@ -234,16 +239,18 @@ fn directory_names_are_single_lowercase_labels_given_once() {
         IDENTITY_B,
         &"a".repeat(64),
     ] {
-        let reason =
-            endpoint_rejection(&json!({"relays": [], "peers": {name: IDENTITY_A}}).to_string());
+        let reason = endpoint_rejection(
+            &json!({"routing":{"policy":"local"},"relays": [], "peers": {name: IDENTITY_A}})
+                .to_string(),
+        );
         assert_eq!(reason, "peers[0] has an invalid name", "{name}");
     }
     let reason = endpoint_rejection(&format!(
-        r#"{{"relays":[],"peers":{{"home":"{IDENTITY_A}","nas":"{IDENTITY_A}","home":"{IDENTITY_A}"}}}}"#
+        r#"{{"routing":{{"policy":"local"}},"relays":[],"peers":{{"home":"{IDENTITY_A}","nas":"{IDENTITY_A}","home":"{IDENTITY_A}"}}}}"#
     ));
     assert_eq!(reason, "peers[2] repeats a name");
     let reason = endpoint_rejection(
-        &json!({"relays": [], "peers": {"home": "secret-looking-value"}}).to_string(),
+        &json!({"routing":{"policy":"local"},"relays": [], "peers": {"home": "secret-looking-value"}}).to_string(),
     );
     assert!(reason.starts_with("peers[0] is invalid: endpoint identity"));
     assert!(!reason.contains("secret"), "{reason}");
@@ -255,7 +262,7 @@ fn the_directory_holds_4096_names_within_its_own_limit() {
         let peers: serde_json::Map<String, Value> = (0..count)
             .map(|index| (format!("peer-{index}"), json!(IDENTITY_A)))
             .collect();
-        json!({"relays": [], "peers": peers}).to_string()
+        json!({"routing":{"policy":"local"},"relays": [], "peers": peers}).to_string()
     };
     let parsed = parse_endpoint_input(&directory(4_096), &default_limits()).expect("at the limit");
     assert_eq!(parsed.peers.len(), 4_096);

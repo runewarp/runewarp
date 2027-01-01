@@ -90,9 +90,9 @@ impl TunnelConnectionStreamHandler {
         // it, so the span still ends at backend connect or rejection.
         let span = trace.span().clone();
         // The stream keeps the Services it started with, even if a config reload replaces them.
-        let services = self.services.load();
+        let services = self.services.load_for_visitor();
         match self
-            .connect_visitor(stream, trace, &services)
+            .connect_visitor(stream, trace, services.as_deref())
             .instrument(span)
             .await?
         {
@@ -107,7 +107,7 @@ impl TunnelConnectionStreamHandler {
         &'a self,
         mut stream: EndpointTunnelStream,
         trace: TracedStage,
-        services: &'a ServicesSnapshot,
+        services: Option<&'a ServicesSnapshot>,
     ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let visitor = self.metrics.visitor_handled();
         let intake = tokio::time::timeout(self.stream_limits.client_hello_timeout, async {
@@ -160,7 +160,10 @@ impl TunnelConnectionStreamHandler {
             crate::latency_probes::Stage::EndpointReadDone,
         );
         let public_hostname = parsed_client_hello.public_hostname().clone();
-        let Some(service) = services.select(&public_hostname) else {
+        let Some((service, tls)) = services
+            .filter(|_| self.services.permits_local())
+            .and_then(|snapshot| Some((snapshot.select(&public_hostname)?, snapshot.tls())))
+        else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,
@@ -178,7 +181,7 @@ impl TunnelConnectionStreamHandler {
                     stream,
                     parsed_client_hello,
                     service,
-                    services.tls(),
+                    tls,
                     addresses,
                     visitor,
                     trace,
@@ -960,6 +963,56 @@ mod tests {
             "app.example.test",
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn delayed_client_hello_cannot_combine_new_permission_with_a_removed_service()
+    -> io::Result<()> {
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let handler = TunnelConnectionStreamHandler::for_services(
+            vec![ServiceConfig {
+                name: "web".to_owned(),
+                public_hostnames: None,
+                backend_address: backend.local_addr()?.to_string(),
+                tls_mode: EndpointTlsMode::Passthrough,
+                proxy_protocol: None,
+                certificate: None,
+            }],
+            TerminationTlsConfigs::empty(),
+            EndpointStreamLimits::default(),
+        );
+        *handler.services.routing.write().unwrap() =
+            Some(crate::EndpointRouting::AssignmentOnly(vec![]));
+        let fixture = TunnelConnectionFixture::connect().await?;
+        let (mut tx, mut rx) = fixture
+            .relay_connection
+            .open_stream()
+            .await
+            .map_err(io::Error::other)?;
+        let bytes = internal_stream_bytes(&build_client_hello("app.example.test")?);
+        tx.write_all(&bytes[..1]).await?;
+        tx.flush().await?;
+        let (send, recv) = fixture
+            .endpoint_connection
+            .accept_stream()
+            .await
+            .map_err(io::Error::other)?;
+        let mut handling = std::pin::pin!(handler.handle(endpoint_stream(send, recv)));
+        assert!(futures_util::poll!(&mut handling).is_pending());
+
+        handler.services.replace(super::ServicesSnapshot::new(
+            vec![],
+            TerminationTlsConfigs::empty(),
+        ));
+        *handler.services.routing.write().unwrap() = Some(crate::EndpointRouting::Local);
+        tx.write_all(&bytes[1..]).await?;
+        tokio::select! {
+            result = &mut handling => result?,
+            _ = backend.accept() => panic!("removed Catch-all received the Visitor"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("handler stalled"),
+        }
+        assert_eq!(read_to_end(&mut rx, 16).await?, [0x15, 3, 3, 0, 2, 2, 0x70]);
+        Ok(())
     }
 
     #[tokio::test]

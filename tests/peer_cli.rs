@@ -1002,7 +1002,7 @@ async fn a_managed_connect_follows_its_own_input_and_reports_its_one_relay() {
     let material = generate_control_mtls_material("laptop");
     let addresses = three.addresses();
     let input = json!({
-        "relays": addresses,
+        "routing":{"policy":"local"},"relays": addresses,
         "peers": {"home": three.home.endpoint_identity.to_string()},
     });
     let control = FakeControl::start(&material, &[(&three.laptop.private_key_pem, input)]).await;
@@ -1414,7 +1414,7 @@ async fn managed_hosting_and_caller_sessions_are_independent_and_bounded_409_nev
         &[(
             &home.private_key_pem,
             json!({
-                "relays": [&relay_addr],
+                "routing":{"policy":"local"},"relays": [&relay_addr],
                 "peers": {"self-peer": home.endpoint_identity.to_string()},
             }),
         )],
@@ -1639,7 +1639,7 @@ async fn managed_hosting_reports_opted_in_service_inventory_across_sighup_caller
         &[(
             &home.private_key_pem,
             json!({
-                "relays": [&relay_addr],
+                "routing":{"policy":"assignment_only","assignments":[]}, "relays": [&relay_addr],
                 "peers": {"self-peer": home.endpoint_identity.to_string()},
             }),
         )],
@@ -2190,7 +2190,7 @@ async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup
         &[(
             &laptop.private_key_pem,
             json!({
-                "relays": [&relay_addr],
+                "routing":{"policy":"local"},"relays": [&relay_addr],
                 "peers": {"home": host_a.endpoint_identity.to_string()},
             }),
         )],
@@ -2285,7 +2285,7 @@ async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup
         &laptop.endpoint_identity,
         "rev-2",
         json!({
-            "relays": [&relay_addr],
+            "routing":{"policy":"local"},"relays": [&relay_addr],
             "peers": {"home": host_b.endpoint_identity.to_string()},
         }),
     );
@@ -2327,7 +2327,7 @@ async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup
         &laptop.endpoint_identity,
         "rev-3",
         json!({
-            "relays": [&relay_addr],
+            "routing":{"policy":"local"},"relays": [&relay_addr],
             "peers": {"home": host_a.endpoint_identity.to_string()},
         }),
     );
@@ -2339,7 +2339,7 @@ async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup
         &laptop.endpoint_identity,
         "rev-4",
         json!({
-            "relays": [&relay_addr],
+            "routing":{"policy":"local"},"relays": [&relay_addr],
             "peers": {"home": host_b.endpoint_identity.to_string()},
         }),
     );

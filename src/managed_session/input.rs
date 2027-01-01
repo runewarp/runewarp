@@ -34,9 +34,13 @@ pub struct RelayManagedInput {
     pub change_seq: Option<u64>,
 }
 
+mod routing;
+pub use routing::{CertificateSource, EndpointRouting, HostnameAssignment};
+
 /// Validated Endpoint role input from a Managed-session snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointManagedInput {
+    pub routing: EndpointRouting,
     pub relays: Vec<RelayAddress>,
     /// This caller's directory of names. It only resolves what this Endpoint calls and never
     /// admits anyone. Omitted means empty.
@@ -104,7 +108,9 @@ struct RawRelayTunnel {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawEndpointInput {
+struct RawEndpointInput<'a> {
+    #[serde(borrow)]
+    routing: Option<&'a serde_json::value::RawValue>,
     #[serde(default, deserialize_with = "present")]
     relays: Option<Vec<String>>,
     #[serde(default)]
@@ -308,7 +314,7 @@ fn parse_callers(
 }
 
 /// Decodes like [`decode_relay_input`].
-fn decode_endpoint_input(input: &str) -> Result<RawEndpointInput, InputError> {
+fn decode_endpoint_input(input: &str) -> Result<RawEndpointInput<'_>, InputError> {
     if !is_object(input) {
         return Err(InputError::MissingRelays);
     }
@@ -318,7 +324,7 @@ fn decode_endpoint_input(input: &str) -> Result<RawEndpointInput, InputError> {
 }
 
 /// Parse and validate Endpoint snapshot `input`, given as the raw JSON text of that object: the
-/// Relay addresses to maintain and the directory of peers this Endpoint may call by name.
+/// ordered Relay addresses, Visitor routing policy and directory of peers to call by name.
 pub fn parse_endpoint_input(
     input: &str,
     limits: &ManagedSessionLimits,
@@ -327,6 +333,7 @@ pub fn parse_endpoint_input(
     Ok(EndpointManagedInput {
         relays: parse_relays(raw.relays, limits)?,
         peers: parse_directory(raw.peers, limits)?,
+        routing: routing::parse(raw.routing, limits)?,
     })
 }
 
@@ -1380,10 +1387,15 @@ mod tests {
 
     #[test]
     fn endpoint_input_accepts_empty_relays() {
-        let input = parse_endpoint_input(json!({"relays": []}), &default_limits()).unwrap();
+        let input = parse_endpoint_input(
+            json!({"routing":{"policy":"local"},"relays": []}),
+            &default_limits(),
+        )
+        .unwrap();
         assert_eq!(
             input,
             EndpointManagedInput {
+                routing: crate::EndpointRouting::Local,
                 relays: vec![],
                 peers: Vec::new()
             }
@@ -1394,7 +1406,7 @@ mod tests {
     fn endpoint_input_parses_dns_optional_port_and_defaults_to_443() {
         let input = parse_endpoint_input(
             json!({
-                "relays": ["Tunnel.Example.Test.", "other.example.test:8443"],
+                "routing":{"policy":"local"},"relays": ["Tunnel.Example.Test.", "other.example.test:8443"],
                 "ignored": 1
             }),
             &default_limits(),
@@ -1419,7 +1431,7 @@ mod tests {
         assert!(matches!(
             parse_endpoint_input(
                 json!({
-                    "relays": ["tunnel.example.test", "Tunnel.Example.Test."]
+                    "routing":{"policy":"local"},"relays": ["tunnel.example.test", "Tunnel.Example.Test."]
                 }),
                 &default_limits(),
             )
@@ -1427,12 +1439,16 @@ mod tests {
             InputError::InvalidShape(message) if message.contains("duplicate")
         ));
         assert!(matches!(
-            parse_endpoint_input(json!({"relays": ["127.0.0.1"]}), &default_limits()).unwrap_err(),
+            parse_endpoint_input(
+                json!({"routing":{"policy":"local"},"relays": ["127.0.0.1"]}),
+                &default_limits()
+            )
+            .unwrap_err(),
             InputError::InvalidShape(_)
         ));
         assert!(matches!(
             parse_endpoint_input(
-                json!({"relays": ["https://tunnel.example.test"]}),
+                json!({"routing":{"policy":"local"},"relays": ["https://tunnel.example.test"]}),
                 &default_limits(),
             )
             .unwrap_err(),
@@ -1448,7 +1464,7 @@ mod tests {
         };
         let error = parse_endpoint_input(
             json!({
-                "relays": ["a.example.test", "b.example.test"]
+                "routing":{"policy":"local"},"relays": ["a.example.test", "b.example.test"]
             }),
             &limits,
         )
@@ -1500,7 +1516,11 @@ mod tests {
         let relays = (0..256)
             .map(|index| format!("{}:65535", longest_hostname(index)))
             .collect::<Vec<_>>();
-        let input = parse_endpoint_input(json!({"relays": relays}), &default_limits()).unwrap();
+        let input = parse_endpoint_input(
+            json!({"routing":{"policy":"local"},"relays": relays}),
+            &default_limits(),
+        )
+        .unwrap();
         assert_eq!(input.relays.len(), 256);
     }
     #[test]
@@ -1547,7 +1567,7 @@ mod tests {
         .unwrap();
         assert_eq!(input.tunnels.len(), 1);
         let input = super::parse_endpoint_input(
-            r#"{"relays":["a.example.test"],"x":{"y":[]}}"#,
+            r#"{"routing":{"policy":"local"},"relays":["a.example.test"],"x":{"y":[]}}"#,
             &default_limits(),
         )
         .unwrap();

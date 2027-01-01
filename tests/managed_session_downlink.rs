@@ -47,8 +47,7 @@ use common::{
     generate_control_mtls_material, write_control_ca_and_certs,
 };
 
-const ENDPOINT_SNAPSHOT_SSE: &str =
-    "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"relays\":[]}}\n\n";
+const ENDPOINT_SNAPSHOT_SSE: &str = "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"routing\":{\"policy\":\"local\"},\"relays\":[]}}\n\n";
 const RELAY_SNAPSHOT_SSE: &str =
     "event: snapshot\ndata: {\"revision\":\"rev-1\",\"input\":{\"tunnels\":[]}}\n\n";
 const REDIRECT_TARGET: &str = "/v1/endpoint/events/redirect-target";

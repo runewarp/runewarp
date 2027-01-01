@@ -1,6 +1,7 @@
 {
   "revision": "ep-8",
   "input": {
+    "routing": {"policy": "local"},
     "relays": []
   }
 }

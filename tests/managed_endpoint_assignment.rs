@@ -466,7 +466,7 @@ impl ManagedEndpointHarness {
     }
 
     fn push_assignment(&self, revision: &str, addresses: &[&str]) {
-        let input = json!({ "relays": addresses });
+        let input = json!({ "routing":{"policy":"local"},"relays": addresses });
         self.control
             .push_snapshot(snapshot_sse(revision, &input.to_string()));
     }
@@ -875,7 +875,7 @@ async fn managed_endpoint_fatal_worker_exits_the_runtime() {
 
     control.push_snapshot(snapshot_sse(
         "rev-fatal",
-        &json!({ "relays": ["localhost:9"] }).to_string(),
+        &json!({ "routing":{"policy":"local"},"relays": ["localhost:9"] }).to_string(),
     ));
     wait_for_applied(&mut event_rx, "rev-fatal").await;
     let result = timeout(Duration::from_secs(5), controller_task)
@@ -1438,7 +1438,7 @@ backend = "tcp://{}"
 
             control.push_snapshot(snapshot_sse(
                 "ep-1",
-                &format!(r#"{{"relays":["{relay_tunnel_addr}"]}}"#),
+                &format!(r#"{{"routing":{{"policy":"local"}},"relays":["{relay_tunnel_addr}"]}}"#),
             ));
             wait_until_visitor_ok(relay_visitor_addr, &backend_cert).await;
             assert_eq!(control.metrics.tls_accepts.load(Ordering::SeqCst), 1);
@@ -1512,7 +1512,7 @@ backend = "tcp://{}"
 
             control.push_snapshot(snapshot_sse(
                 "ep-2",
-                &format!(r#"{{"relays":["{relay_tunnel_addr}"]}}"#),
+                &format!(r#"{{"routing":{{"policy":"local"}},"relays":["{relay_tunnel_addr}"]}}"#),
             ));
             wait_until_visitor_ok(relay_visitor_addr, &backend_cert).await;
 
@@ -1705,4 +1705,108 @@ async fn managed_endpoint_empty_to_active_to_empty_converges_and_preserves_retir
 
     harness.shutdown().await;
     backend.1.abort();
+}
+
+#[tokio::test]
+async fn assignment_only_never_falls_through_to_the_local_catch_all() {
+    let (cert, key) = make_self_signed_cert(APP_HOSTNAME);
+    let backend = spawn_tls_backend(&cert, &key, *b"pong").await;
+    let mut harness = ManagedEndpointHarness::start(backend.0, cert.clone()).await;
+    let relay = harness.spawn_relay_instance().await;
+    let address = format!("localhost:{}", relay.tunnel_addr.port());
+    harness.push_assignment("local", &[&address]);
+    wait_until_visitor_ok(relay.visitor_addr, &cert).await;
+
+    let initial_dials = harness.dial_attempts();
+    let rejected = || async {
+        let error = timeout(
+            Duration::from_secs(3),
+            visitor_ping(relay.visitor_addr, &cert),
+        )
+        .await
+        .expect("Visitor received a response")
+        .expect_err("local backend answered");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(&rustls::Error::AlertReceived(
+                rustls::AlertDescription::UnrecognisedName
+            ))
+        );
+    };
+    let row = json!({"hostname":APP_HOSTNAME,"service":"svc-0","certificate_source":"supplied"});
+    for (revision, rows) in [("assigned", json!([row])), ("withdrawn", json!([]))] {
+        let input =
+            json!({"relays":[address],"routing":{"policy":"assignment_only","assignments":rows}});
+        harness
+            .control
+            .push_snapshot(snapshot_sse(revision, &input.to_string()));
+        wait_for_state_revision(&harness.control.metrics, revision).await;
+        rejected().await;
+    }
+    // A malformed replacement must neither enable local routing nor retire the assigned Relay.
+    let invalid = json!({
+        "relays":["other.example.com"],
+        "peers":{"home":"rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw"},
+        "routing":{"policy":"local","assignments":[row]}
+    });
+    harness
+        .control
+        .push_snapshot(snapshot_sse("invalid", &invalid.to_string()));
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = harness.event_rx.recv().await {
+            if matches!(event,ManagedSessionEvent::Rejected {revision} if revision=="invalid") {
+                return;
+            }
+        }
+        panic!("session ended");
+    })
+    .await
+    .unwrap();
+    rejected().await;
+    assert_eq!(harness.dial_attempts(), initial_dials);
+    harness.push_assignment("independent", &[&address]);
+    wait_for_state_revision(&harness.control.metrics, "independent").await;
+    wait_until_visitor_ok(relay.visitor_addr, &cert).await;
+    assert!(
+        harness
+            .control
+            .metrics
+            .state_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|body| body["revision"] != "invalid")
+    );
+    relay.close_remotely().await;
+    backend.1.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_session_cannot_start_workers_from_a_queued_snapshot() {
+    use futures_util::FutureExt;
+    use runewarp::{EndpointAssignmentAdapter, ManagedSessionLimits, RoleAdapter};
+    let (mut controller, mut adapter) = AddressController::for_managed(Arc::new(|_, _| {
+        panic!("cancelled session started an address worker")
+    }));
+    let input = |relays: &[&str]| {
+        EndpointAssignmentAdapter::parse_input(
+            &json!({"relays":relays, "routing":{"policy":"local"}}).to_string(),
+            &ManagedSessionLimits::default(),
+        )
+        .unwrap()
+    };
+    // Lose the old session after enqueue but before the controller runs.
+    assert!(
+        adapter
+            .apply(input(&["old.example.com"]))
+            .now_or_never()
+            .is_none()
+    );
+    let runner = tokio::spawn(async move { controller.run().await });
+    adapter.apply(input(&[])).await.unwrap();
+    drop(adapter);
+    runner.await.unwrap().unwrap();
 }

@@ -101,6 +101,10 @@ Runewarp keeps public routing authority on the Relay:
 
 That keeps public hostname ownership explicit even when the Endpoint uses a different local routing shape.
 
+A Managed Endpoint starts without Visitor routing permission. The Address controller installs the [routing policy](managed.md#endpoint-input) before starting workers for the same Revision. A Visitor needs local routing permission both when the Endpoint captures the Services snapshot and after it reads SNI. A grant during intake cannot expose a Service removed before that grant. A local reload replaces Services independently and cannot change the policy. Static Endpoints and Managed Endpoints with local routing use the shapes below.
+
+Under **Assignment-only routing**, each **Hostname assignment** keeps the Service name and certificate source together. Assignments reject overlaps, including exact names under a wildcard. Core stores the validated set in memory and refuses all new Visitors under this policy, even when the set is empty. Existing streams keep the Service they selected.
+
 ## Supported routing shapes
 
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |
@@ -236,7 +240,7 @@ A Visitor that was routed under the previous snapshot but not yet placed when a 
 
 An Endpoint instance holds its validated Services and their Terminate-mode TLS configs as one **Services snapshot**. Every Tunnel connection of the instance shares it, in both modes. A `SIGHUP` [config reload](configuration.md#endpoint-reload) builds a candidate off the async worker: it re-reads `config.toml` and every Service's `cert-file` and `key-file`, then swaps the snapshot whole, or rejects the candidate and keeps the running one. With `[acme]`, each Endpoint ACME hostname has its own runtime, and its TLS configs, whose resolver picks up each certificate the runtime issues or renews, carry over into the new snapshot while the hostname stays. The reload builds runtimes for added hostnames before it applies anything, starts them beside the swap, and stops the renewal tasks of removed hostnames, waiting for each to end.
 
-Each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
+With local routing permission, each Visitor stream loads the snapshot once, when the Endpoint accepts it, and holds it until the stream ends:
 
 - a stream open before the swap finishes on its old Service: its backend, TLS mode, `visitor-tcp-proxy-protocol` setting and Terminate-mode certificate
 - a stream accepted after the swap selects its Service from the new snapshot, so a removed hostname is rejected as `no_service`

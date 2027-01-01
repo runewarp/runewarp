@@ -18,6 +18,8 @@ control = "control.example.com"
 # metrics-listeners = ["127.0.0.1:9101"]
 # graceful-shutdown-duration = "60s"
 
+# This example requires Control to send routing.policy = local. Assignment-only routing
+# refuses every new Visitor, even with a matching local rule. See docs/managed.md.
 # The Catch-all Service ("*") passes the TLS of every assigned hostname no named Service lists
 # through. Add [[service]] blocks with visitor-hostnames beside it to route those elsewhere.
 [[service]]

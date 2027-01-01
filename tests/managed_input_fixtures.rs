@@ -140,6 +140,27 @@ fn endpoint_snapshot_fixture_keeps_relay_order_and_parses_the_directory() {
             "relay-c.example.com:443",
         ]
     );
+    let runewarp::EndpointRouting::AssignmentOnly(rows) = input.routing else {
+        panic!("expected assignments")
+    };
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].hostname.to_string(), "app.example.com");
+    assert_eq!(rows[0].service, "web");
+    assert_eq!(
+        rows[0].certificate_source,
+        runewarp::CertificateSource::Provider {
+            wildcard: "*.example.com".parse().unwrap()
+        }
+    );
+    assert_eq!(rows[1].hostname.to_string(), "*.preview.example.com");
+    assert_eq!(
+        rows[1].certificate_source,
+        runewarp::CertificateSource::Supplied
+    );
+    assert_eq!(
+        rows[2].certificate_source,
+        runewarp::CertificateSource::Acme
+    );
     let mut peers: Vec<_> = input
         .peers
         .iter()
@@ -161,4 +182,72 @@ fn endpoint_empty_snapshot_fixture_parses_an_empty_assignment_and_directory() {
     let input = parse_endpoint_input(fixture_input("endpoint-snapshot-empty.json")).unwrap();
     assert!(input.relays.is_empty());
     assert!(input.peers.is_empty());
+}
+
+#[test]
+fn endpoint_requires_explicit_routing_even_without_names() {
+    for input in [
+        serde_json::json!({"relays":[]}),
+        serde_json::json!({"relays":[],"routing":null}),
+        serde_json::json!({"relays":[],"routing":{"policy":"assignment_only"}}),
+        serde_json::json!({"relays":[],"routing":{"policy":"local","assignments":[{}]}}),
+    ] {
+        assert!(parse_endpoint_input(input).is_err());
+    }
+}
+
+#[test]
+fn endpoint_rejects_ambiguous_or_invalid_assignments() {
+    use serde_json::json;
+    let row = |name: &str| json!({"hostname":name,"service":"web","certificate_source":"supplied"});
+    let snapshot = |rows: Value| json!({"relays":[],"routing":{"policy":"assignment_only","assignments":rows}});
+    for rows in [
+        json!([row("A.example.com."), row("a.example.com")]),
+        json!([row("*.example.com"), row("*.EXAMPLE.com.")]),
+        json!([row("*.example.com"), row("a.example.com")]),
+        json!([row("a.example.com"), row("*.example.com")]),
+        json!([row("**.example.com")]),
+        json!([row("*.com")]),
+        json!([row("*")]),
+        json!([row("127.0.0.1")]),
+        json!([["app.example.com", "web", "supplied"]]),
+    ] {
+        assert!(
+            parse_endpoint_input(snapshot(rows.clone())).is_err(),
+            "{rows}"
+        );
+    }
+    for (key, bad) in [
+        ("service", json!("Bad Name")),
+        ("certificate_source", json!("unknown")),
+        ("certificate_source", json!("provider")),
+        ("provider_wildcard", Value::Null),
+        ("provider_wildcard", json!("*.example.com")),
+    ] {
+        let mut assignment = row("app.example.com");
+        assignment[key] = bad;
+        assert!(parse_endpoint_input(snapshot(json!([assignment]))).is_err());
+    }
+    for (name, pattern) in [
+        ("app.example.com", "app.example.com"),
+        ("example.com", "*.example.com"),
+        ("a.b.example.com", "*.example.com"),
+        ("*.example.com", "*.example.com"),
+    ] {
+        let mut assignment = row(name);
+        assignment["certificate_source"] = json!("provider");
+        assignment["provider_wildcard"] = json!(pattern);
+        assert!(parse_endpoint_input(snapshot(json!([assignment]))).is_err());
+    }
+    let mut wildcard = row("*.example.com");
+    wildcard["certificate_source"] = json!("acme");
+    assert!(parse_endpoint_input(snapshot(json!([wildcard]))).is_err());
+    assert!(
+        parse_endpoint_input(snapshot(json!([
+            row("*.example.com"),
+            row("example.com"),
+            row("a.b.example.com")
+        ])))
+        .is_ok()
+    );
 }

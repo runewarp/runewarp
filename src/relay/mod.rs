@@ -504,7 +504,7 @@ impl Relay {
         );
         let tunnel_router = TunnelRouter::from_authorization_with_admission(
             config.authorization,
-            admission_policy.tunnel_connections(),
+            &admission_policy,
             metrics.clone(),
         )?;
         let redirect_proxy = (

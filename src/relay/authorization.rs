@@ -278,6 +278,10 @@ impl AuthorizationSnapshot {
         tunnels
     }
 
+    pub(super) fn shares_visitor_capacity(&self) -> bool {
+        self.peers.shared_visitors
+    }
+
     pub fn tunnel_count(&self) -> usize {
         self.tunnel_count
     }
@@ -461,6 +465,7 @@ struct PeerIndex {
     /// Every key that may call at least one Tunnel.
     identities: HashSet<EndpointIdentity>,
     visitor_tunnels: HashSet<usize>,
+    shared_visitors: bool,
 }
 
 impl PeerIndex {
@@ -555,12 +560,14 @@ fn build_authorization_maps(
     let trusted = endpoint_identity_to_tunnel.keys().cloned();
     let peers = {
         let callers = index_callers(peers)?;
+        let visitor_tunnels: HashSet<_> = public_hostname_to_tunnel
+            .entries()
+            .map(|(_, index)| *index)
+            .collect();
         PeerIndex {
             identities: callers.iter().flatten().flatten().cloned().collect(),
-            visitor_tunnels: public_hostname_to_tunnel
-                .entries()
-                .map(|(_, index)| *index)
-                .collect(),
+            shared_visitors: visitor_tunnels.len() >= 2,
+            visitor_tunnels,
             callers,
         }
     };

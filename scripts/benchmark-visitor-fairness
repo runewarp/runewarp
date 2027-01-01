@@ -137,5 +137,5 @@ File.write("#{root}/summary.json", JSON.pretty_generate(report))
   window = report.fetch(phase)
   puts "#{phase.capitalize}   A #{VisitorFairness.result(window[:a])}   B #{VisitorFairness.result(window[:b])}"
 end
-puts "Intake drops #{report[:intake_drops].values.sum}, pending drops #{report[:pending_drops]}, active drops #{report[:active_drops]}, open timeouts #{report[:open_timeouts]}"
+puts "Intake drops #{report[:intake_drops].values.sum}, global pending drops #{report[:pending_drops]}, per-Tunnel pending drops #{report[:tunnel_pending_drops]}, active drops #{report[:active_drops]}, open timeouts #{report[:open_timeouts]}"
 puts "Check occupancy, credit and failures in #{root}/summary.json"

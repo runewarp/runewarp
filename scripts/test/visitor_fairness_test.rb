@@ -34,6 +34,15 @@ class VisitorFairnessTest < Minitest::Test
       assert_equal 4, report[:active_drops]
       assert_equal 5, report[:tunnel_pending_drops]
       assert_equal 15, report[:admission_rejections]
+
+      # Earlier runs predate per-Tunnel admission.
+      save.call("relay-0.counts", {"admission_by_limit" => [1, 2, 0, 3, 4, 0, 0, 0, 0, 0, 0],
+                                 "admission_rejections" => 10, "relay_open_timeouts" => 0})
+      baseline = VisitorFairness.report(root)
+      assert_equal 3, baseline[:pending_drops]
+      assert_equal 4, baseline[:active_drops]
+      assert_equal 0, baseline[:tunnel_pending_drops]
+      assert_equal 10, baseline[:admission_rejections]
     end
   end
 

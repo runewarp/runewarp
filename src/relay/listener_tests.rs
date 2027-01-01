@@ -1,5 +1,6 @@
 //! Real sockets exercise shared admission across independently bound addresses.
 use super::*;
+use crate::capacity_benchmark::visitor_echoed;
 use crate::{Endpoint, EndpointConnectConfig, RelayTunnelConfig};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -606,13 +607,7 @@ async fn full_pool(limit: AdmissionLimit) -> Result<(), Box<dyn std::error::Erro
                 tokio::task::yield_now().await;
             }
             // With only one slot, even another Visitor on the same Tunnel hits the global limit.
-            let err = connect_visitor(public, busy, 5)
-                .await
-                .expect_err("full pending pool");
-            assert!(matches!(
-                err.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-            ));
+            assert!(!visitor_echoed(public, busy, 5).await?);
             Some(task)
         } else {
             None
@@ -749,7 +744,7 @@ async fn busy_members_share_one_pending_limit_across_names_and_listeners()
         // each decision before offering the next, then return both busy credits.
         let mut waiters = Vec::new();
         for i in 0..4 {
-            waiters.push(tokio::spawn(connect_visitor(
+            waiters.push(tokio::spawn(visitor_echoed(
                 public[i % 2],
                 names[i % 2].clone(),
                 i + 3,
@@ -773,15 +768,10 @@ async fn busy_members_share_one_pending_limit_across_names_and_listeners()
         drop((first, second));
         let mut echoes = 0;
         for (index, waiter) in waiters.into_iter().enumerate() {
-            match waiter.await? {
-                Ok(_) => echoes += 1,
-                Err(err) => {
-                    assert_eq!(index, 3);
-                    assert!(matches!(
-                        err.kind(),
-                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                    ));
-                }
+            if waiter.await?? {
+                echoes += 1;
+            } else {
+                assert_eq!(index, 3);
             }
         }
         connect_visitor(public[0], names[0].clone(), 9).await?;
@@ -853,13 +843,7 @@ async fn one_busy_tunnel_leaves_room_beside_links_but_two_can_fill_global_capaci
         while pending() != Some(6.) {
             tokio::task::yield_now().await;
         }
-        let err = connect_visitor(public, b.clone(), 9)
-            .await
-            .expect_err("global saturation");
-        assert!(matches!(
-            err.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-        ));
+        assert!(!visitor_echoed(public, b.clone(), 9).await?);
         drop((load, second));
         while let Some(result) = waits.join_next().await {
             result??;

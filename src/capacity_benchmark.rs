@@ -244,6 +244,23 @@ pub(crate) async fn connect_visitor(
     echo(target, hello, index, &mut "dial").await
 }
 
+/// Only a close before the first byte counts as a silent refusal.
+pub(crate) async fn visitor_echoed(
+    target: SocketAddr,
+    hello: Vec<u8>,
+    index: usize,
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+    let mut stage = "dial";
+    match echo(target, hello, index, &mut stage).await {
+        Ok(_) => Ok(true),
+        Err(e) if stage == "first byte" && matches!(e.kind(), UnexpectedEof | ConnectionReset) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn attempt(
     target: SocketAddr,
     hello: Vec<u8>,

@@ -6,6 +6,7 @@
       "assignments": [
         {"hostname": "App.Example.com.", "service": "web", "certificate_source": "provider", "provider_wildcard": "*.Example.com."},
         {"hostname": "*.Preview.Example.com.", "service": "web", "certificate_source": "supplied"},
+        {"hostname": "api.example.com", "service": "api", "certificate_source": "supplied"},
         {"hostname": "api.other.example", "service": "api", "certificate_source": "acme"}
       ]
     },

@@ -245,6 +245,7 @@ Both Endpoint session roles require `routing` as part of the [marker 2 cutover](
   "assignments": [
     {"hostname":"app.example.com","service":"web","certificate_source":"provider","provider_wildcard":"*.example.com"},
     {"hostname":"*.preview.example.com","service":"web","certificate_source":"supplied"},
+    {"hostname":"api.example.com","service":"api","certificate_source":"supplied"},
     {"hostname":"api.other.example","service":"api","certificate_source":"acme"}
   ]
 }
@@ -254,7 +255,25 @@ Both Endpoint session roles require `routing` as part of the [marker 2 cutover](
 - `hostname` follows the same normalization and single-label wildcard rules as `visitor_hostnames`. Reject duplicate patterns and any exact name covered by an assigned wildcard, even on the same Service. A wildcard excludes its parent and deeper descendants.
 - `service` is a local Service name of 1 to 63 lowercase ASCII letters, digits or interior hyphens. An assignment conveys no target, local consent, TLS mode or Peer access.
 - `certificate_source` is required. Use `supplied` for exact or wildcard names, `acme` for exact names, or `provider` for exact names with a required `provider_wildcard` matching that one-label child. Omit `provider_wildcard` otherwise. A certificate wildcard grants no sibling routes.
-- Core validates the whole Revision before applying it. It retains the previous input and sends no acknowledgment for a malformed replacement. An applied assignment-only snapshot still refuses every new Visitor, including local matches. It neither opens a backend nor requests certificates. An acknowledgment confirms input acceptance only.
+- Core validates the whole Revision before applying it. It retains the previous input and sends no acknowledgment for a malformed replacement. An acknowledgment confirms input acceptance only.
+
+For example, add these Services to the Managed Endpoint configuration. Each backend must terminate TLS and present the certificate for its assigned names.
+
+```toml
+[[service]]
+name = "web"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8443"
+
+[[service]]
+name = "api"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:9443"
+```
+
+With the Relay grants in place, `a.preview.example.com` reaches port 8443 and `api.example.com` reaches 9443. Only `supplied` supports passthrough. The Endpoint refuses `app.example.com` and `api.other.example` because assigned provider and ACME termination are unavailable. It requests no certificates and never tries local rules, another certificate or another TLS mode. The Relay still handles HTTP redirects independently.
+
+Publish after the Service opts in. A missing or opted-out Service gets no route. Withdrawing a row, changing its Service or certificate source, or successfully removing or opting out the Service closes its assigned streams. Control loss alone leaves accepted routes in memory. Local removal works offline, and restoring consent needs a fresh snapshot even if the Revision repeats on reconnect. A rejected reload leaves routes intact and cannot prevent later withdrawal. Peer access still follows local `allow-peers`.
 
 ### Mirroring Static config
 
@@ -560,6 +579,7 @@ Successful response: `204` with an empty body.
 | Relay snapshot at every count limit with the longest values | Applied | `tests/managed_session_apply.rs` |
 | Competing hosting `runewarp run` receiving `409 Conflict` while an incumbent host and concurrent `runewarp connect` callers share the key | Competing host exits nonzero after 5 bounded attempts; incumbent host and callers keep serving | `src/managed_session/contract/tests.rs`, `tests/peer_cli.rs` |
 | Endpoint `empty -> active -> empty` assignment on one hosting session | Zero Relay dials on empty, converged empty state `{"revision":...,"relays":{},"services":{"seq":...,"names":[]}}`, active traffic, and preserved `Retiring` connection until remote close | `tests/managed_endpoint_assignment.rs` |
+| Assigned Visitor passthrough through a loopback Relay and Control fixture | Exact and one-label wildcard SNI, competing local rules, unavailable TLS, reassignment, withdrawal, offline reload, reconnect and a surviving private flow. These tests exercise local sockets, not a deployed Control server. | `tests/peer_cli.rs` |
 | Hosting Service inventory across `SIGHUP` opt-in, rejected/oversized reload, caller churn, stale session PUT (`409`), opt-out, periodic refresh, and reconnect | Sorted opted-in names only (never private Services, backends, paths, keys, or policies), 64 KiB pre-activation cap without truncation, monotonic per-session `seq` reset to `1` on reconnect, caller omission | `src/managed_session/state.rs`, `src/endpoint/config_reload.rs`, `tests/managed_session_apply.rs`, `tests/peer_cli.rs` |
 | Ordered Relay withdrawal completion across disconnect before, during, and after apply, reconnect with equal Revision, stale session and overlapping/replaced generation reports (`409`), repeated withdrawal after identical regrant, coalescing, supersession, and held affected forwarding | `completed_change_seq` emitted only after both affected public Visitor work and private Endpoint link forwarding end locally, cancel-safe commit across disconnect, no premature completion or old-revision/new-state pairing, unrelated traffic preserved (fixture verification against stand-in Control servers, separate from live Control verification) | `tests/managed_session_apply.rs`, `src/relay/join/tests/peers/managed/revisions.rs`, `tests/managed_relay_authorization.rs` |
 

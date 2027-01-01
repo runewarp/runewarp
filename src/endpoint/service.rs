@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
+use tokio::sync::watch;
 
 use super::TerminationTlsConfigs;
 use crate::hostname::PublicHostnameMap;
@@ -104,50 +106,186 @@ impl ServicesSnapshot {
     }
 }
 
-/// The Endpoint's current [`ServicesSnapshot`], shared by every Tunnel connection. A config
-/// reload replaces it whole; streams that already loaded the old one keep it.
+/// Capture the routing permission before intake. Only local routes can use local TLS configs.
 #[derive(Clone)]
-pub(crate) struct LiveServices {
-    local: Arc<RwLock<Arc<ServicesSnapshot>>>,
-    pub(crate) routing: Arc<RwLock<Option<crate::EndpointRouting>>>,
+pub(super) enum VisitorServices {
+    Local(Arc<ServicesSnapshot>),
+    Assigned(Arc<PublicHostnameMap<AssignedService>>),
+    Waiting,
+}
+
+pub(super) struct AssignedService {
+    backend: String,
+    withdrawn: watch::Receiver<()>,
+}
+
+pub(super) enum VisitorRoute<'a> {
+    Terminate(&'a ServiceConfig, &'a TerminationTlsConfigs),
+    Passthrough {
+        backend: std::borrow::Cow<'a, str>,
+        proxy: bool,
+        withdrawn: Option<watch::Receiver<()>>,
+    },
+}
+
+struct State {
+    // Only this map owns senders. Dropping a grant permanently closes its receivers,
+    // even if the same name is immediately reassigned.
+    grants: HashMap<(PublicHostnamePattern, String), watch::Sender<()>>,
+
+    local: Arc<ServicesSnapshot>,
+    managed: BTreeMap<String, String>,
+    visitors: VisitorServices,
+}
+
+impl State {
+    fn resolve_grants(&mut self) {
+        let mut routes = PublicHostnameMap::default();
+        for ((pattern, name), sender) in &self.grants {
+            let _ = routes.insert(
+                pattern.clone(),
+                AssignedService {
+                    backend: self.managed[name].clone(),
+                    withdrawn: sender.subscribe(),
+                },
+            );
+        }
+        self.visitors = VisitorServices::Assigned(Arc::new(routes));
+    }
+}
+
+/// Serialize Control publication with local consent changes across every Tunnel connection.
+#[derive(Clone)]
+pub(crate) struct LiveServices(Arc<RwLock<State>>);
+
+impl fmt::Debug for LiveServices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveServices").finish_non_exhaustive()
+    }
 }
 
 impl LiveServices {
     pub(crate) fn new(snapshot: ServicesSnapshot) -> Self {
-        Self::with_routing(snapshot, Some(crate::EndpointRouting::Local))
+        Self::with_routing(snapshot, &BTreeMap::new(), true)
     }
 
     pub(crate) fn with_routing(
         snapshot: ServicesSnapshot,
-        routing: Option<crate::EndpointRouting>,
+        managed: &BTreeMap<String, String>,
+        local_allowed: bool,
     ) -> Self {
-        Self {
-            local: Arc::new(RwLock::new(Arc::new(snapshot))),
-            routing: Arc::new(RwLock::new(routing)),
+        let local = Arc::new(snapshot);
+        let visitors = if local_allowed {
+            VisitorServices::Local(local.clone())
+        } else {
+            VisitorServices::Waiting
+        };
+        Self(Arc::new(RwLock::new(State {
+            local,
+            managed: managed.clone(),
+            grants: HashMap::new(),
+            visitors,
+        })))
+    }
+
+    pub(crate) fn publish(&self, policy: crate::EndpointRouting) {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        match policy {
+            crate::EndpointRouting::Local => {
+                state.grants.clear();
+                state.visitors = VisitorServices::Local(state.local.clone());
+            }
+            crate::EndpointRouting::AssignmentOnly(rows) => {
+                let mut grants = HashMap::new();
+                for row in rows {
+                    // The backend supplies TLS. No assigned termination source is available.
+                    if row.certificate_source != crate::CertificateSource::Supplied
+                        || !state.managed.contains_key(&row.service)
+                    {
+                        continue;
+                    }
+                    let key = (row.hostname, row.service);
+                    let sender = state
+                        .grants
+                        .remove(&key)
+                        .unwrap_or_else(|| watch::Sender::new(()));
+                    grants.insert(key, sender);
+                }
+                state.grants = grants;
+                state.resolve_grants();
+            }
         }
     }
 
-    /// Pin local Services only while their use is permitted. A later grant must never
-    /// authorize a snapshot that was already removed before the grant arrived.
-    pub(crate) fn load_for_visitor(&self) -> Option<Arc<ServicesSnapshot>> {
-        let routing = self.routing.read().unwrap_or_else(PoisonError::into_inner);
-        matches!(*routing, Some(crate::EndpointRouting::Local)).then(|| self.load())
+    pub(super) fn load_for_visitor(&self) -> VisitorServices {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .visitors
+            .clone()
     }
 
-    /// Check after reading SNI. A local reload cannot restore routing permission.
-    pub(crate) fn permits_local(&self) -> bool {
-        matches!(
-            *self.routing.read().unwrap_or_else(PoisonError::into_inner),
-            Some(crate::EndpointRouting::Local)
-        )
+    pub(super) fn resolve<'a>(
+        &self,
+        accepted: &'a mut VisitorServices,
+        name: &PublicHostname,
+    ) -> Option<VisitorRoute<'a>> {
+        match accepted {
+            VisitorServices::Assigned(routes) => {
+                let assigned = routes.get(name.as_str())?;
+                assigned.withdrawn.has_changed().ok()?;
+                let route = VisitorRoute::Passthrough {
+                    backend: assigned.backend.clone().into(),
+                    proxy: false,
+                    withdrawn: Some(assigned.withdrawn.clone()),
+                };
+                // A long-lived proxy only needs its own target and cancellation signal.
+                *accepted = VisitorServices::Waiting;
+                Some(route)
+            }
+            VisitorServices::Local(snapshot)
+                if matches!(self.load_for_visitor(), VisitorServices::Local(_)) =>
+            {
+                let service = snapshot.select(name)?;
+                Some(match service.tls_mode {
+                    EndpointTlsMode::Terminate => VisitorRoute::Terminate(service, snapshot.tls()),
+                    EndpointTlsMode::Passthrough => VisitorRoute::Passthrough {
+                        backend: service.backend_address.as_str().into(),
+                        proxy: service.proxy_protocol.is_some(),
+                        withdrawn: None,
+                    },
+                })
+            }
+            _ => None,
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn load(&self) -> Arc<ServicesSnapshot> {
-        Arc::clone(&self.local.read().unwrap_or_else(PoisonError::into_inner))
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local
+            .clone()
     }
 
-    pub(crate) fn replace(&self, snapshot: ServicesSnapshot) {
-        *self.local.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+    pub(crate) fn replace(&self, snapshot: ServicesSnapshot, managed: &BTreeMap<String, String>) {
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        state.local = Arc::new(snapshot);
+        state.managed = managed.clone();
+        match state.visitors {
+            VisitorServices::Local(_) => {
+                state.visitors = VisitorServices::Local(state.local.clone())
+            }
+            VisitorServices::Assigned(_) => {
+                // A reload may narrow a publication, never restore a removed grant.
+                state
+                    .grants
+                    .retain(|(_, name), _| managed.contains_key(name));
+                state.resolve_grants();
+            }
+            VisitorServices::Waiting => {}
+        }
     }
 }
 

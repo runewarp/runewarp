@@ -18,17 +18,18 @@ control = "control.example.com"
 # metrics-listeners = ["127.0.0.1:9101"]
 # graceful-shutdown-duration = "60s"
 
-# This example requires Control to send routing.policy = local. Assignment-only routing
-# refuses every new Visitor, even with a matching local rule. See docs/managed.md.
-# The Catch-all Service ("*") passes the TLS of every assigned hostname no named Service lists
-# through. Add [[service]] blocks with visitor-hostnames beside it to route those elsewhere.
+# With routing.policy = local, the Catch-all passes admitted TLS through to port 443
+# unless another local Service matches. Assignment-only routing ignores all local
+# hostname rules, including this Catch-all, even when no names are assigned.
 [[service]]
 name = "default"
 visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:443"
 
-# Optional local opt-in for a named TCP Service. This grants no access.
-# The Catch-all above still handles unmatched traffic. Save and send SIGHUP to reload.
+# For assignment_only, uncomment this Service and send SIGHUP. Control can then
+# assign web an exact name or single-label wildcard with certificate_source = supplied.
+# The backend on port 8443 must serve TLS. Removing web or its opt-in closes its
+# assigned streams even offline. Restoring it needs a fresh assignment. See docs/managed.md.
 # [[service]]
 # name = "web"
 # managed-hostnames = true

@@ -31,6 +31,7 @@ const STEP: Duration = Duration::from_secs(10);
 
 /// An in-process Static Relay for `localhost`.
 struct TestRelay {
+    visitor: SocketAddr,
     port: u16,
     metrics: SocketAddr,
     certificate_pem: String,
@@ -45,6 +46,13 @@ impl Drop for TestRelay {
 
 /// One Tunnel per entry: who hosts on it, and who may call it.
 async fn start_relay(tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])]) -> TestRelay {
+    start_relay_with_names(tunnels, &[]).await
+}
+
+async fn start_relay_with_names(
+    tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])],
+    names: &[&str],
+) -> TestRelay {
     let certified = generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let certificate_pem = certified.cert.pem();
     let hostname = RelayHostname::try_from("localhost").unwrap();
@@ -53,7 +61,7 @@ async fn start_relay(tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])]) -> T
         .map(|(host, callers)| {
             let tunnel = RelayTunnelConfig {
                 id: None,
-                public_hostnames: Vec::new(),
+                public_hostnames: names.iter().map(|name| name.parse().unwrap()).collect(),
                 authorized_endpoint_identities: vec![(*host).clone()],
                 http_redirect: false,
                 visitor_networks: None,
@@ -84,6 +92,7 @@ async fn start_relay(tunnels: &[(&EndpointIdentity, &[&EndpointIdentity])]) -> T
     .await
     .unwrap();
     TestRelay {
+        visitor: relay.visitor_addr().unwrap(),
         port: relay.tunnel_addr().unwrap().port(),
         metrics: relay.metrics_addr().unwrap(),
         certificate_pem,
@@ -2513,4 +2522,362 @@ async fn managed_persistent_forwards_stay_pinned_across_directory_updates_sighup
         String::from_utf8_lossy(&allowed_newcomer.stderr)
     );
     assert_eq!(allowed_newcomer.stdout, b"open-a:welcome");
+}
+
+type AssignedVisit = (
+    tokio_rustls::client::TlsStream<TcpStream>,
+    tokio_rustls::server::TlsStream<TcpStream>,
+);
+
+/// Trust only the expected backend's certificate and exchange application data through the Relay.
+async fn assigned_visit(relay: &TestRelay, name: &str, backend: &TcpListener) -> AssignedVisit {
+    let certified = generate_simple_self_signed(vec![name.to_owned()]).unwrap();
+    let cert = CertificateDer::from(certified.cert);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let client = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let server = tokio_rustls::TlsAcceptor::from(Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            )
+            .unwrap(),
+    ));
+    timeout(STEP, async {
+        let tcp = TcpStream::connect(relay.visitor).await.unwrap();
+        let (mut visitor, mut target) = tokio::try_join!(
+            client.connect(name.to_owned().try_into().unwrap(), tcp),
+            async { server.accept(backend.accept().await?.0).await }
+        )
+        .unwrap();
+        target.write_all(b"reply").await.unwrap();
+        let mut reply = [0; 5];
+        visitor.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        (visitor, target)
+    })
+    .await
+    .expect("assigned TLS handshake and reply")
+}
+
+#[tokio::test]
+async fn managed_assigned_sni_tracks_publication_and_local_consent() {
+    let home = generate_endpoint_identity().unwrap();
+    let relay = start_relay_with_names(
+        &[(&home.endpoint_identity, &[&home.endpoint_identity])],
+        &[
+            "*.example.test",
+            "*.preview.example.test",
+            "*.sub.preview.example.test",
+        ],
+    )
+    .await;
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let material = generate_control_mtls_material("assigned");
+    let input = json!({"relays":[address(&relay)],"routing":{"policy":"assignment_only","assignments":[
+        {"hostname":"App.Example.Test.","service":"web","certificate_source":"supplied"},
+        {"hostname":"*.preview.example.test","service":"api","certificate_source":"supplied"}
+    ]}});
+    let control = FakeControl::start(&material, &[(&home.private_key_pem, input.clone())]).await;
+    let header = format!(
+        "control = \"localhost:{}\"\nca-file = \"relay-ca.pem\"\nidentity-key = \"identity.key\"\n",
+        control.port
+    );
+    let config = format!(
+        "{header}[[service]]\nname = \"web\"\nbackend = \"tcp://{}\"\nmanaged-hostnames = true\n[[service]]\nname = \"api\"\nbackend = \"tcp://{}\"\nmanaged-hostnames = true\n",
+        web.local_addr().unwrap(),
+        api.local_addr().unwrap()
+    );
+    let site = Site::trusting(
+        &home,
+        &format!("{}{}", relay.certificate_pem, material.ca_cert_pem),
+        &config,
+    );
+    let run = site.run_until("status=converged").await;
+    let exact = assigned_visit(&relay, "app.example.test", &web).await;
+    let mut child = assigned_visit(&relay, "one.preview.example.test", &api).await;
+    let competing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!(
+        r#"[[service]]
+name = "local"
+visitor-hostnames = ["app.example.test", "*.example.test"]
+backend = "tcp://{0}"
+[[service]]
+name = "catch"
+visitor-hostnames = ["*"]
+backend = "tcp://{0}"
+"#,
+        competing.local_addr().unwrap()
+    );
+    let combined = format!("{config}{local}");
+    assert!(
+        run.reload(&site, &combined, 0)
+            .await
+            .contains("outcome=applied")
+    );
+    let mut second = assigned_visit(&relay, "app.example.test", &web).await;
+    for name in [
+        "preview.example.test",
+        "two.sub.preview.example.test",
+        "sibling.example.test",
+    ] {
+        refused_visit(&relay, name).await;
+    }
+
+    assert!(
+        run.reload(&site, "invalid =", 1)
+            .await
+            .contains("outcome=rejected")
+    );
+    still_open(&mut child).await;
+    still_open(&mut second).await;
+    let mut edited = input.clone();
+    edited["routing"]["assignments"][0]["service"] = json!("api");
+    control.update_input(&home.endpoint_identity, "edit", edited.clone());
+    await_revision(&control, "edit").await;
+    closed_visit(exact).await;
+    closed_visit(second).await;
+    still_open(&mut child).await;
+    let redirected = assigned_visit(&relay, "app.example.test", &api).await;
+
+    let mut suspended = edited.clone();
+    suspended["routing"]["assignments"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    control.update_input(&home.endpoint_identity, "suspended", suspended);
+    await_revision(&control, "suspended").await;
+    closed_visit(redirected).await;
+    refused_visit(&relay, "app.example.test").await;
+    still_open(&mut child).await;
+
+    for (revision, source) in [
+        ("acme", "acme"),
+        ("provider", "provider"),
+        ("missing", "supplied"),
+    ] {
+        let mut denied = edited.clone();
+        let row = &mut denied["routing"]["assignments"][0];
+        row["certificate_source"] = json!(source);
+        if source == "provider" {
+            row["provider_wildcard"] = json!("*.example.test");
+        }
+        if revision == "missing" {
+            row["service"] = json!("absent");
+        }
+        control.update_input(&home.endpoint_identity, revision, denied);
+        await_revision(&control, revision).await;
+        refused_visit(&relay, "app.example.test").await;
+    }
+    control.update_input(
+        &home.endpoint_identity,
+        "empty",
+        json!({"relays":[address(&relay)],"routing":{"policy":"assignment_only","assignments":[]}}),
+    );
+    await_revision(&control, "empty").await;
+    closed_visit(child).await;
+    refused_visit(&relay, "app.example.test").await;
+    refused_visit(&relay, "one.preview.example.test").await;
+    for listener in [&web, &api, &competing] {
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "unexpected backend contact"
+        );
+    }
+}
+
+async fn await_revision(control: &FakeControl, revision: &str) {
+    timeout(STEP, async {
+        while !control
+            .reports()
+            .iter()
+            .any(|report| report.state["revision"] == revision)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no state report");
+}
+
+async fn refused_visit(relay: &TestRelay, name: &str) {
+    let mut visitor = TcpStream::connect(relay.visitor).await.unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut client =
+        rustls::ClientConnection::new(Arc::new(config), name.to_owned().try_into().unwrap())
+            .unwrap();
+    let mut hello = vec![];
+    client.write_tls(&mut hello).unwrap();
+    visitor.write_all(&hello).await.unwrap();
+    let mut alert = [0; 7];
+    timeout(STEP, visitor.read_exact(&mut alert))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alert, [21, 3, 3, 0, 2, 2, 112], "{name}");
+}
+
+async fn still_open(
+    (visitor, backend): &mut (
+        impl tokio::io::AsyncWrite + Unpin,
+        impl tokio::io::AsyncRead + Unpin,
+    ),
+) {
+    visitor.write_all(b"a").await.unwrap();
+    assert_eq!(
+        timeout(STEP, backend.read_u8()).await.unwrap().unwrap(),
+        b'a'
+    );
+}
+
+async fn closed_visit((visitor, backend): AssignedVisit) {
+    async fn closed(mut stream: impl tokio::io::AsyncRead + Unpin) {
+        let error = timeout(STEP, stream.read_u8())
+            .await
+            .expect("stream remained open")
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        );
+    }
+    closed(backend).await;
+    closed(visitor).await;
+}
+
+#[tokio::test]
+async fn managed_assigned_sni_needs_fresh_publication_after_offline_opt_out_or_removal() {
+    let home = generate_endpoint_identity().unwrap();
+    let relay = start_relay_with_names(
+        &[(&home.endpoint_identity, &[&home.endpoint_identity])],
+        &["*.example.test"],
+    )
+    .await;
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free_port();
+    let material = generate_control_mtls_material("offline");
+    let input = json!({"relays":[address(&relay)],"routing":{"policy":"assignment_only","assignments":[
+        {"hostname":"app.example.test","service":"web","certificate_source":"supplied"},
+        {"hostname":"api.example.test","service":"api","certificate_source":"supplied"}
+    ]}});
+    let control = FakeControl::start(&material, &[(&home.private_key_pem, input)]).await;
+    let base = format!(
+        r#"control = "localhost:{}"
+ca-file = "relay-ca.pem"
+identity-key = "identity.key"
+[[forward]]
+listen = "tcp://127.0.0.1:{port}"
+target = "{}/private"
+[[service]]
+name = "private"
+backend = "tcp://{}"
+allow-peers = ["*"]
+[[service]]
+name = "web"
+backend = "tcp://{}"
+allow-peers = ["*"]
+"#,
+        control.port,
+        home.endpoint_identity,
+        private.local_addr().unwrap(),
+        web.local_addr().unwrap()
+    );
+    let api_service = format!(
+        "[[service]]\nname = \"api\"\nbackend = \"tcp://{}\"\nmanaged-hostnames = true\n",
+        api.local_addr().unwrap()
+    );
+    let config = format!("{base}managed-hostnames = true\n{api_service}");
+    let site = Site::trusting(
+        &home,
+        &format!("{}{}", relay.certificate_pem, material.ca_cert_pem),
+        &config,
+    );
+    let run = site.run_until("status=converged").await;
+    let exact = assigned_visit(&relay, "app.example.test", &web).await;
+    let mut other = assigned_visit(&relay, "api.example.test", &api).await;
+    let mut caller = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    caller.write_all(b"p").await.unwrap();
+    let (mut target, _) = timeout(STEP, private.accept()).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(STEP, target.read_u8()).await.unwrap().unwrap(),
+        b'p'
+    );
+    let mut peer = (caller, target);
+
+    let opted_out = format!("{base}{api_service}");
+    assert!(
+        run.reload(&site, &opted_out, 0)
+            .await
+            .contains("outcome=applied")
+    );
+    closed_visit(exact).await;
+    assert!(
+        run.reload(&site, &config, 1)
+            .await
+            .contains("outcome=applied")
+    );
+    refused_visit(&relay, "app.example.test").await;
+    still_open(&mut other).await;
+    control.disconnect_all();
+    run.line("managed session reconnecting").await;
+    timeout(STEP, async {
+        while control
+            .reports()
+            .iter()
+            .map(|r| r.session.clone())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut restored = assigned_visit(&relay, "app.example.test", &web).await;
+    still_open(&mut other).await;
+    control.disconnect_all();
+    drop(control);
+    run.nth_line("managed session reconnecting", 1).await;
+    still_open(&mut restored).await;
+    assert!(
+        run.reload(&site, &opted_out, 2)
+            .await
+            .contains("outcome=applied")
+    );
+    closed_visit(restored).await;
+    refused_visit(&relay, "app.example.test").await;
+    still_open(&mut other).await;
+    assert!(
+        run.reload(&site, &base, 3)
+            .await
+            .contains("outcome=applied")
+    );
+    closed_visit(other).await;
+    assert!(
+        run.reload(&site, &config, 4)
+            .await
+            .contains("outcome=applied")
+    );
+    still_open(&mut peer).await;
+    refused_visit(&relay, "app.example.test").await;
+    refused_visit(&relay, "api.example.test").await;
 }

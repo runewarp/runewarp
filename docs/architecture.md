@@ -101,9 +101,9 @@ Runewarp keeps public routing authority on the Relay:
 
 That keeps public hostname ownership explicit even when the Endpoint uses a different local routing shape.
 
-A Managed Endpoint starts without Visitor routing permission. The Address controller installs the [routing policy](managed.md#endpoint-input) before starting workers for the same Revision. A Visitor needs local routing permission both when the Endpoint captures the Services snapshot and after it reads SNI. A grant during intake cannot expose a Service removed before that grant. A local reload replaces Services independently and cannot change the policy. Static Endpoints and Managed Endpoints with local routing use the shapes below.
+A Managed Endpoint starts without Visitor routing permission. The Address controller installs the [routing policy](managed.md#endpoint-input) before starting workers for the same Revision. The Endpoint captures routing permission at stream acceptance and checks it again after reading SNI. A grant during intake cannot expose a Service removed before that grant. A local reload replaces Services independently and cannot change the policy. Static Endpoints and Managed Endpoints with local routing use the shapes below.
 
-Under **Assignment-only routing**, each **Hostname assignment** keeps the Service name and certificate source together. Assignments reject overlaps, including exact names under a wildcard. Core stores the validated set in memory and refuses all new Visitors under this policy, even when the set is empty. Existing streams keep the Service they selected.
+Under **Assignment-only routing**, each **Hostname assignment** keeps the Service name and certificate source together. Assignments reject overlaps, including exact names under a wildcard. The Endpoint publishes only rows with an opted-in TCP Service and a usable certificate source. Currently only `supplied` routes, with TLS passthrough to the local target. Local rules never participate, even with zero names. A Service reload can remove a grant or update its target, but only a fresh publication can add a grant. Withdrawal cancels pending backend connects and active proxies for that grant across all Tunnel connections. Unchanged grants survive replacement and Control loss.
 
 ## Supported routing shapes
 

@@ -531,8 +531,8 @@ impl EndpointInstancePrep {
             _forwards: forwards,
             services: LiveServices::with_routing(
                 ServicesSnapshot::new(services, configs),
-                (config.admission == crate::EndpointAdmission::Static)
-                    .then_some(crate::EndpointRouting::Local),
+                &config.managed_services,
+                config.admission == crate::EndpointAdmission::Static,
             ),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(

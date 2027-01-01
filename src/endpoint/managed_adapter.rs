@@ -7,24 +7,22 @@
 //! controller's [`crate::AddressController::run`] loop, which dispatches each
 //! command before answering the oneshot.
 
-use crate::EndpointRouting;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 
+use super::LiveServices;
 use super::forwarding::Forwarding;
-use crate::RelayAddress;
 use crate::managed_session::{
     ApplyError, EndpointManagedInput, InputError, ManagedSessionLimits, RoleAdapter, RoleState,
     parse_endpoint_input,
 };
-
-type Routing = Arc<RwLock<Option<EndpointRouting>>>;
+use crate::{EndpointRouting, RelayAddress};
 
 /// One assignment apply dispatched to the Address-controller owner.
 #[derive(Debug)]
 pub(crate) struct EndpointAssignmentApply {
-    pub(crate) routing: Option<(Routing, EndpointRouting)>,
+    pub(crate) routing: Option<(LiveServices, EndpointRouting)>,
     pub(crate) forwarding: Option<Arc<Forwarding>>,
     pub(crate) addresses: Vec<RelayAddress>,
     pub(crate) done: oneshot::Sender<Result<(), ApplyError>>,
@@ -33,7 +31,7 @@ pub(crate) struct EndpointAssignmentApply {
 /// Applies validated Endpoint Managed-session input onto Address-controller intent.
 #[derive(Debug)]
 pub struct EndpointAssignmentAdapter {
-    routing: Option<Routing>,
+    routing: Option<LiveServices>,
     apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
     /// Applies each revision's Relay addresses and reports what every assigned address joined.
     forwarding: Option<Arc<Forwarding>>,
@@ -52,7 +50,7 @@ impl EndpointAssignmentAdapter {
     /// report the connections it joined. Without it, a revision only moves the Address controller
     /// and the state document carries no `relays`.
     pub fn with_instance(mut self, instance: &crate::EndpointInstancePrep) -> Self {
-        self.routing = Some(instance.live_services().routing);
+        self.routing = Some(instance.live_services());
         self.with_forwarding(instance.forwarding())
     }
 

@@ -143,7 +143,7 @@ fn endpoint_snapshot_fixture_keeps_relay_order_and_parses_the_directory() {
     let runewarp::EndpointRouting::AssignmentOnly(rows) = input.routing else {
         panic!("expected assignments")
     };
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0].hostname.to_string(), "app.example.com");
     assert_eq!(rows[0].service, "web");
     assert_eq!(
@@ -159,6 +159,12 @@ fn endpoint_snapshot_fixture_keeps_relay_order_and_parses_the_directory() {
     );
     assert_eq!(
         rows[2].certificate_source,
+        runewarp::CertificateSource::Supplied
+    );
+    assert_eq!(rows[2].hostname.to_string(), "api.example.com");
+    assert_eq!(rows[2].service, "api");
+    assert_eq!(
+        rows[3].certificate_source,
         runewarp::CertificateSource::Acme
     );
     let mut peers: Vec<_> = input

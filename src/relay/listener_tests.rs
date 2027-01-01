@@ -9,32 +9,44 @@ use tokio::time::timeout;
 async fn fixture(
     limits: RelayAdmissionLimits,
 ) -> Result<(Relay, quinn::ClientConfig), Box<dyn std::error::Error>> {
+    let (relay, [app, _]) = two_routes(limits).await?;
+    Ok((relay, app))
+}
+
+async fn two_routes(
+    limits: RelayAdmissionLimits,
+) -> Result<(Relay, [quinn::ClientConfig; 2]), Box<dyn std::error::Error>> {
     let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
-    let identity = crate::generate_endpoint_identity()?;
     let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
-    let authorization = RelayAuthorization::from_static_tunnels(
-        &hostname,
-        &[RelayTunnelConfig {
-            id: None,
-            public_hostnames: vec![
-                crate::PublicHostname::try_from("app.example.test")
-                    .expect("literal hostname")
-                    .into(),
-            ],
-            authorized_endpoint_identities: vec![identity.endpoint_identity],
-            http_redirect: true,
-            visitor_networks: None,
-        }],
-    )?;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert.der().clone())?;
-    use rustls::pki_types::pem::PemObject;
-    let endpoint_config = crate::make_endpoint_tunnel_h3_config(
-        roots,
-        rustls::pki_types::CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()?,
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.private_key_pem.as_bytes())?,
-    )?;
+    let route = |name: &'static str| -> Result<_, Box<dyn std::error::Error>> {
+        use rustls::pki_types::pem::PemObject;
+        let identity = crate::generate_endpoint_identity()?;
+        let config = crate::make_endpoint_tunnel_h3_config(
+            roots.clone(),
+            rustls::pki_types::CertificateDer::pem_slice_iter(identity.certificate_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()?,
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(identity.private_key_pem.as_bytes())?,
+        )?;
+        Ok((
+            RelayTunnelConfig {
+                id: None,
+                public_hostnames: vec![
+                    crate::PublicHostname::try_from(name)
+                        .expect("literal hostname")
+                        .into(),
+                ],
+                authorized_endpoint_identities: vec![identity.endpoint_identity],
+                http_redirect: true,
+                visitor_networks: None,
+            },
+            config,
+        ))
+    };
+    let (app, app_config) = route("app.example.test")?;
+    let (busy, busy_config) = route("busy.example.test")?;
+    let authorization = RelayAuthorization::from_static_tunnels(&hostname, &[app, busy])?;
     let visitor_bind_addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
     let tunnel_connection_bind_addrs: Vec<SocketAddr> =
         vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
@@ -75,7 +87,7 @@ async fn fixture(
         None,
     )
     .await?;
-    Ok((relay, endpoint_config))
+    Ok((relay, [app_config, busy_config]))
 }
 
 async fn connect(
@@ -536,5 +548,141 @@ async fn managed_readiness_reservation_blocks_competing_bind_and_refuses_ipv4_wh
         .await?
         .map_err(|err| format!("managed readiness listener should accept IPv6 {v6_addr}: {err}"))?;
     drop(v6_stream);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_active_pool_blocks_a_fresh_visitor_on_an_independent_tunnel()
+-> Result<(), Box<dyn std::error::Error>> {
+    full_pool(AdmissionLimit::ActiveRoutedStreams).await
+}
+
+#[tokio::test]
+async fn full_pending_pool_blocks_a_fresh_visitor_on_an_independent_tunnel()
+-> Result<(), Box<dyn std::error::Error>> {
+    full_pool(AdmissionLimit::PendingStreamOpens).await
+}
+
+async fn full_pool(limit: AdmissionLimit) -> Result<(), Box<dyn std::error::Error>> {
+    let pending = limit == AdmissionLimit::PendingStreamOpens;
+    let (relay, [healthy, busy]) = two_routes(RelayAdmissionLimits {
+        max_active_routed_streams: if pending { 3 } else { 2 },
+        max_pending_stream_opens: if pending { 1 } else { 2 },
+        ..Default::default()
+    })
+    .await?;
+    let public = relay.visitor_addr()?;
+    let tunnel = relay.tunnel_addr()?;
+    let metrics = relay.metrics();
+    let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+    let trigger = shutdown.clone();
+    let task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+    let mut endpoints = tokio::task::JoinSet::new();
+    for (config, credits) in [(healthy, 8), (busy, if pending { 1 } else { 8 })] {
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        use crate::endpoint::{
+            EndpointStreamBudget, EndpointStreamLimits, LiveServices, RoutedEndpointConnectConfig,
+            ServicesSnapshot, TerminationTlsConfigs,
+        };
+        let endpoint = Endpoint::connect_with_services(RoutedEndpointConnectConfig {
+            local_bind_addr: "127.0.0.1:0".parse()?,
+            relay_addr: tunnel,
+            server_name: "tunnel.example.test".into(),
+            services: LiveServices::new(ServicesSnapshot::new(
+                vec![crate::ServiceConfig {
+                    name: "echo".into(),
+                    public_hostnames: None,
+                    backend_address: backend.local_addr()?.to_string(),
+                    tls_mode: crate::EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                TerminationTlsConfigs::empty(),
+            )),
+            quic_client_config: config,
+            stream_budget: Arc::new(EndpointStreamBudget::new(EndpointStreamLimits {
+                max_stream_handlers: credits,
+                ..Default::default()
+            })),
+            expected_generation: None,
+        })
+        .await?;
+        endpoints.spawn(async move {
+            let _ = endpoint.run().await;
+        });
+        endpoints.spawn(async move {
+            while let Ok((mut stream, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+    }
+    use crate::capacity_benchmark::{connect_visitor, hello_for};
+    let healthy = hello_for("app.example.test")?;
+    let busy = hello_for("busy.example.test")?;
+    timeout(Duration::from_secs(4), async {
+        let (mut held, ..) = connect_visitor(public, healthy.clone(), 1).await?;
+        let (load, ..) = connect_visitor(public, busy.clone(), 2).await?;
+        let occupancy = |name| {
+            crate::metrics::test_support::sample(
+                &metrics.render(),
+                &format!(r#"runewarp_relay_admission_in_use{{limit="{name}"}}"#),
+            )
+        };
+        let waiter = if pending {
+            let task = tokio::spawn(connect_visitor(public, busy, 4));
+            while occupancy("pending_stream_open") != Some(1.) {
+                assert!(!task.is_finished(), "busy Visitor must wait for credit");
+                tokio::task::yield_now().await;
+            }
+            Some(task)
+        } else {
+            None
+        };
+        assert_eq!(occupancy("active_routed_stream"), Some(2.));
+        assert_eq!(occupancy("pending_stream_open"), Some(f64::from(pending)));
+        let mut refused = visitor(public).await?;
+        let read = refused.read(&mut [0]).await;
+        assert!(
+            matches!(read, Ok(0))
+                || matches!(read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        held.write_all(b"still here").await?;
+        let mut reply = [0; 10];
+        held.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"still here");
+        drop(load);
+        if let Some(waiter) = waiter {
+            // Releasing the busy stream lets the pending Visitor complete its echo.
+            waiter.await??;
+        }
+        while occupancy("active_routed_stream") != Some(1.) {
+            tokio::task::yield_now().await;
+        }
+        connect_visitor(public, healthy, 3).await?;
+        for (reason, count) in [
+            ("active_routed_stream", f64::from(!pending)),
+            ("pending_stream_open", f64::from(pending)),
+            ("visitor_global", 0.),
+            ("visitor_source", 0.),
+        ] {
+            assert_eq!(
+                crate::metrics::test_support::sample(
+                    &metrics.render(),
+                    &format!(
+                        r#"runewarp_relay_visitors_rejected_total{{reason="admission_{reason}"}}"#
+                    )
+                ),
+                Some(count),
+                "{reason}"
+            );
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    trigger.begin_fast();
+    timeout(Duration::from_secs(2), task).await???;
     Ok(())
 }

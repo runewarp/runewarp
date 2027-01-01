@@ -1,4 +1,5 @@
 //! Explicit release-only, multi-process benchmark entry point. See scripts/benchmark-visitor-capacity.
+mod fairness;
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -49,12 +50,16 @@ pub(crate) fn record_backend_error(error: &std::io::Error) {
 }
 
 pub(crate) fn client_hello() -> Result<Vec<u8>, Box<dyn Error>> {
+    hello_for("app.example.test")
+}
+
+pub(crate) fn hello_for(name: &'static str) -> Result<Vec<u8>, Box<dyn Error>> {
     let config = crate::crypto::client_config_builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let mut endpoint = rustls::ClientConnection::new(
         Arc::new(config),
-        rustls::pki_types::ServerName::try_from("app.example.test")?,
+        rustls::pki_types::ServerName::try_from(name)?,
     )?;
     let mut hello = Vec::new();
     endpoint.write_tls(&mut hello)?;
@@ -107,6 +112,10 @@ fn install_logger(role: crate::TraceRole) -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
+    setup_routes(directory, &[("", "app.example.test")])
+}
+
+fn setup_routes(directory: &Path, routes: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
     let hostname =
         crate::RelayHostname::try_from("localhost").map_err(|error| error.to_string())?;
     crate::generate_self_signed_relay_certificate(
@@ -114,21 +123,26 @@ pub(crate) fn setup(directory: &Path) -> Result<(), Box<dyn Error>> {
         &directory.join("cert").join(crate::RELAY_KEY_FILENAME),
         &hostname,
     )?;
-    let key = crate::IdentityKey::generate()?;
-    std::fs::write(directory.join(crate::IDENTITY_KEY_FILENAME), key.to_pem())?;
     // Concurrent-scrape runs bind each Relay's metrics listener on an ephemeral port.
     let metrics = if std::env::var("RUNEWARP_BENCH_METRICS").is_ok_and(|value| value == "1") {
         "metrics-listeners = [\"127.0.0.1:0\"]\n"
     } else {
         ""
     };
-    std::fs::write(
-        directory.join("relay.toml"),
-        format!(
-            "hostname = \"localhost\"\ncert-file = \"cert/relay.crt\"\nkey-file = \"cert/relay.key\"\n{metrics}\n[[tunnel]]\nvisitor-hostnames = [\"app.example.test\"]\nallow-hosts = [\"{}\"]\n",
+    let mut config = format!(
+        "hostname = \"localhost\"\ncert-file = \"cert/relay.crt\"\nkey-file = \"cert/relay.key\"\n{metrics}"
+    );
+    for (subdir, name) in routes {
+        let key = crate::IdentityKey::generate()?;
+        let endpoint = directory.join(subdir);
+        std::fs::create_dir_all(&endpoint)?;
+        std::fs::write(endpoint.join(crate::IDENTITY_KEY_FILENAME), key.to_pem())?;
+        config.push_str(&format!(
+            "\n[[tunnel]]\nvisitor-hostnames = [\"{name}\"]\nallow-hosts = [\"{}\"]\n",
             key.endpoint_identity()
-        ),
-    )?;
+        ));
+    }
+    std::fs::write(directory.join("relay.toml"), config)?;
     Ok(())
 }
 
@@ -149,6 +163,10 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                     "rust_source_sha256": option_env!("RUNEWARP_BENCH_SOURCE_SHA256")
                 }))?;
             }
+            "fairness-setup" => setup_routes(
+                &directory,
+                &[("busy", "busy.example.test"), ("a", "a.example.test"), ("b", "b.example.test")],
+            )?,
             "setup" => {
                 setup(&directory)?;
             }
@@ -210,6 +228,7 @@ fn visitor_capacity_role() -> Result<(), Box<dyn Error>> {
                 }
                 tasks.shutdown().await;
             }
+            "fairness" => fairness::run(&directory).await?,
             "load" => load(&directory).await?,
             _ => return Err(format!("unknown benchmark role {role}").into()),
         }
@@ -222,17 +241,52 @@ pub(crate) async fn connect_visitor(
     hello: Vec<u8>,
     index: usize,
 ) -> std::io::Result<(TcpStream, f64, usize)> {
+    echo(target, hello, index, &mut "dial").await
+}
+
+async fn attempt(
+    target: SocketAddr,
+    hello: Vec<u8>,
+    index: usize,
+) -> Result<(TcpStream, f64, usize), String> {
+    let mut stage = "dial";
+    match tokio::time::timeout(
+        Duration::from_secs(8),
+        echo(target, hello, index, &mut stage),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => Err(format!(
+            "{stage}: {:?} {:?}",
+            error.kind(),
+            error.raw_os_error()
+        )),
+        Err(_) => Err(format!("{stage}: timeout")),
+    }
+}
+
+async fn echo(
+    target: SocketAddr,
+    hello: Vec<u8>,
+    index: usize,
+    stage: &mut &'static str,
+) -> std::io::Result<(TcpStream, f64, usize)> {
     let start = Instant::now();
     let mut socket = TcpStream::connect(target).await?;
     socket.set_nodelay(true)?;
     let mut bytes = hello;
     bytes.extend_from_slice(&index.to_be_bytes());
     bytes.extend_from_slice(&[0x5a; 256]);
+    *stage = "write";
     socket.write_all(&bytes).await?;
     let mut response = vec![0; bytes.len()];
+    *stage = "first byte";
     socket.read_exact(&mut response[..1]).await?;
     let first_byte_ms = start.elapsed().as_secs_f64() * 1000.;
+    *stage = "tail";
     socket.read_exact(&mut response[1..]).await?;
+    *stage = "verify";
     if response != bytes {
         return Err(std::io::Error::other("echo byte mismatch"));
     }
@@ -358,5 +412,22 @@ async fn load(directory: &Path) -> Result<(), Box<dyn Error>> {
         "unrelated_probes": if slow { 32 } else { 0 },
         }),
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_echo_fails_even_after_the_first_byte() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind(address(0)).await?;
+    let target = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut buf = vec![0; 1 + std::mem::size_of::<usize>() + 256];
+        socket.read_exact(&mut buf).await?;
+        buf[1] ^= 1;
+        socket.write_all(&buf).await
+    });
+    let result = attempt(target, vec![1], 0).await;
+    server.await??;
+    assert!(result.expect_err("corrupt payload").starts_with("verify:"));
     Ok(())
 }

@@ -33,18 +33,16 @@ module VisitorFairness
     read = ->(path) { JSON.parse(File.read("#{root}/#{path}.json")) }
     samples = File.foreach("#{root}/samples.jsonl").map { |line| JSON.parse(line) }
     counts = read.call("relay-0.counts")
-    # The last scrape includes the loaded window. Shutdown counts cover the final scrape gap.
-    drops = %w[visitor_global visitor_source pending_stream_open active_routed_stream].to_h do |reason|
-      [reason, samples.last.fetch("relay").fetch(%(runewarp_relay_visitors_rejected_total{reason="admission_#{reason}"}))]
-    end
+    # Shutdown covers attempts after the final scrape. AdmissionLimit::ALL puts handshakes at index 2.
+    drops = counts.fetch("admission_by_limit")
     endpoints = %w[busy a b].to_h do |name|
       log = File.read("#{root}/#{name}/endpoint.log")
       budget = Integer(log[/Visitor capacity: max-visitor-streams=(\d+)/, 1])
       data = read.call("#{name}/endpoint.counts")
       [name, data.slice("actual_guard_resets", "backend_connect_errors", "established_tunnel_connections").merge("budget" => budget)]
     end
-    report = {endpoints: endpoints, intake_drops: drops.slice("visitor_global", "visitor_source"),
-              pending_drops: drops.fetch("pending_stream_open"), active_drops: drops.fetch("active_routed_stream"),
+    report = {endpoints: endpoints, intake_drops: {"visitor_global" => drops.fetch(0), "visitor_source" => drops.fetch(1)},
+              pending_drops: drops.fetch(3), active_drops: drops.fetch(4),
               waiters: probes(read.call("waiters")), open_timeouts: counts.fetch("relay_open_timeouts"),
               admission_rejections: counts.fetch("admission_rejections")}
     %w[idle loaded recovery].each do |phase|

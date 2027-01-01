@@ -453,8 +453,10 @@ With Relay ACME, completion of drain stops local ACME polling and challenge hand
 
 ## Managed Endpoint behavior
 
+Both Endpoint roles validate the complete Revision, including `routing`, ordered `relays` and the optional `peers` directory, before applying any part. The following rules describe the hosting session (`runewarp run`).
+
 1. Before the first successful Endpoint apply, the Endpoint maintains no Relay connections.
-2. Each apply replaces the complete ordered `relays` list, `routing` and optional directory as one Revision. A cancelled apply still queued when its session ends is discarded.
+2. Each hosting apply replaces the ordered `relays` list and `routing` together. The daemon discards the validated `peers` directory. A cancelled apply still queued when its session ends is discarded.
 3. Added addresses start independent connect/reconnect loops.
 4. Removing an Establishing or Reconnecting address cancels unresolved DNS, handshake, or backoff work immediately.
 5. Removing a Connected address marks it **Retiring**. Existing flows can finish, but new outbound calls skip that address even if it has a ready link. Its connection stays open until the remote Relay closes it, process shutdown or a worker-budget close (item 6).
@@ -466,15 +468,14 @@ With Relay ACME, completion of drain stops local ACME polling and challenge hand
 11. After the first successful apply, Control loss retains the last assignment and independent reconnect loops while the session reconnects.
 12. Process restart restores no managed input or applied revision and dials nothing until a fresh snapshot applies.
 13. Managed Endpoint mode emits per-address Establishing, Connected, Reconnecting, Retiring, Closed, and failed-attempt events plus convergence transitions. It does not emit the Static-mode one-shot Endpoint readiness event.
-
-14. Each apply replaces the `peers` directory with the assignment. A changed or removed effective binding cancels pending dials and retires old links before reuse. A Forward whose local pin is removed while it masked a different directory key is disabled for the rest of the process rather than switching keys; see [Endpoint reload](configuration.md#endpoint-reload).
-15. A name that resolves nowhere fails locally: a Forward drops connections to it with a warning, and `runewarp connect` exits nonzero. Nothing waits for Control to supply it later.
+14. Persistent Forwards use only literal keys or local `[peers]` pins. A directory change cannot redirect them. Removing a local pin stops the affected Forwards on [Endpoint reload](configuration.md#endpoint-reload).
+15. A name that resolves nowhere fails locally: a Forward drops connections to it with a warning. Nothing waits for Control to supply it later.
 
 Service selection, Services, Forwards, Local backends, and TLS mode remain Endpoint-local configuration.
 
 ### One-shot calls
 
-`runewarp connect` in Managed mode opens its own Managed session under the same identity, independent of any running daemon. It waits for a fresh first snapshot, resolves the peer name once from local `[peers]` and that snapshot, then dials the assigned Relay addresses in order as described in [Endpoint links](protocol.md#choosing-a-relay). It reports full Endpoint state documents on its session like a daemon, with only caller data. A later snapshot that removes the address it is using abandons that attempt; one that changes the pin ends the call. It never offers to host, so it can never take hosted work.
+`runewarp connect` in Managed mode opens its own Managed session under the same identity, independent of any running daemon. Each caller apply replaces the ordered Relay addresses and peer directory together. The caller ignores the validated Visitor routing policy. It waits for a fresh first snapshot, resolves the peer name once from local `[peers]` and that snapshot, then dials the assigned Relay addresses in order as described in [Endpoint links](protocol.md#choosing-a-relay). An unresolved name makes the call exit nonzero. The caller reports full Endpoint state documents with only caller data. A later snapshot that removes the address it is using abandons that attempt; one that changes the pin ends the call. It never offers to host, so it can never take hosted work.
 
 ## Failure taxonomy
 

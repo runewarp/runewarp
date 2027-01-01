@@ -43,6 +43,7 @@ module VisitorFairness
     end
     report = {endpoints: endpoints, intake_drops: {"visitor_global" => drops.fetch(0), "visitor_source" => drops.fetch(1)},
               pending_drops: drops.fetch(3), active_drops: drops.fetch(4),
+              tunnel_pending_drops: drops.size == 11 ? 0 : drops.fetch(11),
               waiters: probes(read.call("waiters")), open_timeouts: counts.fetch("relay_open_timeouts"),
               admission_rejections: counts.fetch("admission_rejections")}
     %w[idle loaded recovery].each do |phase|

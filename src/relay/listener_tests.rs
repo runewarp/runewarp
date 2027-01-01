@@ -1,5 +1,6 @@
 //! Real sockets exercise shared admission across independently bound addresses.
 use super::*;
+use crate::capacity_benchmark::visitor_echoed;
 use crate::{Endpoint, EndpointConnectConfig, RelayTunnelConfig};
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,13 +10,13 @@ use tokio::time::timeout;
 async fn fixture(
     limits: RelayAdmissionLimits,
 ) -> Result<(Relay, quinn::ClientConfig), Box<dyn std::error::Error>> {
-    let (relay, [app, _]) = two_routes(limits).await?;
+    let (relay, [app, ..]) = routes(limits).await?;
     Ok((relay, app))
 }
 
-async fn two_routes(
+async fn routes(
     limits: RelayAdmissionLimits,
-) -> Result<(Relay, [quinn::ClientConfig; 2]), Box<dyn std::error::Error>> {
+) -> Result<(Relay, [quinn::ClientConfig; 4]), Box<dyn std::error::Error>> {
     let hostname = RelayHostname::try_from("tunnel.example.test").expect("literal hostname");
     let cert = rcgen::generate_simple_self_signed(vec![hostname.to_string()])?;
     let mut roots = rustls::RootCertStore::empty();
@@ -45,8 +46,13 @@ async fn two_routes(
         ))
     };
     let (app, app_config) = route("app.example.test")?;
-    let (busy, busy_config) = route("busy.example.test")?;
-    let authorization = RelayAuthorization::from_static_tunnels(&hostname, &[app, busy])?;
+    let (mut busy, busy_config) = route("busy.example.test")?;
+    let (alias, sibling_config) = route("alias.example.test")?;
+    busy.public_hostnames.extend(alias.public_hostnames);
+    busy.authorized_endpoint_identities
+        .extend(alias.authorized_endpoint_identities);
+    let (other, other_config) = route("other.example.test")?;
+    let authorization = RelayAuthorization::from_static_tunnels(&hostname, &[app, busy, other])?;
     let visitor_bind_addrs: Vec<SocketAddr> = vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
     let tunnel_connection_bind_addrs: Vec<SocketAddr> =
         vec!["127.0.0.1:0".parse()?, "[::1]:0".parse()?];
@@ -87,7 +93,10 @@ async fn two_routes(
         None,
     )
     .await?;
-    Ok((relay, [app_config, busy_config]))
+    Ok((
+        relay,
+        [app_config, busy_config, sibling_config, other_config],
+    ))
 }
 
 async fn connect(
@@ -565,7 +574,7 @@ async fn full_pending_pool_blocks_a_fresh_visitor_on_an_independent_tunnel()
 
 async fn full_pool(limit: AdmissionLimit) -> Result<(), Box<dyn std::error::Error>> {
     let pending = limit == AdmissionLimit::PendingStreamOpens;
-    let (relay, [healthy, busy]) = two_routes(RelayAdmissionLimits {
+    let (relay, [healthy, busy, ..]) = routes(RelayAdmissionLimits {
         max_active_routed_streams: if pending { 3 } else { 2 },
         max_pending_stream_opens: if pending { 1 } else { 2 },
         ..Default::default()
@@ -577,8 +586,85 @@ async fn full_pool(limit: AdmissionLimit) -> Result<(), Box<dyn std::error::Erro
     let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
     let trigger = shutdown.clone();
     let task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+    let _endpoints =
+        echo_endpoints(tunnel, [(healthy, 8), (busy, if pending { 1 } else { 8 })]).await?;
+    use crate::capacity_benchmark::{connect_visitor, hello_for};
+    let healthy = hello_for("app.example.test")?;
+    let busy = hello_for("busy.example.test")?;
+    timeout(Duration::from_secs(4), async {
+        let (mut held, ..) = connect_visitor(public, healthy.clone(), 1).await?;
+        let (load, ..) = connect_visitor(public, busy.clone(), 2).await?;
+        let occupancy = |name| {
+            crate::metrics::test_support::sample(
+                &metrics.render(),
+                &format!(r#"runewarp_relay_admission_in_use{{limit="{name}"}}"#),
+            )
+        };
+        let waiter = if pending {
+            let task = tokio::spawn(connect_visitor(public, busy.clone(), 4));
+            while occupancy("pending_stream_open") != Some(1.) {
+                assert!(!task.is_finished(), "busy Visitor must wait for credit");
+                tokio::task::yield_now().await;
+            }
+            // With only one slot, even another Visitor on the same Tunnel hits the global limit.
+            assert!(!visitor_echoed(public, busy, 5).await?);
+            Some(task)
+        } else {
+            None
+        };
+        assert_eq!(occupancy("active_routed_stream"), Some(2.));
+        assert_eq!(occupancy("pending_stream_open"), Some(f64::from(pending)));
+        let mut refused = visitor(public).await?;
+        let read = refused.read(&mut [0]).await;
+        assert!(
+            matches!(read, Ok(0))
+                || matches!(read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        held.write_all(b"still here").await?;
+        let mut reply = [0; 10];
+        held.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"still here");
+        drop(load);
+        if let Some(waiter) = waiter {
+            // Releasing the busy stream lets the pending Visitor complete its echo.
+            waiter.await??;
+        }
+        while occupancy("active_routed_stream") != Some(1.) {
+            tokio::task::yield_now().await;
+        }
+        connect_visitor(public, healthy, 3).await?;
+        for (reason, count) in [
+            ("active_routed_stream", f64::from(!pending)),
+            ("pending_stream_open", if pending { 2. } else { 0. }),
+            ("pending_stream_open_per_tunnel", 0.),
+            ("visitor_global", 0.),
+            ("visitor_source", 0.),
+        ] {
+            assert_eq!(
+                crate::metrics::test_support::sample(
+                    &metrics.render(),
+                    &format!(
+                        r#"runewarp_relay_visitors_rejected_total{{reason="admission_{reason}"}}"#
+                    )
+                ),
+                Some(count),
+                "{reason}"
+            );
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    trigger.begin_fast();
+    timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+async fn echo_endpoints(
+    tunnel: SocketAddr,
+    members: impl IntoIterator<Item = (quinn::ClientConfig, usize)>,
+) -> Result<tokio::task::JoinSet<()>, Box<dyn std::error::Error>> {
     let mut endpoints = tokio::task::JoinSet::new();
-    for (config, credits) in [(healthy, 8), (busy, if pending { 1 } else { 8 })] {
+    for (config, credits) in members {
         let backend = TcpListener::bind("127.0.0.1:0").await?;
         use crate::endpoint::{
             EndpointStreamBudget, EndpointStreamLimits, LiveServices, RoutedEndpointConnectConfig,
@@ -619,64 +705,162 @@ async fn full_pool(limit: AdmissionLimit) -> Result<(), Box<dyn std::error::Erro
             }
         });
     }
+    Ok(endpoints)
+}
+
+#[tokio::test]
+async fn busy_members_share_one_pending_limit_across_names_and_listeners()
+-> Result<(), Box<dyn std::error::Error>> {
     use crate::capacity_benchmark::{connect_visitor, hello_for};
-    let healthy = hello_for("app.example.test")?;
-    let busy = hello_for("busy.example.test")?;
+    let (relay, [a, busy, sibling, b]) = routes(RelayAdmissionLimits {
+        max_pending_stream_opens: 6,
+        ..Default::default()
+    })
+    .await?;
+    let public = relay.visitor_addrs()?;
+    let tunnel = relay.tunnel_addr()?;
+    let metrics = relay.metrics();
+    let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+    let trigger = shutdown.clone();
+    let task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+    let _endpoints = echo_endpoints(tunnel, [(a, 8), (b, 8), (busy, 1), (sibling, 1)]).await?;
+    let a = hello_for("app.example.test")?;
+    let b = hello_for("other.example.test")?;
+    let names = [
+        hello_for("busy.example.test")?,
+        hello_for("alias.example.test")?,
+    ];
     timeout(Duration::from_secs(4), async {
-        let (mut held, ..) = connect_visitor(public, healthy.clone(), 1).await?;
-        let (load, ..) = connect_visitor(public, busy.clone(), 2).await?;
-        let occupancy = |name| {
-            crate::metrics::test_support::sample(
-                &metrics.render(),
-                &format!(r#"runewarp_relay_admission_in_use{{limit="{name}"}}"#),
-            )
+        let (mut held, ..) = connect_visitor(public[0], a.clone(), 0).await?;
+        let first = connect_visitor(public[0], names[0].clone(), 1).await?;
+        let second = connect_visitor(public[1], names[1].clone(), 2).await?;
+        let sample = |key: &str| crate::metrics::test_support::sample(&metrics.render(), key);
+        let drops = |name| {
+            sample(&format!(
+                r#"runewarp_relay_visitors_rejected_total{{reason="admission_{name}"}}"#
+            ))
         };
-        let waiter = if pending {
-            let task = tokio::spawn(connect_visitor(public, busy, 4));
-            while occupancy("pending_stream_open") != Some(1.) {
-                assert!(!task.is_finished(), "busy Visitor must wait for credit");
+        // Four offers leave room for both probes even without isolation. Wait for
+        // each decision before offering the next, then return both busy credits.
+        let mut waiters = Vec::new();
+        for i in 0..4 {
+            waiters.push(tokio::spawn(visitor_echoed(
+                public[i % 2],
+                names[i % 2].clone(),
+                i + 3,
+            )));
+            while sample(r#"runewarp_relay_admission_in_use{limit="pending_stream_open"}"#)
+                .expect("pending gauge")
+                + drops("pending_stream_open_per_tunnel").expect("per-Tunnel counter")
+                < (i + 1) as f64
+            {
                 tokio::task::yield_now().await;
             }
-            Some(task)
-        } else {
-            None
-        };
-        assert_eq!(occupancy("active_routed_stream"), Some(2.));
-        assert_eq!(occupancy("pending_stream_open"), Some(f64::from(pending)));
-        let mut refused = visitor(public).await?;
-        let read = refused.read(&mut [0]).await;
-        assert!(
-            matches!(read, Ok(0))
-                || matches!(read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset)
-        );
+        }
+        tokio::try_join!(
+            connect_visitor(public[0], a, 7),
+            connect_visitor(public[1], b, 8)
+        )?;
         held.write_all(b"still here").await?;
         let mut reply = [0; 10];
         held.read_exact(&mut reply).await?;
         assert_eq!(&reply, b"still here");
-        drop(load);
-        if let Some(waiter) = waiter {
-            // Releasing the busy stream lets the pending Visitor complete its echo.
-            waiter.await??;
+        drop((first, second));
+        let mut echoes = 0;
+        for (index, waiter) in waiters.into_iter().enumerate() {
+            if waiter.await?? {
+                echoes += 1;
+            } else {
+                assert_eq!(index, 3);
+            }
         }
-        while occupancy("active_routed_stream") != Some(1.) {
+        connect_visitor(public[0], names[0].clone(), 9).await?;
+        for reason in [
+            "visitor_global",
+            "visitor_source",
+            "pending_stream_open",
+            "active_routed_stream",
+        ] {
+            assert_eq!(drops(reason), Some(0.), "{reason}");
+        }
+        assert_eq!(echoes, 3);
+        assert_eq!(drops("pending_stream_open_per_tunnel"), Some(1.));
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    trigger.begin_fast();
+    timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_busy_tunnel_leaves_room_beside_links_but_two_can_fill_global_capacity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::capacity_benchmark::{connect_visitor, hello_for};
+    let (relay, [a, busy, _, b]) = routes(RelayAdmissionLimits {
+        max_pending_stream_opens: 6,
+        ..Default::default()
+    })
+    .await?;
+    let public = relay.visitor_addr()?;
+    let tunnel = relay.tunnel_addr()?;
+    let metrics = relay.metrics();
+    let policy = relay.admission_policy.clone();
+    let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+    let trigger = shutdown.clone();
+    let task = tokio::spawn(async move { relay.run_with_shutdown(&shutdown).await });
+    let _endpoints = echo_endpoints(tunnel, [(a, 1), (b, 8), (busy, 1)]).await?;
+    let a = hello_for("app.example.test")?;
+    let b = hello_for("other.example.test")?;
+    let busy = hello_for("busy.example.test")?;
+    timeout(Duration::from_secs(4), async {
+        let load = connect_visitor(public, busy.clone(), 0).await?;
+        let link = policy.try_admit_link().expect("one setup");
+        assert!(policy.try_admit_link().is_none());
+        let mut waits = tokio::task::JoinSet::new();
+        let pending = || {
+            crate::metrics::test_support::sample(
+                &metrics.render(),
+                r#"runewarp_relay_admission_in_use{limit="pending_stream_open"}"#,
+            )
+        };
+        for i in 1..=3 {
+            let hello = busy.clone();
+            waits.spawn(async move { connect_visitor(public, hello, i).await.map(drop) });
+        }
+        while pending() != Some(4.) {
             tokio::task::yield_now().await;
         }
-        connect_visitor(public, healthy, 3).await?;
-        for (reason, count) in [
-            ("active_routed_stream", f64::from(!pending)),
-            ("pending_stream_open", f64::from(pending)),
-            ("visitor_global", 0.),
-            ("visitor_source", 0.),
+        let (second, _) = tokio::try_join!(
+            connect_visitor(public, a.clone(), 4),
+            connect_visitor(public, b.clone(), 5)
+        )?;
+        drop(link);
+        for i in 6..=8 {
+            let hello = a.clone();
+            waits.spawn(async move { connect_visitor(public, hello, i).await.map(drop) });
+        }
+        while pending() != Some(6.) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!visitor_echoed(public, b.clone(), 9).await?);
+        drop((load, second));
+        while let Some(result) = waits.join_next().await {
+            result??;
+        }
+        connect_visitor(public, b, 10).await?;
+        for (name, count) in [
+            ("pending_stream_open", 1.),
+            ("pending_stream_open_per_tunnel", 0.),
         ] {
             assert_eq!(
                 crate::metrics::test_support::sample(
                     &metrics.render(),
                     &format!(
-                        r#"runewarp_relay_visitors_rejected_total{{reason="admission_{reason}"}}"#
+                        r#"runewarp_relay_visitors_rejected_total{{reason="admission_{name}"}}"#
                     )
                 ),
-                Some(count),
-                "{reason}"
+                Some(count)
             );
         }
         Ok::<_, io::Error>(())

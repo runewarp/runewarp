@@ -424,6 +424,13 @@ impl VisitorIntake {
                         .min(tokio::time::Instant::now() + UNRECOGNIZED_NAME_ALERT_LIMIT),
                 }));
             }
+            TunnelRouteOutcome::PendingLimit { active_work, limit } => {
+                self.admission_policy
+                    .report_tunnel_pending_limit(active_work, limit);
+                visitor.reject(VisitorRejectReason::AdmissionPendingStreamOpenPerTunnel);
+                trace.finish("rejected");
+                return None;
+            }
             TunnelRouteOutcome::Superseded => {
                 runtime_log::relay_route(
                     public_hostname.as_str(),
@@ -1820,31 +1827,39 @@ mod tests {
     #[tokio::test]
     async fn stream_open_deadline_drops_visitor_and_releases_pending_capacity() -> io::Result<()> {
         let endpoint_identity = generate_test_endpoint_identity()?;
-        let router = TunnelRouter::configured(
-            &relay_hostname("Tunnel.Example.Test."),
-            &[RelayTunnelConfig {
-                id: None,
-                public_hostnames: vec![public_hostname("App.Example.Test.").into()],
-                authorized_endpoint_identities: vec![endpoint_identity.endpoint_identity.clone()],
-                http_redirect: true,
-                visitor_networks: None,
-            }],
+        let offline = generate_test_endpoint_identity()?;
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+            stream_open_timeout: Duration::from_millis(50),
+            max_pending_stream_opens: 4,
+            ..RelayAdmissionLimits::for_test()
+        });
+        let tunnel = |name, identity| RelayTunnelConfig {
+            id: None,
+            public_hostnames: vec![public_hostname(name).into()],
+            authorized_endpoint_identities: vec![identity],
+            http_redirect: true,
+            visitor_networks: None,
+        };
+        let relay = relay_hostname("Tunnel.Example.Test.");
+        let router = TunnelRouter::from_authorization_with_admission(
+            crate::RelayAuthorization::from_static_tunnels(
+                &relay,
+                &[
+                    tunnel(
+                        "app.example.test",
+                        endpoint_identity.endpoint_identity.clone(),
+                    ),
+                    tunnel("offline.example.test", offline.endpoint_identity),
+                ],
+            )?,
+            &policy,
+            RelayMetrics::for_test(),
         )?;
         let fixture =
             TunnelConnectionFixture::connect_with_stream_budget(&endpoint_identity, 1).await?;
         router.register(fixture.relay_connection.clone()).await;
-        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
-            stream_open_timeout: Duration::from_millis(50),
-            max_pending_stream_opens: 1,
-            ..RelayAdmissionLimits::for_test()
-        });
         let metrics = router.metrics();
-        let intake = VisitorIntake::new(
-            relay_hostname("Tunnel.Example.Test."),
-            router,
-            None,
-            policy.clone(),
-        )?;
+        let intake = VisitorIntake::new(relay, router.clone(), None, policy.clone())?;
 
         // Open the only Visitor credit and leave its permit held.
         let (_held_send, _held_recv) = timeout(
@@ -1881,21 +1896,18 @@ mod tests {
                 )
         );
 
-        // Pending-open capacity must recover after the deadline rejects the waiter.
-        let recovered = timeout(Duration::from_secs(1), async {
-            loop {
-                if policy.try_admit_pending_stream_open().is_ok() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        assert!(
-            recovered.is_ok(),
-            "stream open timeout must release pending-open capacity"
-        );
-        assert_only_rejection(&metrics, VisitorRejectReason::StreamOpenFailed).await
+        assert_only_rejection(&metrics, VisitorRejectReason::StreamOpenFailed).await?;
+        // Both the shared permits and the one local reservation are reusable.
+        let permits: Vec<_> =
+            std::iter::from_fn(|| policy.try_admit_pending_stream_open().ok()).collect();
+        assert_eq!(permits.len(), 4);
+        assert!(matches!(
+            router
+                .route_tunnel_connection(&public_hostname("app.example.test"), localhost(0).ip())
+                .await,
+            TunnelRouteOutcome::Connected(_)
+        ));
+        Ok(())
     }
 
     #[tokio::test]

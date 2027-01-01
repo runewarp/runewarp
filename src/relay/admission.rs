@@ -55,6 +55,12 @@ impl Default for RelayAdmissionLimits {
 }
 
 impl RelayAdmissionLimits {
+    /// Leave room for link setups and two other Visitors where possible.
+    pub(super) fn shared_pending_limit(&self) -> Option<usize> {
+        let n = self.max_pending_stream_opens;
+        (n >= 2).then(|| n - (n - 1).min(max_pending_links(n) + 2))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
@@ -81,10 +87,11 @@ pub(crate) enum AdmissionLimit {
     Links,
     /// Link setups not yet answered.
     PendingLinks,
+    PendingStreamOpensPerTunnel,
 }
 
 impl AdmissionLimit {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::VisitorsGlobal,
         Self::VisitorSource,
         Self::Handshakes,
@@ -96,6 +103,7 @@ impl AdmissionLimit {
         Self::AcmeChallenges,
         Self::Links,
         Self::PendingLinks,
+        Self::PendingStreamOpensPerTunnel,
     ];
 
     /// Stable `limit` label value for admission metrics.
@@ -112,6 +120,7 @@ impl AdmissionLimit {
             Self::AcmeChallenges => "acme_challenge",
             Self::Links => "link_global",
             Self::PendingLinks => "pending_link",
+            Self::PendingStreamOpensPerTunnel => "pending_stream_open_per_tunnel",
         }
     }
 
@@ -128,6 +137,7 @@ impl AdmissionLimit {
             Self::AcmeChallenges => "acme-challenge",
             Self::Links => "link-global",
             Self::PendingLinks => "pending-link",
+            Self::PendingStreamOpensPerTunnel => "pending-stream-open-per-tunnel",
         }
     }
 }
@@ -300,6 +310,20 @@ impl RelayAdmissionPolicy {
     }
 
     pub(crate) fn report_saturation(&self, rejection: AdmissionRejection) {
+        self.report_saturation_at(rejection, self.limit_value(rejection.limit));
+    }
+
+    pub(super) fn report_tunnel_pending_limit(&self, active_work: usize, limit: usize) {
+        self.report_saturation_at(
+            AdmissionRejection {
+                limit: AdmissionLimit::PendingStreamOpensPerTunnel,
+                active_work,
+            },
+            Some(limit),
+        );
+    }
+
+    fn report_saturation_at(&self, rejection: AdmissionRejection, limit_value: Option<usize>) {
         #[cfg(test)]
         if let Some(counter) = AdmissionLimit::ALL
             .iter()
@@ -311,7 +335,7 @@ impl RelayAdmissionPolicy {
         #[cfg(test)]
         crate::capacity_benchmark::ADMISSION_REJECTIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(limit_value) = self.limit_value(rejection.limit)
+        if let Some(limit_value) = limit_value
             && self.should_log_saturation(rejection.limit)
         {
             runtime_log::relay_admission_saturated(
@@ -419,6 +443,8 @@ impl RelayAdmissionPolicy {
             }
             AdmissionLimit::AcmeChallenges => Some(self.limits.max_active_acme_challenges),
             AdmissionLimit::Links => Some(self.limits.max_links),
+            // Authorization can switch between shared and dedicated after startup.
+            AdmissionLimit::PendingStreamOpensPerTunnel => None,
             AdmissionLimit::PendingLinks => {
                 Some(max_pending_links(self.limits.max_pending_stream_opens))
             }
@@ -618,7 +644,8 @@ pub(crate) struct AdmissionLogGate {
 
 impl AdmissionLogGate {
     fn should_log(&self, outcome: AdmissionLogOutcome, now: Instant) -> bool {
-        {
+        // Another Tunnel's success cannot establish recovery for this aggregate warning.
+        if outcome != AdmissionLogOutcome::Saturation(AdmissionLimit::PendingStreamOpensPerTunnel) {
             let mut active = self
                 .active
                 .lock()
@@ -999,6 +1026,69 @@ mod tests {
         assert_eq!(
             backoff.on_error(&io::Error::from(io::ErrorKind::InvalidInput)),
             None
+        );
+    }
+
+    #[test]
+    fn one_tunnel_leaves_two_slots_beside_maximum_link_setups_where_possible() {
+        let cap = |n| {
+            RelayAdmissionLimits {
+                max_pending_stream_opens: n,
+                ..Default::default()
+            }
+            .shared_pending_limit()
+        };
+        assert_eq!(cap(0), None);
+        assert_eq!(cap(1), None);
+        for (n, expected) in [
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (8, 5),
+            (9, 6),
+            (16, 13),
+            (17, 13),
+            (24, 20),
+            (25, 21),
+            (32, 28),
+            (4096, 3838),
+        ] {
+            assert_eq!(cap(n), Some(expected), "N={n}");
+        }
+        for n in 2..=4096 {
+            let busy = cap(n).expect("shared cap");
+            assert!(busy >= 1);
+            let spare = n - busy - super::max_pending_links(n);
+            assert_eq!(
+                spare,
+                match n {
+                    2 => 0,
+                    3 => 1,
+                    _ => 2,
+                },
+                "N={n}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_tunnel_warning_uses_the_decision_limit_without_arming_recovery() {
+        let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits::default());
+        let limit = AdmissionLimit::ALL[11];
+        assert_eq!(limit.metric_label(), "pending_stream_open_per_tunnel");
+        assert_eq!(AdmissionLimit::ALL[3], AdmissionLimit::PendingStreamOpens);
+        assert_eq!(AdmissionLimit::ALL[4], AdmissionLimit::ActiveRoutedStreams);
+        assert_eq!(AdmissionLimit::ALL[10], AdmissionLimit::PendingLinks);
+        let logs = crate::quic::tests::capture_logs(|| {
+            for _ in 0..2 {
+                policy.report_tunnel_pending_limit(3839, 3838);
+                policy.report_recovery(&AdmissionLimit::ALL);
+            }
+        });
+        assert_eq!(logs.lines().count(), 1);
+        assert!(
+            logs.contains("scope=pending-stream-open-per-tunnel active-work=3839 limit=3838"),
+            "{logs}"
         );
     }
 

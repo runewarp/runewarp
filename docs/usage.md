@@ -721,7 +721,7 @@ Relay lines to know:
 
 - startup and listeners: `relay runtime started: relay-generation=<uuid>`, `relay visitor listener ready: bind-address=<addr>`, `relay tunnel listener ready: bind-address=<addr>`, `relay readiness listener enabled: bind-address=<addr> kind=tcp-probe-only`, `relay readiness gained`, `relay readiness lost`, `relay drain started`, `relay metrics listener enabled: bind-address=<addr>`, `relay trace export enabled: endpoint=<url> sample-ratio=<ratio>`
 - Tunnel connections: `accepted` and `closed` at INFO; `unauthorized`, `failed`, and `dropped` at WARN. All but `failed` carry `endpoint-identity=<fingerprint>`; `failed` means the handshake broke before an identity was known
-- admission: `relay admission saturated: scope=<scope> active-work=<n> limit=<n>` / `relay admission recovered: scope=<scope>`
+- admission: `relay admission saturated: scope=<scope> active-work=<n> limit=<n>` / `relay admission recovered: scope=<scope>`. The `pending-stream-open-per-tunnel` warning reports the count and limit at refusal without identifying the Tunnel. This aggregate scope has no recovery line because a successful Visitor can belong to a different Tunnel
 - config reload: `relay config reload: outcome=applied identities-added=<n> identities-removed=<n> hostnames-added=<n> hostnames-removed=<n> connections-closed=<n> streams-reset=<n> certificate=<unchanged|replaced>` (plus both leaf fingerprints when replaced), `outcome=unchanged`, and `outcome=ignored` at INFO; `outcome=rejected: <reason>` at WARN
 - task failures: ERROR `relay task panicked: task=<visitor-intake|tunnel-handshake>`, with that task's `relay-generation` and `connection-id` but never the panic message; the Relay keeps serving (see [security](security.md#panic-reports))
 

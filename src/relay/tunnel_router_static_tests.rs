@@ -73,6 +73,7 @@ async fn route(router: &TunnelRouter, name: &str) -> Result<EndpointIdentity, &'
     {
         TunnelRouteOutcome::Connected(route) => Ok(route.endpoint_identity().clone()),
         TunnelRouteOutcome::Unauthorized => Err("unauthorized"),
+        TunnelRouteOutcome::PendingLimit { .. } => Err("pending limit"),
         TunnelRouteOutcome::Superseded => Err("superseded"),
         TunnelRouteOutcome::NoActiveTunnelConnection => Err("no active tunnel connection"),
         TunnelRouteOutcome::SourceNotAllowed => Err("source not allowed"),
@@ -435,7 +436,7 @@ async fn an_http_redirect_only_change_touches_no_connections() -> io::Result<()>
 async fn a_merged_pool_over_the_cap_keeps_its_connections_and_refuses_new_ones_until_under_it()
 -> io::Result<()> {
     use crate::metrics::RelayMetrics;
-    use crate::relay::admission::{AdmissionLimit, AdmissionRejection, TunnelConnectionAdmission};
+    use crate::relay::admission::{AdmissionLimit, AdmissionRejection};
 
     let first = generate_test_endpoint_identity()?;
     let second = generate_test_endpoint_identity()?;
@@ -453,7 +454,7 @@ async fn a_merged_pool_over_the_cap_keeps_its_connections_and_refuses_new_ones_u
                 tunnel(&["api.example.test"], &[&second]),
             ],
         )?,
-        TunnelConnectionAdmission::new(limits),
+        &RelayAdmissionPolicy::new(limits),
         RelayMetrics::for_test(),
     )?;
     let first_connection = connect(&router, &first).await?;
@@ -551,5 +552,311 @@ async fn a_registration_paused_across_a_commit_lands_in_the_live_pool() -> io::R
         Ok(api.endpoint_identity.clone()),
         "the connection must not be stranded in a detached pool"
     );
+    Ok(())
+}
+
+async fn reserve(router: &TunnelRouter, name: &str) -> super::VisitorRoute {
+    let TunnelRouteOutcome::Connected(route) = router
+        .route_tunnel_connection(&hostname(name), LOCALHOST)
+        .await
+    else {
+        panic!("{name} must have room for a pending Visitor");
+    };
+    route
+}
+
+#[tokio::test]
+async fn pending_visitors_follow_current_grants_across_static_and_managed_replacement()
+-> io::Result<()> {
+    use crate::relay::authorization::without_peers;
+    const A: &str = "a.example.test";
+    const B: &str = "b.example.test";
+    const C: &str = "c.example.test";
+    let a = generate_test_endpoint_identity()?;
+    let b = generate_test_endpoint_identity()?;
+    let c = generate_test_endpoint_identity()?;
+    for managed in [false, true] {
+        let named = |mut config: RelayTunnelConfig, id| {
+            config.id = managed.then(|| crate::TunnelId::parse(id).expect("test ID"));
+            config
+        };
+        let first = named(tunnel(&[A], &[&a]), "first");
+        let second = named(tunnel(&[B], &[&b]), "second");
+        let other = named(tunnel(&[C], &[&c]), "other");
+        let merged = named(tunnel(&[A, B], &[&a, &b]), "replacement");
+        let initial = [first.clone(), second.clone(), other.clone()];
+        let (router, policy) = limited_router(&initial)?;
+        let _a = connect(&router, &a).await?;
+        let _b = connect(&router, &b).await?;
+        let _c = connect(&router, &c).await?;
+        let apply = async |configs: &[RelayTunnelConfig]| -> io::Result<()> {
+            if managed {
+                router
+                    .replace_authorization(&relay_hostname(), &without_peers(configs))
+                    .await?;
+            } else {
+                applied(replace(&router, configs).await?);
+            }
+            Ok(())
+        };
+        let pending_a = reserve(&router, A).await;
+        let mut pending_b = reserve(&router, B).await;
+        // New indices, new Managed ID, two surviving waits against a limit of one.
+        apply(&[other.clone(), merged.clone()]).await?;
+        assert!(matches!(
+            router
+                .route_tunnel_connection(&hostname(A), LOCALHOST)
+                .await,
+            TunnelRouteOutcome::PendingLimit {
+                active_work: 2,
+                limit: 1
+            }
+        ));
+        drop(reserve(&router, C).await);
+        pending_b
+            .run_pending(async {})
+            .await
+            .expect("still authorized");
+        apply(&[other.clone(), second, first]).await?;
+        assert_eq!(route(&router, A).await, Err("pending limit"));
+        assert_eq!(route(&router, B).await, Err("pending limit"));
+        drop(reserve(&router, C).await);
+        apply(&[merged, other]).await?;
+        let permit = policy
+            .try_admit_active_routed_stream()
+            .expect("active capacity");
+        let (reason, stale) = router
+            .register_active_visitor_work(&hostname(A), LOCALHOST, pending_a, permit)
+            .err()
+            .expect("old snapshot");
+        assert_eq!(reason, super::VisitorWorkRejection::Unauthorized);
+        drop(stale);
+        assert_eq!(route(&router, A).await, Err("pending limit"));
+        drop(pending_b);
+        drop(reserve(&router, A).await);
+    }
+    Ok(())
+}
+
+fn limited_router(
+    configs: &[RelayTunnelConfig],
+) -> io::Result<(TunnelRouter, RelayAdmissionPolicy)> {
+    let policy = RelayAdmissionPolicy::new(RelayAdmissionLimits {
+        max_pending_stream_opens: 4,
+        ..Default::default()
+    });
+    let router = TunnelRouter::from_authorization_with_admission(
+        crate::RelayAuthorization::from_shared_tunnels(
+            &relay_hostname(),
+            &crate::relay::authorization::without_peers(configs),
+        )?,
+        &policy,
+        crate::metrics::RelayMetrics::new("test", false, policy.metrics_gauges()),
+    )?;
+    Ok((router, policy))
+}
+
+#[tokio::test]
+async fn offline_visitor_tunnels_count_but_link_only_tunnels_do_not() -> io::Result<()> {
+    let app = generate_test_endpoint_identity()?;
+    let other = generate_test_endpoint_identity()?;
+    let name = "app.example.test";
+    let single = tunnel(&[name, "alias.example.test"], &[&app]);
+    let (router, _) = limited_router(std::slice::from_ref(&single))?;
+    let _app = connect(&router, &app).await?;
+    let wait = reserve(&router, name).await;
+    let alias = reserve(&router, "alias.example.test").await;
+    let check_metrics = || {
+        let text = router.metrics().render();
+        assert!(!text.contains(r#"limit="pending_stream_open_per_tunnel""#));
+        assert_eq!(
+            crate::metrics::test_support::sample(
+                &text,
+                r#"runewarp_relay_admission_limit{limit="pending_stream_open"}"#
+            ),
+            Some(4.)
+        );
+    };
+    check_metrics();
+    replace(
+        &router,
+        &[tunnel(&["offline.example.test"], &[&other]), single.clone()],
+    )
+    .await?;
+    check_metrics();
+    assert_eq!(route(&router, name).await, Err("pending limit"));
+    drop(alias);
+    assert_eq!(route(&router, name).await, Err("pending limit"));
+    router
+        .replace_static_authorization(
+            &relay_hostname(),
+            &[
+                (single, None),
+                (
+                    tunnel(&[], &[&other]),
+                    Some(vec![app.endpoint_identity.clone()]),
+                ),
+            ],
+        )
+        .await?;
+    check_metrics();
+    let mut waits = vec![wait];
+    for _ in 1..4 {
+        waits.push(reserve(&router, name).await);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_last_pending_slot_survives_races_and_releases_on_every_exit() -> io::Result<()> {
+    let a = generate_test_endpoint_identity()?;
+    let b = generate_test_endpoint_identity()?;
+    let name = "app.example.test";
+    let (router, policy) = limited_router(&[
+        tunnel(&[name], &[&a]),
+        tunnel(&["other.example.test"], &[&b]),
+    ])?;
+    let _app = connect(&router, &a).await?;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let barrier = barrier.clone();
+        let router = router.clone();
+        tasks.spawn(async move {
+            barrier.wait().await;
+            router
+                .route_tunnel_connection(&hostname(name), LOCALHOST)
+                .await
+        });
+    }
+    let mut winners = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result.expect("race task") {
+            TunnelRouteOutcome::Connected(route) => winners.push(route),
+            TunnelRouteOutcome::PendingLimit {
+                active_work: 1,
+                limit: 1,
+            } => (),
+            _ => panic!("unexpected route outcome"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    drop(winners);
+    let route = reserve(&router, name).await;
+    drop(async move { drop(route) });
+    let mut route = reserve(&router, name).await;
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let cancelled = tokio::spawn(async move {
+        route
+            .run_pending(async {
+                started.send(()).expect("waiting for open");
+                std::future::pending::<()>().await
+            })
+            .await
+    });
+    waiting.await.expect("open started");
+    cancelled.abort();
+    assert!(cancelled.await.expect_err("aborted").is_cancelled());
+    let mut route = reserve(&router, name).await;
+    let panicked =
+        tokio::spawn(async move { route.run_pending(async { panic!("test open panic") }).await });
+    assert!(panicked.await.expect_err("panicked").is_panic());
+    let active = place(&router, &policy, name).await;
+    let pending = reserve(&router, name).await;
+    router.stop_accepting_new_work();
+    let permit = policy
+        .try_admit_active_routed_stream()
+        .expect("active capacity");
+    let (reason, pending) = router
+        .register_active_visitor_work(&hostname(name), LOCALHOST, pending, permit)
+        .err()
+        .expect("sealed");
+    assert_eq!(reason, super::VisitorWorkRejection::ShuttingDown);
+    drop(active);
+    assert!(router.has_outstanding_visitor_work());
+    drop(pending);
+    assert!(!router.has_outstanding_visitor_work());
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_cleanup_can_hold_global_capacity_without_blocking_fresh_routing() -> io::Result<()>
+{
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let app = generate_test_endpoint_identity()?;
+    let a = generate_test_endpoint_identity()?;
+    let b = generate_test_endpoint_identity()?;
+    let name = "app.example.test";
+    let initial = [
+        tunnel(&[name], &[&app]),
+        tunnel(&["a.example.test"], &[&a]),
+        tunnel(&["b.example.test"], &[&b]),
+    ];
+    let (router, policy) = limited_router(&initial)?;
+    let _app = connect(&router, &app).await?;
+    let _a = connect(&router, &a).await?;
+    let _b = connect(&router, &b).await?;
+    let _link = policy.try_admit_link().expect("link setup");
+    let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let TunnelRouteOutcome::Connected(mut old) = router
+        .route_tunnel_connection(&hostname(name), source)
+        .await
+    else {
+        panic!("old grant")
+    };
+    let old_permit = policy.try_admit_pending_stream_open().expect("old wait");
+    let commit = tokio::spawn({
+        let router = router.clone();
+        let mut narrowed = initial.clone();
+        narrowed[0].visitor_networks = Some(vec!["127.0.0.1/32".parse().expect("CIDR")]);
+        async move { replace(&router, &narrowed).await }
+    });
+    timeout(Duration::from_secs(2), async {
+        old.run_pending(std::future::pending::<()>())
+            .await
+            .expect_err("source revoked");
+        // Hold the cancelled route and permit across the swap, like a paused socket close.
+        let _fresh = reserve(&router, name).await;
+        let _fresh_permit = policy.try_admit_pending_stream_open().expect("new grant");
+        assert!(matches!(
+            router
+                .route_tunnel_connection(&hostname(name), source)
+                .await,
+            TunnelRouteOutcome::SourceNotAllowed
+        ));
+        let _first = reserve(&router, "a.example.test").await;
+        let _first_permit = policy
+            .try_admit_pending_stream_open()
+            .expect("unrelated progress");
+        let second = reserve(&router, "b.example.test").await;
+        assert!(policy.try_admit_pending_stream_open().is_err());
+        drop(second);
+        assert!(!commit.is_finished());
+        drop(old_permit);
+        drop(old);
+        commit.await.expect("commit task")?;
+        assert_eq!(route(&router, name).await, Err("pending limit"));
+        let _second = reserve(&router, "b.example.test").await;
+        let _second_permit = policy
+            .try_admit_pending_stream_open()
+            .expect("margin restored");
+        replace(&router, &initial).await?;
+        assert!(matches!(
+            router
+                .route_tunnel_connection(&hostname(name), source)
+                .await,
+            TunnelRouteOutcome::PendingLimit { .. }
+        ));
+        Ok::<_, io::Error>(())
+    })
+    .await
+    .expect("routing and withdrawal must progress")?;
+    assert!(matches!(
+        router
+            .route_tunnel_connection(&hostname(name), source)
+            .await,
+        TunnelRouteOutcome::Connected(_)
+    ));
     Ok(())
 }

@@ -18,7 +18,7 @@ use crate::{EndpointIdentity, PublicHostname, RelayHostname, RelayTunnelConfig};
 use super::admission::AdmissionRejection;
 #[cfg(test)]
 use super::admission::RelayAdmissionLimits;
-use super::admission::TunnelConnectionAdmission;
+use super::admission::{RelayAdmissionPolicy, TunnelConnectionAdmission};
 use super::authorization::{
     AuthorizationContinuity, AuthorizationSnapshot, AuthorizationState, PeerPolicy,
     PreparedAuthorization, RelayAuthorization,
@@ -33,6 +33,10 @@ pub(crate) enum TunnelRouteOutcome {
     SourceNotAllowed,
     /// An Authorization replacement committed between Tunnel selection and pending reservation.
     Superseded,
+    PendingLimit {
+        active_work: usize,
+        limit: usize,
+    },
     NoActiveTunnelConnection,
     /// Shutdown or drain sealed new Visitor placement.
     ShuttingDown,
@@ -94,11 +98,12 @@ struct ActiveVisitorWorkRecord {
 }
 
 struct PendingVisitorWorkRecord {
+    /// Index in the current snapshot. None once cancelled, while cleanup still owns the route.
+    tunnel_index: Option<usize>,
     public_hostname: PublicHostname,
     visitor_source: IpAddr,
     endpoint_identity: EndpointIdentity,
     abort_handle: AbortHandle,
-    abort_requested: bool,
 }
 
 #[derive(Clone, Default)]
@@ -234,6 +239,7 @@ struct ActiveVisitorWorkState {
 struct ActiveVisitorWorkSet {
     work: HashMap<u64, ActiveVisitorWorkRecord>,
     pending_work: HashMap<u64, PendingVisitorWorkRecord>,
+    pending_by_tunnel: Vec<usize>,
     /// Active authorized HTTP redirects (decision through socket close). Never counted as Visitors.
     redirects: HashMap<u64, ActiveHttpRedirectRecord>,
     /// Pending Endpoint link setups (admission through offer and commit).
@@ -244,6 +250,41 @@ struct ActiveVisitorWorkSet {
 }
 
 impl ActiveVisitorWorkSet {
+    fn remove_pending(&mut self, id: u64) -> bool {
+        let Some(record) = self.pending_work.remove(&id) else {
+            return false;
+        };
+        if let Some(index) = record.tunnel_index {
+            self.pending_by_tunnel[index] -= 1;
+        }
+        true
+    }
+
+    /// Indices are snapshot-local. Even when a pool survives, its grants can split or merge.
+    fn reassign_pending(&mut self, snapshot: &AuthorizationSnapshot) -> Vec<u64> {
+        self.pending_by_tunnel = vec![0; snapshot.tunnel_count()];
+        let mut cancelled = Vec::new();
+        for (&id, record) in &mut self.pending_work {
+            if record.tunnel_index.is_some() {
+                record.tunnel_index = authorized_tunnel(
+                    &record.public_hostname,
+                    record.visitor_source,
+                    &record.endpoint_identity,
+                    snapshot,
+                );
+                if record.tunnel_index.is_none() {
+                    record.abort_handle.abort();
+                }
+            }
+            if let Some(index) = record.tunnel_index {
+                self.pending_by_tunnel[index] += 1;
+            } else {
+                cancelled.push(id);
+            }
+        }
+        cancelled
+    }
+
     /// Placed work that has not ended.
     fn in_flight(&self) -> usize {
         let in_flight = self.work.len();
@@ -283,9 +324,7 @@ impl Drop for ActiveVisitorAdmission {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pending_work
-                .remove(&self.pending_id)
-                .is_some();
+                .remove_pending(self.pending_id);
             if removed {
                 self.state.quiescent.notify_waiters();
                 self.state.work_released.notify_waiters();
@@ -395,6 +434,7 @@ pub(crate) struct TunnelRouter {
     next_stream_id: Arc<AtomicU64>,
     accepting_tunnel_connections: Arc<AtomicBool>,
     tunnel_connection_admission: TunnelConnectionAdmission,
+    shared_pending_limit: Option<usize>,
     readiness: Arc<StdRwLock<Option<ReadinessGate>>>,
     first_apply_completed: Arc<AtomicBool>,
     /// Set once shutdown starts closing every Tunnel connection, so Visitors cut by that close
@@ -583,6 +623,7 @@ impl TunnelRouter {
     fn reserve_pending_visitor_work(
         &self,
         snapshot: &Arc<AuthorizationSnapshot>,
+        tunnel_index: usize,
         public_hostname: PublicHostname,
         visitor_source: IpAddr,
         endpoint_identity: EndpointIdentity,
@@ -598,16 +639,27 @@ impl TunnelRouter {
         if !Arc::ptr_eq(snapshot, &self.authorization.current()) {
             return Err(TunnelRouteOutcome::Superseded);
         }
+        let count = &mut inner.pending_by_tunnel[tunnel_index];
+        if let Some(limit) = self.shared_pending_limit
+            && snapshot.shares_visitor_capacity()
+            && *count >= limit
+        {
+            return Err(TunnelRouteOutcome::PendingLimit {
+                active_work: *count,
+                limit,
+            });
+        }
+        *count += 1;
         let pending_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         inner.pending_work.insert(
             pending_id,
             PendingVisitorWorkRecord {
+                tunnel_index: Some(tunnel_index),
                 public_hostname,
                 visitor_source,
                 endpoint_identity,
                 abort_handle,
-                abort_requested: false,
             },
         );
         Ok(ActiveVisitorAdmission {
@@ -658,6 +710,7 @@ impl TunnelRouter {
             visitor_work: Arc::new(ActiveVisitorWorkState {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
+                    pending_by_tunnel: vec![0],
                     pending_work: HashMap::new(),
                     redirects: HashMap::new(),
                     pending_links: HashMap::new(),
@@ -671,6 +724,7 @@ impl TunnelRouter {
             commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_stream_id: Arc::new(AtomicU64::new(1)),
             accepting_tunnel_connections: Arc::new(AtomicBool::new(true)),
+            shared_pending_limit: None,
             tunnel_connection_admission,
             readiness: Arc::new(StdRwLock::new(None)),
             first_apply_completed: Arc::new(AtomicBool::new(false)),
@@ -714,16 +768,17 @@ impl TunnelRouter {
     pub(crate) fn from_authorization(authorization: RelayAuthorization) -> io::Result<Self> {
         Self::from_authorization_with_admission(
             authorization,
-            TunnelConnectionAdmission::new(RelayAdmissionLimits::default()),
+            &RelayAdmissionPolicy::new(RelayAdmissionLimits::default()),
             RelayMetrics::for_test(),
         )
     }
 
     pub(crate) fn from_authorization_with_admission(
         authorization: RelayAuthorization,
-        tunnel_connection_admission: TunnelConnectionAdmission,
+        policy: &RelayAdmissionPolicy,
         metrics: RelayMetrics,
     ) -> io::Result<Self> {
+        let tunnel_connection_admission = policy.tunnel_connections();
         let tunnel_count = authorization.current_tunnel_count();
         let mut tunnel_pools = Vec::with_capacity(tunnel_count);
         for _ in 0..tunnel_count {
@@ -740,6 +795,7 @@ impl TunnelRouter {
                 inner: StdMutex::new(ActiveVisitorWorkSet {
                     work: HashMap::new(),
                     pending_work: HashMap::new(),
+                    pending_by_tunnel: vec![0; tunnel_count],
                     redirects: HashMap::new(),
                     pending_links: HashMap::new(),
                     link_legs: 0,
@@ -752,6 +808,7 @@ impl TunnelRouter {
             commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_stream_id: Arc::new(AtomicU64::new(1)),
             accepting_tunnel_connections: Arc::new(AtomicBool::new(true)),
+            shared_pending_limit: policy.limits().shared_pending_limit(),
             tunnel_connection_admission,
             readiness: Arc::new(StdRwLock::new(None)),
             first_apply_completed: Arc::new(AtomicBool::new(false)),
@@ -956,9 +1013,7 @@ impl TunnelRouter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let next = self.authorization.commit(prepared);
-            let pending = cancel_pending_matching(&mut inner.pending_work, |pending| {
-                !pending_remains_authorized(pending, &next)
-            });
+            let pending = inner.reassign_pending(&next);
             let (streams_reset, streams) =
                 cancel_streams_matching(&mut inner.work, &mut |stream| {
                     !stream_remains_authorized(stream, &next)
@@ -1102,6 +1157,7 @@ impl TunnelRouter {
         };
         let admission = match self.reserve_pending_visitor_work(
             &snapshot,
+            tunnel_index,
             public_hostname.clone(),
             visitor_source,
             connection.endpoint_identity().clone(),
@@ -1292,16 +1348,13 @@ impl TunnelRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = self.authorization.current();
         let remains_current_and_authorized = Arc::ptr_eq(&route.authorization, &snapshot)
-            && match (
-                snapshot.tunnel_index_for_public_hostname(public_hostname),
-                snapshot.tunnel_index_for_endpoint_identity(route.connection.endpoint_identity()),
-            ) {
-                (Some(hostname_tunnel), Some(identity_tunnel)) => {
-                    hostname_tunnel == identity_tunnel
-                        && snapshot.allows_visitor_source(hostname_tunnel, visitor_source)
-                }
-                _ => false,
-            };
+            && authorized_tunnel(
+                public_hostname,
+                visitor_source,
+                route.connection.endpoint_identity(),
+                &snapshot,
+            )
+            .is_some();
         if inner.sealed || !remains_current_and_authorized {
             let rejection = if inner.sealed {
                 VisitorWorkRejection::ShuttingDown
@@ -1317,7 +1370,7 @@ impl TunnelRouter {
             authorization: _,
             mut admission,
         } = route;
-        inner.pending_work.remove(&admission.pending_id);
+        inner.remove_pending(admission.pending_id);
         admission.pending = false;
         Ok(self.register_active_visitor_work_locked(
             &mut inner,
@@ -1716,23 +1769,6 @@ fn cancel_streams_matching(
     (reset, affected)
 }
 
-fn cancel_pending_matching(
-    pending: &mut HashMap<u64, PendingVisitorWorkRecord>,
-    mut should_cancel: impl FnMut(&PendingVisitorWorkRecord) -> bool,
-) -> Vec<u64> {
-    let mut affected = Vec::new();
-    for (&id, record) in pending.iter_mut() {
-        if record.abort_requested || should_cancel(record) {
-            if !record.abort_requested {
-                record.abort_requested = true;
-                record.abort_handle.abort();
-            }
-            affected.push(id);
-        }
-    }
-    affected
-}
-
 fn cancel_redirects_matching(
     redirects: &mut HashMap<u64, ActiveHttpRedirectRecord>,
     mut should_cancel: impl FnMut(&ActiveHttpRedirectRecord) -> bool,
@@ -1780,42 +1816,25 @@ fn stream_remains_authorized(
     stream: &ActiveVisitorWorkRecord,
     snapshot: &AuthorizationSnapshot,
 ) -> bool {
-    route_remains_authorized(
+    authorized_tunnel(
         &stream.public_hostname,
         stream.visitor_source,
         &stream.endpoint_identity,
         snapshot,
     )
+    .is_some()
 }
 
-fn pending_remains_authorized(
-    pending: &PendingVisitorWorkRecord,
-    snapshot: &AuthorizationSnapshot,
-) -> bool {
-    route_remains_authorized(
-        &pending.public_hostname,
-        pending.visitor_source,
-        &pending.endpoint_identity,
-        snapshot,
-    )
-}
-
-fn route_remains_authorized(
+fn authorized_tunnel(
     public_hostname: &PublicHostname,
     visitor_source: IpAddr,
     endpoint_identity: &EndpointIdentity,
     snapshot: &AuthorizationSnapshot,
-) -> bool {
-    match (
-        snapshot.tunnel_index_for_public_hostname(public_hostname),
-        snapshot.tunnel_index_for_endpoint_identity(endpoint_identity),
-    ) {
-        (Some(hostname_tunnel), Some(identity_tunnel)) => {
-            hostname_tunnel == identity_tunnel
-                && snapshot.allows_visitor_source(hostname_tunnel, visitor_source)
-        }
-        _ => false,
-    }
+) -> Option<usize> {
+    let index = snapshot.tunnel_index_for_public_hostname(public_hostname)?;
+    (snapshot.tunnel_index_for_endpoint_identity(endpoint_identity)? == index
+        && snapshot.allows_visitor_source(index, visitor_source))
+    .then_some(index)
 }
 
 #[cfg(test)]
@@ -1844,7 +1863,7 @@ mod tests {
 
     use super::{TunnelRegistrationOutcome, TunnelRouteOutcome, TunnelRouter};
     use crate::relay::admission::{
-        AdmissionLimit, AdmissionRejection, RelayAdmissionLimits, TunnelConnectionAdmission,
+        AdmissionLimit, AdmissionRejection, RelayAdmissionLimits, RelayAdmissionPolicy,
     };
     use crate::relay::readiness::ReadinessGate;
     use crate::tls_material::{certificate_chain_from_pem, private_key_from_pem};
@@ -2464,7 +2483,7 @@ mod tests {
         };
         let router = TunnelRouter::from_authorization_with_admission(
             authorization,
-            TunnelConnectionAdmission::new(limits),
+            &RelayAdmissionPolicy::new(limits),
             RelayMetrics::for_test(),
         )?;
 

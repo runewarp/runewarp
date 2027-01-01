@@ -190,7 +190,7 @@ impl Harness {
         let admission = RelayAdmissionPolicy::new(limits);
         let router = TunnelRouter::from_authorization_with_admission(
             authorization.clone(),
-            admission.tunnel_connections(),
+            &admission,
             crate::metrics::RelayMetrics::for_test(),
         )
         .expect("router");

@@ -160,7 +160,12 @@ impl TunnelConnectionStreamHandler {
             crate::latency_probes::Stage::EndpointReadDone,
         );
         let public_hostname = parsed_client_hello.public_hostname().clone();
-        let Some(service) = services.select(&public_hostname) else {
+        let Some(service) = self
+            .services
+            .permits_local()
+            .then(|| services.select(&public_hostname))
+            .flatten()
+        else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,

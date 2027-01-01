@@ -347,6 +347,7 @@ impl World {
         }
         let (daemon, mut role) = Daemon::unassigned(key, &self.network, local);
         let assignment = EndpointManagedInput {
+            routing: crate::EndpointRouting::Local,
             relays: relays.iter().map(|relay| address(NAMES[*relay])).collect(),
             peers: peer.into_iter().collect(),
         };

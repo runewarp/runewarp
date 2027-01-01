@@ -1,6 +1,14 @@
 {
   "revision": "ep-7",
   "input": {
+    "routing": {
+      "policy": "assignment_only",
+      "assignments": [
+        {"hostname": "App.Example.com.", "service": "web", "certificate_source": "provider", "provider_wildcard": "*.Example.com."},
+        {"hostname": "*.Preview.Example.com.", "service": "web", "certificate_source": "supplied"},
+        {"hostname": "api.other.example", "service": "api", "certificate_source": "acme"}
+      ]
+    },
     "relays": ["relay-b.example.com:8443", "relay-a.example.com", "relay-c.example.com"],
     "peers": {
       "home": "rw1lmwt4xrk2sepplkuh2v8v4pjzrldew5cwe2ryy87mjafsaj5xggqgau9hw",

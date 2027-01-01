@@ -181,6 +181,7 @@ impl Rollout {
         let runtime = tokio::spawn(async move { controller.run().await });
         adapter
             .apply(EndpointManagedInput {
+                routing: crate::EndpointRouting::Local,
                 relays: vec![address()],
                 peers: Vec::new(),
             })
@@ -318,6 +319,7 @@ async fn another_spelling_of_the_address_is_the_same_primary() {
         rollout
             .adapter
             .apply(EndpointManagedInput {
+                routing: crate::EndpointRouting::Local,
                 relays: vec![RelayAddress::parse(&spelling).expect("valid address")],
                 peers: Vec::new(),
             })

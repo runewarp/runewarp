@@ -27,7 +27,8 @@ mod tls;
 
 pub use adapter::{ApplyError, RoleAdapter};
 pub use input::{
-    EndpointManagedInput, InputError, RelayManagedInput, parse_endpoint_input, parse_relay_input,
+    CertificateSource, EndpointManagedInput, EndpointRouting, HostnameAssignment, InputError,
+    RelayManagedInput, parse_endpoint_input, parse_relay_input,
 };
 pub use limits::{ManagedSessionLimitKind, ManagedSessionLimits};
 pub use role::{EndpointSessionRole, ManagedSessionRole};

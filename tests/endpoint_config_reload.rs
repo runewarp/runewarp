@@ -719,7 +719,7 @@ async fn only_explicit_valid_reloads_change_new_visitor_traffic() {
         let control = if managed {
             let material = common::generate_control_mtls_material("endpoint");
             trust.push_str(&material.ca_cert_pem);
-            let input = serde_json::json!({"relays": [address]});
+            let input = serde_json::json!({"routing":{"policy":"local"},"relays": [address]});
             Some(
                 common::fake_control::FakeControl::start(
                     &material,

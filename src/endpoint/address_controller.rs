@@ -594,10 +594,22 @@ impl AddressController {
                     tokio::select! {
                         biased;
                         apply = apply_rx.recv() => {
-                            let Some(EndpointAssignmentApply { addresses, done }) = apply else {
+                            let Some(EndpointAssignmentApply { addresses, routing, forwarding, done }) = apply else {
                                 self.request_shutdown();
                                 return self.run_until_idle().await;
                             };
+                            // A disconnected session can drop its apply future while the command waits.
+                            if done.is_closed() {
+                                continue;
+                            }
+                            // Commit policy before any new address worker can accept a Visitor.
+                            // No await or fallible operation separates these updates from the ACK.
+                            if let Some((slot, policy)) = routing {
+                                *slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
+                            }
+                            if let Some(forwarding) = forwarding {
+                                forwarding.apply_managed(addresses.clone());
+                            }
                             let status = convergence
                                 .set_assigned(&addresses)
                                 .unwrap_or_else(|| convergence.current());
@@ -1003,7 +1015,8 @@ mod tests {
             .map(|address| format!("{}:{}", address.hostname(), address.port()))
             .collect();
         crate::EndpointAssignmentAdapter::parse_input(
-            &serde_json::json!({ "relays": json_addresses }).to_string(),
+            &serde_json::json!({ "routing":{"policy":"local"},"relays": json_addresses })
+                .to_string(),
             &ManagedSessionLimits::default(),
         )
         .expect("input should parse")
@@ -1017,6 +1030,7 @@ mod tests {
         let applied = parse_relays(addresses).await;
         adapter
             .apply(crate::managed_session::EndpointManagedInput {
+                routing: crate::EndpointRouting::Local,
                 relays: applied.clone(),
                 peers: Vec::new(),
             })
@@ -1615,7 +1629,7 @@ mod tests {
             adapter
                 .apply(
                     crate::EndpointAssignmentAdapter::parse_input(
-                        &serde_json::json!({ "relays": ["tunnel.example.test"] }).to_string(),
+                        &serde_json::json!({ "routing":{"policy":"local"},"relays": ["tunnel.example.test"] }).to_string(),
                         &ManagedSessionLimits::default(),
                     )
                     .expect("input should parse"),
@@ -1772,7 +1786,7 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    &serde_json::json!({ "relays": ["tunnel.example.test"] }).to_string(),
+                    &serde_json::json!({ "routing":{"policy":"local"},"relays": ["tunnel.example.test"] }).to_string(),
                     &ManagedSessionLimits::default(),
                 )
                 .expect("input should parse"),
@@ -1799,7 +1813,7 @@ mod tests {
         adapter
             .apply(
                 crate::EndpointAssignmentAdapter::parse_input(
-                    &serde_json::json!({ "relays": ["a.example.test", "b.example.test"] })
+                    &serde_json::json!({ "routing":{"policy":"local"},"relays": ["a.example.test", "b.example.test"] })
                         .to_string(),
                     &ManagedSessionLimits::default(),
                 )

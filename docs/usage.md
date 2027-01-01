@@ -305,7 +305,7 @@ visitor-hostnames = ["*"]
 backend = "tcp://127.0.0.1:8443"
 ```
 
-`control` replaces `relays`; a config cannot set both. A `[[service]]` with `visitor-hostnames = ["*"]` is the Catch-all Service: it forwards every hostname Control assigns that no other Service lists to one backend. To split hostnames across backends, list the assigned hostnames in each `[[service]]`'s `visitor-hostnames`, with or without a Catch-all beside them. Without a Catch-all, a Visitor for an assigned hostname that matches no Service gets a TLS `unrecognized_name` alert.
+`control` replaces `relays`; a config cannot set both. This example requires [local routing](managed.md#endpoint-input) from Control. Assignment-only routing refuses all new Visitors, even with local matches. Under local routing a `[[service]]` with `visitor-hostnames = ["*"]` is the Catch-all Service: it forwards every hostname Control assigns that no other Service lists to one backend. To split hostnames across backends, list the assigned hostnames in each `[[service]]`'s `visitor-hostnames`, with or without a Catch-all beside them. Without a Catch-all, a Visitor for an assigned hostname that matches no Service gets a TLS `unrecognized_name` alert.
 
 ### Trust for Control and Relays
 

@@ -101,6 +101,10 @@ Runewarp keeps public routing authority on the Relay:
 
 That keeps public hostname ownership explicit even when the Endpoint uses a different local routing shape.
 
+A Managed Endpoint starts without Visitor routing permission. The Address controller installs the [routing policy](managed.md#endpoint-input) before starting workers for the same Revision. Every Tunnel connection checks the current policy after reading SNI. A local reload replaces Services independently and cannot change the policy. Static Endpoints and Managed Endpoints with local routing use the shapes below.
+
+Under **Assignment-only routing**, each **Hostname assignment** keeps the Service name and certificate source together. Assignments reject overlaps, including exact names under a wildcard. Core stores the validated set in memory and refuses all new Visitors under this policy, even when the set is empty. Existing streams keep the Service they selected.
+
 ## Supported routing shapes
 
 | Shape | Relay side (`relay.toml`) | Endpoint side (`config.toml`) | Use when |

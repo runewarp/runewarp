@@ -118,7 +118,7 @@ fn format_endpoint_snapshot(revision: &str, relays: &[String]) -> String {
     let payload = serde_json::json!({
         "revision": revision,
         "input": {
-            "relays": relays,
+            "routing":{"policy":"local"},"relays": relays,
         }
     });
     format!("event: snapshot\ndata: {payload}\n\n")

@@ -199,6 +199,7 @@ fn endpoint_snapshots_keep_the_order_of_relays_and_name_peers() {
     assert_eq!(
         input,
         EndpointManagedInput {
+            routing: crate::EndpointRouting::Local,
             relays: Vec::new(),
             peers: Vec::new(),
         }
@@ -435,7 +436,7 @@ async fn a_rejected_input_leaves_its_session_open_for_the_next() {
 /// `count` names of the longest kind, for one key.
 fn directory(count: usize) -> Value {
     let names = (0..count).map(|index| (format!("{index:0>63}"), json!(A)));
-    json!({"relays": [], "peers": names.collect::<serde_json::Map<_, _>>()})
+    json!({"routing":{"policy":"local"},"relays": [], "peers": names.collect::<serde_json::Map<_, _>>()})
 }
 
 #[tokio::test]
@@ -443,7 +444,26 @@ async fn each_endpoint_limit_ends_the_session_alone() {
     const LINE: usize = 4 * 1024;
     const SNAPSHOT: usize = 4 * 1024 * 1024;
     let spread = |value: &Value| serde_json::to_string_pretty(value).expect("JSON");
-    let full = spread(&directory(4_096));
+    // Each row fits a data line, but the complete document needs multiline framing.
+    let assigned = |count: usize| {
+        let rows: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "hostname": format!("app-{i}.example.com"), "service":"web",
+                    "certificate_source":"provider", "provider_wildcard":"*.example.com"
+                })
+            })
+            .collect();
+        let mut input = directory(4_096);
+        input["routing"] = json!({"policy":"assignment_only","assignments":rows});
+        input["relays"] = json!(
+            (0..256)
+                .map(|i| format!("r{i}.example.com"))
+                .collect::<Vec<_>>()
+        );
+        spread(&input)
+    };
+    let full = assigned(256);
     assert!(full.len() < SNAPSHOT && full.lines().all(|line| line.len() < LINE));
     let mut running = Running::start(
         ManagedSessionRole::Endpoint(EndpointSessionRole::Hosting),
@@ -466,6 +486,7 @@ async fn each_endpoint_limit_ends_the_session_alone() {
     let padded = format!("{padding}{}", spread(&directory(1)));
     for (case, input) in [
         ("names", one_more),
+        ("assignments", assigned(257)),
         ("a line", one_line),
         ("the snapshot", padded),
     ] {

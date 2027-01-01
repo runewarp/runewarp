@@ -599,6 +599,7 @@ async fn static_readiness_fires_once_across_a_join_and_handover() {
 async fn apply(adapter: &mut crate::EndpointAssignmentAdapter, addresses: Vec<RelayAddress>) {
     adapter
         .apply(EndpointManagedInput {
+            routing: crate::EndpointRouting::Local,
             relays: addresses,
             peers: Vec::new(),
         })

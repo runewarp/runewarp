@@ -107,19 +107,40 @@ impl ServicesSnapshot {
 /// The Endpoint's current [`ServicesSnapshot`], shared by every Tunnel connection. A config
 /// reload replaces it whole; streams that already loaded the old one keep it.
 #[derive(Clone)]
-pub(crate) struct LiveServices(Arc<RwLock<Arc<ServicesSnapshot>>>);
+pub(crate) struct LiveServices {
+    local: Arc<RwLock<Arc<ServicesSnapshot>>>,
+    pub(crate) routing: Arc<RwLock<Option<crate::EndpointRouting>>>,
+}
 
 impl LiveServices {
     pub(crate) fn new(snapshot: ServicesSnapshot) -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(snapshot))))
+        Self::with_routing(snapshot, Some(crate::EndpointRouting::Local))
+    }
+
+    pub(crate) fn with_routing(
+        snapshot: ServicesSnapshot,
+        routing: Option<crate::EndpointRouting>,
+    ) -> Self {
+        Self {
+            local: Arc::new(RwLock::new(Arc::new(snapshot))),
+            routing: Arc::new(RwLock::new(routing)),
+        }
+    }
+
+    /// Check after reading SNI. A local reload cannot restore routing permission.
+    pub(crate) fn permits_local(&self) -> bool {
+        matches!(
+            *self.routing.read().unwrap_or_else(PoisonError::into_inner),
+            Some(crate::EndpointRouting::Local)
+        )
     }
 
     pub(crate) fn load(&self) -> Arc<ServicesSnapshot> {
-        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.local.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn replace(&self, snapshot: ServicesSnapshot) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        *self.local.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
     }
 }
 

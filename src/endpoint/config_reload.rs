@@ -215,8 +215,10 @@ impl EndpointConfigReloader {
         if let Err(error) = reloaded {
             return Some(self.reject(&error.to_string()));
         }
-        self.services
-            .replace(ServicesSnapshot::new(services, configs));
+        self.services.replace(
+            ServicesSnapshot::new(services, configs),
+            &candidate.config.managed_services,
+        );
         self.tls = tls;
         self.running = candidate.config;
         self.acme.add(acme_runtimes);

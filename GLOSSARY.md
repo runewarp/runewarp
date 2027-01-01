@@ -106,7 +106,7 @@ _Avoid_: Backend address, tls://, Forward target
 A **Public hostname** or **Wildcard Public hostname** that **Control** associates with one **Service name** and certificate source on a particular **Endpoint**. The **Service target** and consent stay local.
 
 **Assignment-only routing**:
-A **Managed** Endpoint policy that excludes local hostname rules, including the **Catch-all Service**, even with no **Hostname assignments**.
+A **Managed** Endpoint policy that admits **Visitors** only through a **Hostname assignment** to an opted-in **Service** with the assigned certificate source available. Local hostname rules and the **Catch-all Service** never apply, even with no assignments.
 
 **Managed hostname opt-in**:
 The operator's permission for a named **Service** on a **Managed** Endpoint to receive assigned **Public hostnames** and appear by name in the hosting session's **Managed state document** (`services.names`). It grants neither **Public hostname authorization** nor **Peer** access, and never exposes backends, paths, keys, or policies.
@@ -116,7 +116,7 @@ The Endpoint-side rule that selects a **Service** from its configured **Public h
 _Avoid_: Public hostname authorization, Endpoint registration
 
 **Catch-all Service**:
-The one **Service** in an Endpoint configuration whose hostnames are written as `"*"` alone instead of explicit **Public hostnames**; it still requires its own unique **Service name**, and an Endpoint has at most one, alongside any number of other named Services. It receives every hostname admitted into its **Tunnel** that no other Service matches, and it always uses **TLS passthrough**, because terminating TLS needs known hostnames.
+The one **Service** in an Endpoint configuration whose hostnames are written as `"*"` alone instead of explicit **Public hostnames**; it still requires its own unique **Service name**, and an Endpoint has at most one, alongside any number of other named Services. Under local routing it receives every hostname admitted into its **Tunnel** that no other Service matches, and it always uses **TLS passthrough**, because terminating TLS needs known hostnames.
 _Avoid_: Default service, wildcard service
 
 **Services snapshot**:

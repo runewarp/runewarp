@@ -11,11 +11,12 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::Instrument as _;
 
+#[cfg(test)]
+use super::ServicesSnapshot;
+use super::service::VisitorRoute;
 use crate::acme::ACME_TLS_ALPN;
 use crate::client_hello::ParsedClientHello;
-use crate::endpoint::{
-    EndpointStreamLimits, LiveServices, ServicesSnapshot, TerminationTlsConfigs,
-};
+use crate::endpoint::{EndpointStreamLimits, LiveServices, TerminationTlsConfigs};
 use crate::metrics::{
     BackendDirection, CountedIo, EndpointMetrics, EndpointVisitor, EndpointVisitorRejectReason,
 };
@@ -25,7 +26,7 @@ use crate::runtime_log::{AcmeEvent, AcmeRole, EndpointRouteOutcome};
 use crate::tls_alert::{UNRECOGNIZED_NAME_ALERT_LIMIT, send_unrecognized_name_alert};
 use crate::trace_export::TracedStage;
 use crate::tunnel_framing::read_tunnel_stream;
-use crate::{EndpointTlsMode, PublicHostname, ServiceConfig, proxy::proxy_tcp_over_tunnel};
+use crate::{PublicHostname, ServiceConfig, proxy::proxy_tcp_over_tunnel};
 
 /// Start the `endpoint.visitor` span. It ends when the backend TCP connection is established or
 /// the stream is rejected, not at stream close.
@@ -74,30 +75,33 @@ impl TunnelConnectionStreamHandler {
 
     #[cfg(test)]
     pub(crate) async fn handle(&self, stream: EndpointTunnelStream) -> io::Result<()> {
-        self.handle_traced(stream, endpoint_visitor_span(), std::future::pending())
+        self.clone()
+            .handle_traced(stream, endpoint_visitor_span(), std::future::pending())
             .await
     }
 
     /// Handle a stream whose `endpoint.visitor` span started when the stream was accepted.
     /// `connection_closed` resolves when the stream's Tunnel connection ends.
-    pub(crate) async fn handle_traced(
-        &self,
+    pub(crate) fn handle_traced(
+        self,
         stream: EndpointTunnelStream,
         trace: TracedStage,
         connection_closed: impl Future<Output = ()> + Send,
-    ) -> io::Result<()> {
-        // Lines logged until the span ends carry its trace IDs. The work after it runs outside
-        // it, so the span still ends at backend connect or rejection.
-        let span = trace.span().clone();
-        // The stream keeps the Services it started with, even if a config reload replaces them.
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        // Pin permission synchronously, before the spawned task can wait in the scheduler.
         let services = self.services.load_for_visitor();
-        match self
-            .connect_visitor(stream, trace, services.as_deref())
-            .instrument(span)
-            .await?
-        {
-            Some(connected) => connected.run(self, connection_closed).await,
-            None => Ok(()),
+        async move {
+            // Lines logged until the span ends carry its trace IDs. The work after it runs outside
+            // it, so the span still ends at backend connect or rejection.
+            let span = trace.span().clone();
+            match self
+                .connect_visitor(stream, trace, &services)
+                .instrument(span)
+                .await?
+            {
+                Some(connected) => connected.run(&self, connection_closed).await,
+                None => Ok(()),
+            }
         }
     }
 
@@ -107,7 +111,7 @@ impl TunnelConnectionStreamHandler {
         &'a self,
         mut stream: EndpointTunnelStream,
         trace: TracedStage,
-        services: Option<&'a ServicesSnapshot>,
+        services: &'a super::service::VisitorServices,
     ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let visitor = self.metrics.visitor_handled();
         let intake = tokio::time::timeout(self.stream_limits.client_hello_timeout, async {
@@ -160,10 +164,7 @@ impl TunnelConnectionStreamHandler {
             crate::latency_probes::Stage::EndpointReadDone,
         );
         let public_hostname = parsed_client_hello.public_hostname().clone();
-        let Some((service, tls)) = services
-            .filter(|_| self.services.permits_local())
-            .and_then(|snapshot| Some((snapshot.select(&public_hostname)?, snapshot.tls())))
-        else {
+        let Some(route) = self.services.resolve(services, &public_hostname) else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::RejectedNoMatchingService,
@@ -175,23 +176,33 @@ impl TunnelConnectionStreamHandler {
             return Ok(Some(AfterEndpointVisitorSpan::UnrecognizedName { stream }));
         };
 
-        if service.tls_mode == EndpointTlsMode::Terminate {
-            return self
-                .handle_terminate(
-                    stream,
-                    parsed_client_hello,
-                    service,
-                    tls,
-                    addresses,
-                    visitor,
-                    trace,
-                )
-                .await;
-        }
-
+        let (backend, proxy, mut withdrawn) = match route {
+            VisitorRoute::Terminate(service, tls) => {
+                return self
+                    .handle_terminate(
+                        stream,
+                        parsed_client_hello,
+                        service,
+                        tls,
+                        addresses,
+                        visitor,
+                        trace,
+                    )
+                    .await;
+            }
+            VisitorRoute::Passthrough {
+                backend,
+                proxy,
+                withdrawn,
+            } => (backend, proxy, withdrawn),
+        };
         let (_, buffered_bytes) = parsed_client_hello.into_parts();
+        let connected = tokio::select! {
+            biased;
+            _ = withdrawal(&mut withdrawn) => return Ok(None),
+            result = self.connect_backend(backend) => result,
+        };
 
-        let connected = self.connect_backend(service.backend_address.as_str()).await;
         #[cfg(test)]
         crate::burst_diagnostic::record_result(
             addresses.source.port(),
@@ -211,7 +222,7 @@ impl TunnelConnectionStreamHandler {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),
                     EndpointRouteOutcome::BackendConnectFailed {
-                        backend_address: service.backend_address.as_str(),
+                        backend_address: backend,
                     },
                 );
                 drop(stream);
@@ -225,7 +236,9 @@ impl TunnelConnectionStreamHandler {
             stream,
             backend_stream,
             public_hostname,
-            service,
+            backend,
+            proxy,
+            withdrawn,
             addresses,
             buffered_bytes,
             _visitor: visitor,
@@ -449,10 +462,15 @@ impl AfterEndpointVisitorSpan<'_> {
                 .await;
                 Ok(())
             }
-            Self::Passthrough(passthrough) => {
+            Self::Passthrough(mut passthrough) => {
                 #[cfg(test)]
                 let diagnostic_port = passthrough.addresses.source.port();
-                let result = passthrough.proxy(handler, connection_closed).await;
+                let mut withdrawn = passthrough.withdrawn.take();
+                let result = tokio::select! {
+                    biased;
+                    _ = withdrawal(&mut withdrawn) => Ok(()),
+                    result = passthrough.proxy(handler, connection_closed) => result,
+                };
                 #[cfg(test)]
                 crate::burst_diagnostic::record_result(
                     diagnostic_port,
@@ -482,12 +500,23 @@ impl AfterEndpointVisitorSpan<'_> {
     }
 }
 
+async fn withdrawal(receiver: &mut Option<tokio::sync::watch::Receiver<()>>) {
+    match receiver {
+        Some(receiver) => {
+            let _ = receiver.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// A passthrough stream with its backend connected.
 struct Passthrough<'a> {
     stream: EndpointTunnelStream,
     backend_stream: TcpStream,
     public_hostname: PublicHostname,
-    service: &'a ServiceConfig,
+    backend: &'a str,
+    proxy: bool,
+    withdrawn: Option<tokio::sync::watch::Receiver<()>>,
     addresses: crate::VisitorTcpAddresses,
     buffered_bytes: Vec<u8>,
     _visitor: EndpointVisitor,
@@ -503,16 +532,19 @@ impl Passthrough<'_> {
             stream,
             mut backend_stream,
             public_hostname,
-            service,
+            backend,
+            proxy,
+            withdrawn: _,
             addresses,
             buffered_bytes,
             _visitor,
         } = self;
         let backend_bytes = handler.backend_bytes();
-        let mut initial_bytes = service
-            .proxy_protocol
-            .map(|_| addresses.encode_proxy_v2())
-            .unwrap_or_default();
+        let mut initial_bytes = if proxy {
+            addresses.encode_proxy_v2()
+        } else {
+            Vec::new()
+        };
         initial_bytes.extend_from_slice(&buffered_bytes);
         if let Err(error) = write_backend_with_timeout(
             &mut CountedIo::new(&mut backend_stream, None, backend_bytes.written.clone()),
@@ -524,7 +556,7 @@ impl Passthrough<'_> {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::BackendWriteFailed {
-                    backend_address: service.backend_address.as_str(),
+                    backend_address: backend,
                 },
             );
             drop(stream);
@@ -533,7 +565,7 @@ impl Passthrough<'_> {
         runtime_log::endpoint_route(
             public_hostname.as_str(),
             EndpointRouteOutcome::Passthrough {
-                backend_address: service.backend_address.as_str(),
+                backend_address: backend,
             },
         );
 
@@ -968,50 +1000,60 @@ mod tests {
     #[tokio::test]
     async fn delayed_client_hello_cannot_combine_new_permission_with_a_removed_service()
     -> io::Result<()> {
-        let backend = TcpListener::bind("127.0.0.1:0").await?;
-        let handler = TunnelConnectionStreamHandler::for_services(
-            vec![ServiceConfig {
-                name: "web".to_owned(),
-                public_hostnames: None,
-                backend_address: backend.local_addr()?.to_string(),
-                tls_mode: EndpointTlsMode::Passthrough,
-                proxy_protocol: None,
-                certificate: None,
-            }],
-            TerminationTlsConfigs::empty(),
-            EndpointStreamLimits::default(),
-        );
-        *handler.services.routing.write().unwrap() =
-            Some(crate::EndpointRouting::AssignmentOnly(vec![]));
-        let fixture = TunnelConnectionFixture::connect().await?;
-        let (mut tx, mut rx) = fixture
-            .relay_connection
-            .open_stream()
-            .await
-            .map_err(io::Error::other)?;
-        let bytes = internal_stream_bytes(&build_client_hello("app.example.test")?);
-        tx.write_all(&bytes[..1]).await?;
-        tx.flush().await?;
-        let (send, recv) = fixture
-            .endpoint_connection
-            .accept_stream()
-            .await
-            .map_err(io::Error::other)?;
-        let mut handling = std::pin::pin!(handler.handle(endpoint_stream(send, recv)));
-        assert!(futures_util::poll!(&mut handling).is_pending());
+        for before_first_poll in [false, true] {
+            let backend = TcpListener::bind("127.0.0.1:0").await?;
+            let handler = TunnelConnectionStreamHandler::for_services(
+                vec![ServiceConfig {
+                    name: "web".to_owned(),
+                    public_hostnames: None,
+                    backend_address: backend.local_addr()?.to_string(),
+                    tls_mode: EndpointTlsMode::Passthrough,
+                    proxy_protocol: None,
+                    certificate: None,
+                }],
+                TerminationTlsConfigs::empty(),
+                EndpointStreamLimits::default(),
+            );
+            handler
+                .services
+                .publish(crate::EndpointRouting::AssignmentOnly(vec![]));
+            let fixture = TunnelConnectionFixture::connect().await?;
+            let (mut tx, mut rx) = fixture
+                .relay_connection
+                .open_stream()
+                .await
+                .map_err(io::Error::other)?;
+            let bytes = internal_stream_bytes(&build_client_hello("app.example.test")?);
+            tx.write_all(&bytes[..1]).await?;
+            tx.flush().await?;
+            let (send, recv) = fixture
+                .endpoint_connection
+                .accept_stream()
+                .await
+                .map_err(io::Error::other)?;
+            let mut handling = std::pin::pin!(handler.clone().handle_traced(
+                endpoint_stream(send, recv),
+                super::endpoint_visitor_span(),
+                std::future::pending()
+            ));
+            if before_first_poll {
+                handler.services.publish(crate::EndpointRouting::Local);
+            }
+            assert!(futures_util::poll!(&mut handling).is_pending());
 
-        handler.services.replace(super::ServicesSnapshot::new(
-            vec![],
-            TerminationTlsConfigs::empty(),
-        ));
-        *handler.services.routing.write().unwrap() = Some(crate::EndpointRouting::Local);
-        tx.write_all(&bytes[1..]).await?;
-        tokio::select! {
-            result = &mut handling => result?,
-            _ = backend.accept() => panic!("removed Catch-all received the Visitor"),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("handler stalled"),
+            handler.services.replace(
+                super::ServicesSnapshot::new(vec![], TerminationTlsConfigs::empty()),
+                &Default::default(),
+            );
+            handler.services.publish(crate::EndpointRouting::Local);
+            tx.write_all(&bytes[1..]).await?;
+            tokio::select! {
+                result = &mut handling => result?,
+                _ = backend.accept() => panic!("removed Catch-all received the Visitor"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("handler stalled"),
+            }
+            assert_eq!(read_to_end(&mut rx, 16).await?, [0x15, 3, 3, 0, 2, 2, 0x70]);
         }
-        assert_eq!(read_to_end(&mut rx, 16).await?, [0x15, 3, 3, 0, 2, 2, 0x70]);
         Ok(())
     }
 

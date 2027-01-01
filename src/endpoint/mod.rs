@@ -506,18 +506,11 @@ fn spawn_stream_handler(
     #[cfg(test)]
     crate::burst_diagnostic::ENDPOINT_STREAMS_ACCEPTED
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tunnel_stream_handler = handler.clone();
-    // Start at accept, so the span includes the wait for the handler task to run.
     let trace = tunnel_stream::endpoint_visitor_span();
     let connection_closed = connection.closed();
-    tokio::spawn(async move {
-        let connection_closed = async move {
-            connection_closed.await;
-        };
-        let _ = tunnel_stream_handler
-            .handle_traced(stream, trace, connection_closed)
-            .await;
-    });
+    tokio::spawn(handler.clone().handle_traced(stream, trace, async move {
+        connection_closed.await;
+    }));
 }
 
 /// Wait until the peer confirms the QUIC handshake (`HANDSHAKE_DONE`) or closes the connection.

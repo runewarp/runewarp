@@ -36,7 +36,7 @@ impl LocalConfig {
             pins: config.peers.pins.clone(),
             services: config.peers.services.clone(),
             managed_services: config.managed_services.keys().cloned().collect(),
-            visitors: !config.services.is_empty(),
+            visitors: !config.services.is_empty() || !config.managed_services.is_empty(),
         }
     }
 

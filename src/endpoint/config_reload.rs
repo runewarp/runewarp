@@ -219,6 +219,10 @@ impl EndpointConfigReloader {
             ServicesSnapshot::new(services, configs),
             &candidate.config.managed_services,
         );
+        // Control may publish immediately when the inventory notification wakes reporting.
+        self.forwarding
+            .relays
+            .set_managed_services(candidate.config.managed_services.keys().cloned().collect());
         self.tls = tls;
         self.running = candidate.config;
         self.acme.add(acme_runtimes);
@@ -1416,13 +1420,45 @@ identity-key = "identity.key"
                  [[service]]\nname = \"alpha\"\nbackend = \"tcp://127.0.0.1:9443\"\nmanaged-hostnames = true\n",
         );
         fs::write(&config_path, &two_names).unwrap();
+
+        // Publish synchronously on the inventory notification, before reload can run
+        // another instruction. This models the earliest response from Control.
+        struct Publish(crate::endpoint::LiveServices);
+        impl std::task::Wake for Publish {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.publish(crate::EndpointRouting::AssignmentOnly(vec![
+                    crate::HostnameAssignment {
+                        hostname: "app.example.test".parse().unwrap(),
+                        service: "zebra".into(),
+                        certificate_source: crate::CertificateSource::Supplied,
+                    },
+                ]));
+            }
+        }
+        let live = instance.live_services();
+        let waker = std::task::Waker::from(std::sync::Arc::new(Publish(live.clone())));
+        let mut changed = relays.changed();
+        assert!(
+            changed
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
         assert_eq!(
             reloader.reload(&shutdown).await,
             Some(ConfigReloadOutcome::Applied)
         );
-        tokio::time::timeout(Duration::from_millis(200), relays.changed())
+        tokio::time::timeout(Duration::from_millis(200), changed)
             .await
             .expect("opted-in name list change must notify RoleState::changed");
+        assert!(
+            live.resolve(
+                &mut live.load_for_visitor(),
+                &"app.example.test".parse().unwrap()
+            )
+            .is_some(),
+            "the first publication after an opt-in report must route"
+        );
         assert_eq!(
             relays.managed_services(),
             vec!["alpha".to_owned(), "zebra".to_owned()]

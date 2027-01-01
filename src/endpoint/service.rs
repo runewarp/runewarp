@@ -122,7 +122,7 @@ pub(super) struct AssignedService {
 pub(super) enum VisitorRoute<'a> {
     Terminate(&'a ServiceConfig, &'a TerminationTlsConfigs),
     Passthrough {
-        backend: &'a str,
+        backend: std::borrow::Cow<'a, str>,
         proxy: bool,
         withdrawn: Option<watch::Receiver<()>>,
     },
@@ -227,10 +227,22 @@ impl LiveServices {
 
     pub(super) fn resolve<'a>(
         &self,
-        accepted: &'a VisitorServices,
+        accepted: &'a mut VisitorServices,
         name: &PublicHostname,
     ) -> Option<VisitorRoute<'a>> {
         match accepted {
+            VisitorServices::Assigned(routes) => {
+                let assigned = routes.get(name.as_str())?;
+                assigned.withdrawn.has_changed().ok()?;
+                let route = VisitorRoute::Passthrough {
+                    backend: assigned.backend.clone().into(),
+                    proxy: false,
+                    withdrawn: Some(assigned.withdrawn.clone()),
+                };
+                // A long-lived proxy only needs its own target and cancellation signal.
+                *accepted = VisitorServices::Waiting;
+                Some(route)
+            }
             VisitorServices::Local(snapshot)
                 if matches!(self.load_for_visitor(), VisitorServices::Local(_)) =>
             {
@@ -238,19 +250,10 @@ impl LiveServices {
                 Some(match service.tls_mode {
                     EndpointTlsMode::Terminate => VisitorRoute::Terminate(service, snapshot.tls()),
                     EndpointTlsMode::Passthrough => VisitorRoute::Passthrough {
-                        backend: &service.backend_address,
+                        backend: service.backend_address.as_str().into(),
                         proxy: service.proxy_protocol.is_some(),
                         withdrawn: None,
                     },
-                })
-            }
-            VisitorServices::Assigned(routes) => {
-                let assigned = routes.get(name.as_str())?;
-                assigned.withdrawn.has_changed().ok()?;
-                Some(VisitorRoute::Passthrough {
-                    backend: &assigned.backend,
-                    proxy: false,
-                    withdrawn: Some(assigned.withdrawn.clone()),
                 })
             }
             _ => None,

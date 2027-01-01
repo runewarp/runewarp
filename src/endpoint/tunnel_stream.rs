@@ -89,13 +89,13 @@ impl TunnelConnectionStreamHandler {
         connection_closed: impl Future<Output = ()> + Send,
     ) -> impl Future<Output = io::Result<()>> + Send {
         // Pin permission synchronously, before the spawned task can wait in the scheduler.
-        let services = self.services.load_for_visitor();
+        let mut services = self.services.load_for_visitor();
         async move {
             // Lines logged until the span ends carry its trace IDs. The work after it runs outside
             // it, so the span still ends at backend connect or rejection.
             let span = trace.span().clone();
             match self
-                .connect_visitor(stream, trace, &services)
+                .connect_visitor(stream, trace, &mut services)
                 .instrument(span)
                 .await?
             {
@@ -111,7 +111,7 @@ impl TunnelConnectionStreamHandler {
         &'a self,
         mut stream: EndpointTunnelStream,
         trace: TracedStage,
-        services: &'a super::service::VisitorServices,
+        services: &'a mut super::service::VisitorServices,
     ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let visitor = self.metrics.visitor_handled();
         let intake = tokio::time::timeout(self.stream_limits.client_hello_timeout, async {
@@ -200,7 +200,7 @@ impl TunnelConnectionStreamHandler {
         let connected = tokio::select! {
             biased;
             _ = withdrawal(&mut withdrawn) => return Ok(None),
-            result = self.connect_backend(backend) => result,
+            result = self.connect_backend(&backend) => result,
         };
 
         #[cfg(test)]
@@ -222,7 +222,7 @@ impl TunnelConnectionStreamHandler {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),
                     EndpointRouteOutcome::BackendConnectFailed {
-                        backend_address: backend,
+                        backend_address: &backend,
                     },
                 );
                 drop(stream);
@@ -514,7 +514,7 @@ struct Passthrough<'a> {
     stream: EndpointTunnelStream,
     backend_stream: TcpStream,
     public_hostname: PublicHostname,
-    backend: &'a str,
+    backend: std::borrow::Cow<'a, str>,
     proxy: bool,
     withdrawn: Option<tokio::sync::watch::Receiver<()>>,
     addresses: crate::VisitorTcpAddresses,
@@ -556,7 +556,7 @@ impl Passthrough<'_> {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::BackendWriteFailed {
-                    backend_address: backend,
+                    backend_address: &backend,
                 },
             );
             drop(stream);
@@ -565,7 +565,7 @@ impl Passthrough<'_> {
         runtime_log::endpoint_route(
             public_hostname.as_str(),
             EndpointRouteOutcome::Passthrough {
-                backend_address: backend,
+                backend_address: &backend,
             },
         );
 

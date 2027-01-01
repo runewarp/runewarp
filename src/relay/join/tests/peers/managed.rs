@@ -421,7 +421,6 @@ impl Local {
         let LocalConfig {
             pins,
             services,
-            managed_services: _,
             visitors,
         } = LocalConfig::of(config);
         Self {
@@ -437,7 +436,6 @@ impl Local {
         LocalConfig {
             pins: self.pins.clone(),
             services: self.services.clone(),
-            managed_services: Vec::new(),
             visitors: self.visitors,
         }
     }

@@ -127,6 +127,13 @@ impl LiveServices {
         }
     }
 
+    /// Pin local Services only while their use is permitted. A later grant must never
+    /// authorize a snapshot that was already removed before the grant arrived.
+    pub(crate) fn load_for_visitor(&self) -> Option<Arc<ServicesSnapshot>> {
+        let routing = self.routing.read().unwrap_or_else(PoisonError::into_inner);
+        matches!(*routing, Some(crate::EndpointRouting::Local)).then(|| self.load())
+    }
+
     /// Check after reading SNI. A local reload cannot restore routing permission.
     pub(crate) fn permits_local(&self) -> bool {
         matches!(

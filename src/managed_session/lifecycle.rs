@@ -138,8 +138,10 @@ impl<I> ConnectionLifecycle<I> {
         F: FnMut(ManagedSessionEvent) -> Fut,
         Fut: Future<Output = ()>,
     {
+        let _connection_guard = adapter.on_connection_admitted();
         self.role_state = adapter.role_state();
         let result = self.run_state_machine(adapter, applied, on_event).await;
+        drop(_connection_guard);
         ConnectionRun {
             result,
             received_valid_snapshot: self.received_valid_snapshot,

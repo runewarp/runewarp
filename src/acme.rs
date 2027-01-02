@@ -299,7 +299,7 @@ fn parse_cached_certificate_freshness(
     Ok(Some((format_remaining_validity(remaining), renewal_due)))
 }
 
-fn format_remaining_validity(remaining: TimeDuration) -> String {
+pub(crate) fn format_remaining_validity(remaining: TimeDuration) -> String {
     let days = remaining.whole_days();
     if days >= 1 {
         return format!("{days}d");

@@ -1037,10 +1037,13 @@ pub(crate) fn validate_prepared_endpoint_config(
         Some(prepared) => peers::validate(
             prepared,
             services,
-            managed,
-            check_service_tls_material,
+            peers::PeerValidationOptions {
+                managed,
+                acme_present,
+                check_service_tls_material,
+                error_detail,
+            },
             &mut managed_services,
-            error_detail,
             &mut messages,
         ),
         None => peers::validate_visitor_services_only(services, error_detail, &mut messages),

@@ -25,9 +25,10 @@ use crate::{
     QuicConfigError, Relay, RelayAddress, RelayAuthorization, RelayBindConfig,
     RelayCertificateConfig, RelayConfig, ServiceConfig,
     endpoint::{
-        AcmeTlsConfigs, EndpointAcmeRuntimes, LiveServices, ServicesSnapshot,
-        TerminationTlsConfigs, acme_directory_client_config, load_service_certificate,
-        prepare_acme_hostnames, validate_services,
+        AcmeTlsConfigs, AssignedAcmeContext, EndpointAcmeRuntimes, LiveServices,
+        LocalCertificateStatus, ServicesSnapshot, TerminationTlsConfigs,
+        acme_directory_client_config, load_service_certificate, prepare_acme_hostnames,
+        validate_services,
     },
     make_endpoint_tunnel_h3_config, make_relay_tunnel_h3_config_with_resolver,
     shutdown::{OrderlyShutdown, ShutdownMode},
@@ -502,6 +503,7 @@ impl EndpointInstancePrep {
             configs,
             sources,
             acme_runtimes,
+            assigned_acme,
         } = load_termination_tls_configs(config)
             .await
             .map_err(EndpointStartupError::InvalidSettings)?;
@@ -529,13 +531,14 @@ impl EndpointInstancePrep {
             process_identity,
             peering,
             _forwards: forwards,
-            services: LiveServices::with_routing(
+            services: LiveServices::with_routing_and_acme(
                 ServicesSnapshot::new(services, configs),
                 &crate::endpoint::managed_service_runtimes(
                     &config.managed_services,
                     &sources.managed_certificates,
                 ),
                 config.admission == crate::EndpointAdmission::Static,
+                assigned_acme,
             ),
             service_tls: sources,
             stream_budget: Arc::new(crate::endpoint::EndpointStreamBudget::with_metrics(
@@ -589,6 +592,12 @@ impl EndpointInstancePrep {
         self.peering.forwarding.clone()
     }
 
+    /// Local certificate diagnostics for assigned Terminate-mode hostnames, separate from
+    /// routing and without claiming external reachability.
+    pub fn certificate_statuses(&self) -> Vec<LocalCertificateStatus> {
+        self.services.certificate_statuses()
+    }
+
     /// Starts Endpoint ACME tasks at most once for this Endpoint instance.
     pub fn start_acme_once(&self) {
         self.acme.start_once();
@@ -597,12 +606,14 @@ impl EndpointInstancePrep {
     /// Stops supervised Endpoint ACME tasks and awaits their exit.
     pub async fn stop_acme(&self) {
         self.acme.stop().await;
+        self.services.stop_assigned_acme().await;
     }
 }
 
 impl Drop for EndpointInstancePrep {
     fn drop(&mut self) {
         self.acme.abort();
+        self.services.abort_assigned_acme();
     }
 }
 
@@ -618,6 +629,7 @@ struct LoadedTerminationTls {
     configs: TerminationTlsConfigs,
     sources: ServiceTlsSources,
     acme_runtimes: BTreeMap<String, ManagedAcmeRuntime>,
+    assigned_acme: Option<AssignedAcmeContext>,
 }
 
 /// What the Terminate-mode TLS configs of a Service list are built from: each Service's own
@@ -1283,7 +1295,9 @@ pub(crate) fn prepare_endpoint_acme_state_dir(
     else {
         return Ok(());
     };
-    if acme_terminating_hostnames(&settings.services).is_empty() {
+    if acme_terminating_hostnames(&settings.services).is_empty()
+        && !has_managed_terminating_service(settings)
+    {
         return Ok(());
     }
 
@@ -1468,6 +1482,13 @@ pub(crate) fn acme_terminating_hostnames(services: &[ServiceConfig]) -> Vec<Publ
     hostnames
 }
 
+pub(crate) fn has_managed_terminating_service(settings: &EndpointConfig) -> bool {
+    settings
+        .managed_services
+        .values()
+        .any(|service| service.tls_mode == EndpointTlsMode::Terminate)
+}
+
 /// Builds the TLS server config for every terminating hostname across all Services: a
 /// Service's own `cert-file` and `key-file` when it has them, Endpoint ACME otherwise.
 /// Returns the per-hostname configs plus the ACME states that must be driven to keep
@@ -1482,18 +1503,35 @@ async fn load_termination_tls_configs(
     };
     let mut acme_runtimes = BTreeMap::new();
     let acme_hostnames = acme_terminating_hostnames(&settings.services);
+    let managed_terminating = has_managed_terminating_service(settings);
+    let mut assigned_acme = None;
     match settings.acme.as_ref() {
         None if !acme_hostnames.is_empty() => {
             return Err(crate::endpoint::MISSING_SERVICE_CERTIFICATE_MESSAGE.to_owned());
         }
-        Some(_) if acme_hostnames.is_empty() => runtime_log::endpoint_unused_acme_warning(),
+        Some(_) if acme_hostnames.is_empty() && !managed_terminating => {
+            runtime_log::endpoint_unused_acme_warning();
+            if settings.admission == crate::EndpointAdmission::Managed {
+                assigned_acme = Some(AssignedAcmeContext::from_config(
+                    settings.acme.as_ref().expect("matched Some above"),
+                )?);
+            }
+        }
         None => {}
         Some(acme) => {
-            let client_config = acme_directory_client_config(acme)?;
-            for prepared in prepare_acme_hostnames(acme, client_config, acme_hostnames).await? {
-                let hostname = prepared.configs.hostname.to_string();
-                sources.acme.insert(hostname.clone(), prepared.configs);
-                acme_runtimes.insert(hostname, prepared.runtime);
+            if settings.admission == crate::EndpointAdmission::Managed {
+                assigned_acme = Some(AssignedAcmeContext::from_config(acme)?);
+            }
+            if !acme_hostnames.is_empty() {
+                let client_config = match &assigned_acme {
+                    Some(ctx) => Arc::clone(&ctx.directory_client_config),
+                    None => acme_directory_client_config(acme)?,
+                };
+                for prepared in prepare_acme_hostnames(acme, client_config, acme_hostnames).await? {
+                    let hostname = prepared.configs.hostname.to_string();
+                    sources.acme.insert(hostname.clone(), prepared.configs);
+                    acme_runtimes.insert(hostname, prepared.runtime);
+                }
             }
         }
     }
@@ -1501,6 +1539,7 @@ async fn load_termination_tls_configs(
         configs: sources.configs(&settings.services)?,
         sources,
         acme_runtimes,
+        assigned_acme,
     })
 }
 

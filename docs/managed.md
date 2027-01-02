@@ -246,7 +246,7 @@ Both Endpoint session roles require `routing` as part of the [marker 2 cutover](
     {"hostname":"app.example.com","service":"web","certificate_source":"provider","provider_wildcard":"*.example.com"},
     {"hostname":"*.preview.example.com","service":"web","certificate_source":"supplied"},
     {"hostname":"api.example.com","service":"api","certificate_source":"supplied"},
-    {"hostname":"api.other.example","service":"api","certificate_source":"acme"}
+    {"hostname":"api.other.example","service":"acme-api","certificate_source":"acme"}
   ]
 }
 ```
@@ -257,9 +257,12 @@ Both Endpoint session roles require `routing` as part of the [marker 2 cutover](
 - `certificate_source` is required. Use `supplied` for exact or wildcard names, `acme` for exact names, or `provider` for exact names with a required `provider_wildcard` matching that one-label child. Omit `provider_wildcard` otherwise. A certificate wildcard grants no sibling routes.
 - Core validates the whole Revision before applying it. It retains the previous input and sends no acknowledgment for a malformed replacement. An acknowledgment confirms input acceptance only.
 
-For example, add these Services to the Managed Endpoint configuration. A passthrough Service leaves TLS to its Local backend; a Terminate-mode Service supplies its own `cert-file` and `key-file` covering its assigned names.
+For example, add these Services to the Managed Endpoint configuration. A passthrough Service leaves TLS to its Local backend; a Terminate-mode Service either supplies its own `cert-file` and `key-file` for `supplied` assignments or relies on `[acme]` for exact `acme` assignments (and can carry both when serving mixed sources).
 
 ```toml
+[acme]
+email = "ops@example.com"
+
 [[service]]
 name = "web"
 managed-hostnames = true
@@ -272,11 +275,27 @@ key-file = "/etc/runewarp/preview-wildcard.key"
 name = "api"
 managed-hostnames = true
 backend = "tcp://127.0.0.1:9443"
+
+[[service]]
+name = "acme-api"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8081"
+visitor-tls = "terminate"
 ```
 
-With the Relay grants in place, `a.preview.example.com` terminates TLS on the Endpoint with `preview-wildcard.crt` (which must carry the identical `*.preview.example.com` SAN) and proxies plaintext to port 8080, while `api.example.com` passes TLS through to port 9443. For `supplied` assignments in Terminate mode, an exact assignment requires a matching DNS SAN and a wildcard assignment requires the identical wildcard SAN; incomplete or mismatched files are rejected without substituting ACME, provider, or another Service's certificate, and a rejected reload preserves the last valid certificate while unaffected names keep serving. The Endpoint refuses `app.example.com` and `api.other.example` because assigned provider and ACME termination are unavailable. It requests no certificates and never tries local rules, another certificate or another TLS mode. The Relay still handles HTTP redirects independently.
+With the Relay grants in place, `a.preview.example.com` terminates TLS on the Endpoint with `preview-wildcard.crt` (which must carry the identical `*.preview.example.com` SAN) and proxies plaintext to port 8080, `api.example.com` passes TLS through to port 9443, and `api.other.example` terminates TLS on `acme-api` via Endpoint ACME and proxies plaintext to port 8081. For `supplied` assignments in Terminate mode, an exact assignment requires a matching DNS SAN and a wildcard assignment requires the identical wildcard SAN; incomplete or mismatched files are rejected without substituting ACME, provider, or another Service's certificate, and a rejected reload preserves the last valid certificate while unaffected names keep serving.
 
-Publish after the Service opts in. A missing or opted-out Service gets no route. Withdrawing a row, changing its Service or certificate source, or successfully removing or opting out the Service closes its assigned streams (both passthrough and terminated). Control loss alone leaves accepted routes in memory. Local removal works offline, and restoring consent needs a fresh snapshot even if the Revision repeats on reconnect. A rejected reload leaves routes and last valid certificates intact and cannot prevent later withdrawal. Peer access still follows local `allow-peers`. Automated fixture tests in `tests/peer_cli.rs`, `tests/endpoint_reload_candidate.rs`, `src/endpoint/config_reload.rs`, and `src/tls_material.rs` verify real SNI for mixed exact and wildcard names, rejection of incomplete or mismatched files, unaffected traffic, and last-valid preservation against local in-process Relay, Endpoint, and stand-in Control servers; live verification against a deployed Control server is separate from those fixture runs.
+For exact `acme` assignments targeting an opted-in Terminate-mode Service when `[acme]` is configured, the Endpoint gates automatic TLS-ALPN-01 issuance and renewal on both published Terminate demand and the current authenticated hosting session (live hosting authority). Wildcards and `provider` or `supplied` assignments never trigger Endpoint ACME or substitute it, and an `acme` assignment on a Service without `[acme]` or in passthrough mode is refused without falling back to `cert-file`/`key-file`. Before installing any cached or newly issued certificate, the Endpoint rechecks live hosting authority, active Terminate demand, and the grant's fence generation (fencing stale work across restart, target change, and identical regrant), and validates the certificate for the expected local private key, a sole DNS SAN matching the exact assigned hostname, current validity (`not_before <= now < not_after`), a non-CA server leaf, and a trusted chain (system roots, plus `acme.directory-ca-file` only when configured). Valid authorized cached material is reused on startup and regrant without unnecessary re-issuance. Expired names stay unready until replaced by a valid certificate, and a failed or rejected replacement preserves the last valid unexpired certificate while unaffected names keep serving. Hostname withdrawal, Service removal or opt-out (including switching `visitor-tls` from `terminate` to `passthrough`), or hosting session disconnect removes temporary TLS-ALPN-01 challenge handling immediately; already-installed valid certificates continue serving ordinary Visitor TLS during Control loss, while automatic ACME work stays paused until hosting authority returns. The Endpoint refuses `app.example.com` (`provider`) because provider wildcard termination is not yet implemented, and never tries local rules, another certificate source, or another TLS mode. The Relay still handles HTTP redirects independently.
+
+Publish after the Service opts in. A missing or opted-out Service gets no route. Withdrawing a row, changing its Service or certificate source, or successfully removing or opting out the Service closes its assigned streams (both passthrough and terminated). Control loss alone leaves accepted routes in memory. Local removal works offline, and restoring consent needs a fresh snapshot even if the Revision repeats on reconnect. A rejected reload leaves routes and last valid certificates intact and cannot prevent later withdrawal. Peer access still follows local `allow-peers`. Local certificate source, expiry, readiness, and local errors are reported in Endpoint logs (`endpoint certificate ready`, `endpoint certificate expired`, `endpoint certificate error`, and `endpoint acme ...`) and local diagnostics separately from routing and `PUT /v1/endpoint/state`, without claiming external reachability.
+
+Recovery for blocked, expired, or failing automatic assigned certificates:
+
+- **Blocked validation**: Confirm the hostname's DNS points to the assigned Relay, the Relay's Visitor listener is reachable on public TCP 443, the hosting session is connected (`endpoint assignment convergence: status=converged`), and the target Service keeps `managed-hostnames = true` and `visitor-tls = "terminate"`. Once reachable, the Endpoint retries with bounded backoff and activates the certificate atomically without restart.
+- **Expired certificate**: An expired assigned ACME certificate stops serving immediately (`endpoint certificate expired`) so visitors never receive expired material. Keep the hosting session connected and restore TCP 443 / CA reachability so automatic renewal replaces it atomically, or switch the assignment to `supplied` with valid local `cert-file`/`key-file` if ACME cannot reach the CA.
+- **Failing or rejected replacement**: Inspect `endpoint certificate error` and `endpoint acme recoverable failure` for the exact cause (such as CA unreachable, invalid SAN, untrusted chain, or unwritable `acme.state-dir`). If the previously installed certificate is still valid, it keeps serving unaffected while retries continue; fix `acme.directory`, `acme.directory-ca-file`, permissions on `acme.state-dir`, or CA reachability and restart only if `[acme]` keys changed.
+
+Automated fixture tests in `tests/peer_cli.rs`, `tests/endpoint_assigned_acme.rs`, `tests/endpoint_reload_candidate.rs`, `src/endpoint/assigned_acme.rs`, `src/endpoint/service.rs`, `src/endpoint/config_reload.rs`, and `src/tls_material.rs` verify real SNI and TLS-ALPN-01 challenge flows, blocked validation, expiry, renewal, authority loss, fencing across restart/target change/identical regrant, certificate validation checks, unaffected names, and last-valid preservation against controlled local in-process CA, Relay, Endpoint, and stand-in Control fixtures. Those fixture runs do not prove live internet TCP 443 reachability, live public CA issuance, or live deployed Control behavior, which must be verified separately in a live environment.
 
 ### Mirroring Static config
 

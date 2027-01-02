@@ -42,6 +42,7 @@ struct ControlState {
     hosting_slots: Mutex<HashMap<EndpointIdentity, String>>,
     active_sessions: Mutex<HashSet<String>>,
     hosting_conflicts: AtomicUsize,
+    reject_connects: std::sync::atomic::AtomicBool,
     republish: broadcast::Sender<()>,
     end_downlinks: Notify,
 }
@@ -55,6 +56,7 @@ impl ControlState {
             hosting_slots: Mutex::default(),
             active_sessions: Mutex::default(),
             hosting_conflicts: AtomicUsize::default(),
+            reject_connects: std::sync::atomic::AtomicBool::new(false),
             republish,
             end_downlinks: Notify::new(),
         }
@@ -210,6 +212,23 @@ impl FakeControl {
         self.state.end_downlinks.notify_waiters();
     }
 
+    /// Reject new `GET /v1/endpoint/events` connections with `503 Service Unavailable` until
+    /// re-enabled, so tests can hold Control offline after [`Self::disconnect_all`].
+    #[allow(dead_code)]
+    pub fn set_reject_connects(&self, reject: bool) {
+        self.state.reject_connects.store(reject, Ordering::SeqCst);
+    }
+
+    /// Whether a live hosting session is currently active for `identity`.
+    #[allow(dead_code)]
+    pub fn has_live_hosting_session(&self, identity: &EndpointIdentity) -> bool {
+        self.state
+            .hosting_slots
+            .lock()
+            .unwrap()
+            .contains_key(identity)
+    }
+
     /// Open a live mTLS HTTP/2 caller session (`GET /v1/endpoint/events`), keeping its SSE
     /// downlink active so tests can send `PUT /v1/endpoint/state` with both stale and valid
     /// `runewarp-session-id` headers on the same admitted connection.
@@ -317,6 +336,12 @@ async fn answer(
     const ENDPOINT_ROLE: &str = "runewarp-endpoint-role";
     let response = Response::builder();
     if request.uri().path() == super::ENDPOINT_EVENTS_PATH {
+        if state.reject_connects.load(Ordering::SeqCst) {
+            return Ok(response
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(BoxBody::new(Empty::new()))
+                .unwrap());
+        }
         assert_eq!(request.headers()["runewarp-contract"], "2");
         let roles: Vec<&str> = request
             .headers()

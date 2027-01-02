@@ -76,10 +76,11 @@ pub use endpoint::{
     AddressWorkerControl, AddressWorkerDial, AddressWorkerFactory, AddressWorkerHooks, Endpoint,
     EndpointAssignmentAdapter, EndpointAssignmentConvergence, EndpointConfigResolutionDefaults,
     EndpointConfigResolutionError, EndpointConnectConfig, EndpointConnectError,
-    EndpointRuntimeArgs, EndpointTunnelAttempt, FixedBackoff, MaintenanceIntent,
-    SelectedEndpointConfig, SilentAddressWorkerHooks, TunnelAttemptFailure, TunnelAttemptOutcome,
-    TunnelConnectionEnd, TunnelConnectionRun, resolve_endpoint_config_from_cli,
-    resolve_selected_endpoint_config, run_address_worker, select_endpoint_config,
+    EndpointRuntimeArgs, EndpointTunnelAttempt, FixedBackoff, LocalCertificateSource,
+    LocalCertificateStatus, MaintenanceIntent, SelectedEndpointConfig, SilentAddressWorkerHooks,
+    TunnelAttemptFailure, TunnelAttemptOutcome, TunnelConnectionEnd, TunnelConnectionRun,
+    resolve_endpoint_config_from_cli, resolve_selected_endpoint_config, run_address_worker,
+    select_endpoint_config,
 };
 pub use endpoint_admission::EndpointAdmission;
 // Stable role-runtime seams used by the CLI/process adapters.

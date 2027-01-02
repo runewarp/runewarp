@@ -2199,13 +2199,18 @@ async fn run_gateway_list(
     )?;
     for gw in &gateways {
         let addr = gw.public_address.as_deref().unwrap_or("-");
+        let state_label = if gw.enforcement == Some(GatewayEnforcement::Pending) {
+            format!("{} (enforcement pending)", gw.state.display_label())
+        } else {
+            gw.state.display_label().to_owned()
+        };
         writeln!(
             stdout,
             "{}  {}  {}  {}  {addr}  {} ({}, v{}, {})",
             gw.id,
             gw.name,
             gw.version,
-            gw.state.display_label(),
+            state_label,
             gw.target_endpoint.name,
             gw.target_endpoint.id,
             gw.target_endpoint.version,
@@ -3682,7 +3687,9 @@ async fn run_gateway_target(
     if gateway.state == GatewayState::Deleted {
         return Err(GatewayApiError::AlreadyDeleted.into());
     }
-    if gateway.target_endpoint.id == new_endpoint_id {
+    if gateway.target_endpoint.id == new_endpoint_id
+        && (supplied_request_id || gateway.enforcement != Some(GatewayEnforcement::Pending))
+    {
         if !supplied_request_id {
             return Err(GatewayApiError::SameTargetEndpoint.into());
         }
@@ -3892,12 +3899,8 @@ async fn run_gateway_target(
                 gateway.state.display_label()
             );
         }
-        if let Some(enforcement) = gateway.enforcement {
-            let _ = writeln!(
-                prompt_block,
-                "  Pending enforcement:    {}",
-                enforcement.as_str()
-            );
+        if gateway.enforcement == Some(GatewayEnforcement::Pending) {
+            let _ = writeln!(prompt_block, "  Pending enforcement:    pending");
         }
         if let Some(ref addr) = gateway.public_address {
             let _ = writeln!(
@@ -4647,8 +4650,15 @@ async fn run_gateway_resume(
     if gateway.state == GatewayState::Deleted {
         return Err(GatewayApiError::AlreadyDeleted.into());
     }
-    if gateway.state == GatewayState::Active
-        && gateway.enforcement != Some(GatewayEnforcement::Pending)
+    let pending_resume_replay = supplied_request_id
+        && gateway.enforcement == Some(GatewayEnforcement::Pending)
+        && matches!(
+            gateway.state,
+            GatewayState::Active | GatewayState::Suspended
+        );
+    if (gateway.state == GatewayState::Active
+        && gateway.enforcement != Some(GatewayEnforcement::Pending))
+        || pending_resume_replay
     {
         if !supplied_request_id {
             return Err(GatewayApiError::AlreadyActive.into());
@@ -4809,12 +4819,8 @@ async fn run_gateway_resume(
                 gateway.state.display_label()
             );
         }
-        if let Some(enforcement) = gateway.enforcement {
-            let _ = writeln!(
-                prompt_block,
-                "  Pending enforcement:    {}",
-                enforcement.as_str()
-            );
+        if gateway.enforcement == Some(GatewayEnforcement::Pending) {
+            let _ = writeln!(prompt_block, "  Pending enforcement:    pending");
         }
         if let Some(ref addr) = gateway.public_address {
             let _ = writeln!(prompt_block, "  Stable public address:  {addr}");
@@ -5214,12 +5220,8 @@ async fn run_gateway_delete(
                 gateway.state.display_label()
             );
         }
-        if let Some(enforcement) = gateway.enforcement {
-            let _ = writeln!(
-                prompt_block,
-                "  Pending enforcement:    {}",
-                enforcement.as_str()
-            );
+        if gateway.enforcement == Some(GatewayEnforcement::Pending) {
+            let _ = writeln!(prompt_block, "  Pending enforcement:    pending");
         }
         if let Some(ref addr) = gateway.public_address {
             let _ = writeln!(

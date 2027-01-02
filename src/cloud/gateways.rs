@@ -1497,9 +1497,15 @@ pub fn parse_retarget_gateway_response_checked(
         env_enforcement.as_deref(),
         "retarget",
     )?;
-    if gateway.target_endpoint.id != spec.target_endpoint_id
-        || &gateway.target_endpoint.endpoint_identity != spec.target_endpoint_expected_identity
-    {
+    let matches_target = gateway.target_endpoint.id == spec.target_endpoint_id
+        && &gateway.target_endpoint.endpoint_identity == spec.target_endpoint_expected_identity;
+    let matches_previous = gateway.target_endpoint.id == spec.previous_endpoint_id
+        && &gateway.target_endpoint.endpoint_identity == spec.previous_endpoint_expected_identity;
+    let valid_endpoint = match enforcement {
+        GatewayEnforcement::Enforced => matches_target,
+        GatewayEnforcement::Pending => matches_target || matches_previous,
+    };
+    if !valid_endpoint {
         return Err(GatewayApiError::StaleResponse(
             "returned Gateway target Endpoint does not match confirmed target Endpoint",
         ));

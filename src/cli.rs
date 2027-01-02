@@ -638,7 +638,7 @@ pub struct CloudEndpointRetireArgs {
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Create, inspect, rename, publish, and withdraw hostnames on persistent public ingress Gateways",
+    about = "Create, inspect, rename, publish, withdraw, move, suspend, resume, and delete persistent public ingress Gateways",
     long_about = None,
     before_help = CLOUD_HEADER,
     subcommand_required = true,

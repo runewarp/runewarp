@@ -1741,7 +1741,9 @@ mod cli_gateway_publish_fixture_tests {
         assert_eq!(parsed["request_id"], "req_wd_recover_1");
         assert_eq!(parsed["status"], "enforced");
 
-        // 3. Exhausted unpublish retries print BOTH --assignment-id and --request-id on stderr.
+        // 3. Exhausted unpublish retries print BOTH --assignment-id and --request-id on stderr,
+        // and executing that manual retry after the server applied the withdrawal reports the
+        // recorded enforcement state cleanly without prompting or causing RequestIdConflict.
         server.state.lock().expect("lock").fail_withdraw_with_503 = 10;
         let mut child = PtyChild::spawn(
             &env,
@@ -1769,6 +1771,71 @@ mod cli_gateway_publish_fixture_tests {
             stderr.contains("--request-id req_wd_exhaust_1"),
             "stderr: {stderr}"
         );
+
+        // Simulate that the server had actually committed `asgn_exh` (version bumped 1 -> 2,
+        // lifecycle = withdrawn, enforcement = pending) when the reply was lost.
+        {
+            let mut guard = server.state.lock().expect("lock");
+            guard.fail_withdraw_with_503 = 0;
+            let asgn = guard
+                .assignments
+                .get_mut("gw_01")
+                .expect("gw")
+                .iter_mut()
+                .find(|a| a.id == "asgn_exh")
+                .expect("asgn_exh");
+            asgn.version = 2;
+            asgn.lifecycle = "withdrawn".to_owned();
+            asgn.enforcement = Some("pending".to_owned());
+        }
+
+        // Running the printed manual retry command succeeds cleanly with pending status and no prompt.
+        let child = PtyChild::spawn(
+            &env,
+            &server,
+            &origin_arg,
+            &[
+                "gateway",
+                "unpublish",
+                "--gateway",
+                "gw_01",
+                "--assignment-id",
+                "asgn_exh",
+                "--request-id",
+                "req_wd_exhaust_1",
+                "--json",
+                "exhaust-wd.example.com",
+            ],
+            None,
+        )?;
+        let (status, stdout, stderr) = child.wait_finish()?;
+        assert!(status.success(), "stderr: {stderr}");
+        assert!(!stderr.contains("[y/N]"), "should not re-prompt: {stderr}");
+        let parsed: Value = serde_json::from_str(stdout.trim())?;
+        assert_eq!(parsed["status"], "pending");
+        assert_eq!(parsed["assignment"]["id"], "asgn_exh");
+        assert_eq!(parsed["request_id"], "req_wd_exhaust_1");
+
+        // Passing --assignment-id without --request-id on an already-withdrawn assignment refuses cleanly.
+        let child = PtyChild::spawn(
+            &env,
+            &server,
+            &origin_arg,
+            &[
+                "gateway",
+                "unpublish",
+                "--gateway",
+                "gw_01",
+                "--assignment-id",
+                "asgn_exh",
+                "exhaust-wd.example.com",
+            ],
+            None,
+        )?;
+        let (status, stdout, stderr) = child.wait_finish()?;
+        assert!(!status.success());
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("already withdrawn"), "stderr: {stderr}");
 
         // 4. Mid-confirmation replacement assignment aborts withdrawal without committing.
         server.state.lock().expect("lock").fail_withdraw_with_503 = 0;

@@ -300,6 +300,7 @@ pub enum GatewayApiError {
         expected_id: String,
         actual_id: String,
     },
+    AlreadyWithdrawn,
     SaveFailed,
     EndpointRetired,
     RequestIdConflict,
@@ -390,8 +391,11 @@ impl fmt::Display for GatewayApiError {
                 formatter,
                 "refusing to replay withdrawal against replacement assignment `{actual_id}` (retry is bound to original assignment ID `{expected_id}`)"
             ),
+            Self::AlreadyWithdrawn => {
+                formatter.write_str("hostname assignment is already withdrawn")
+            }
             Self::SaveFailed => formatter.write_str(
-                "withdrawal failed to save on the management server; the assignment was not changed",
+                "failed to save Gateway change on the management server; no change was applied",
             ),
             Self::EndpointRetired => {
                 formatter.write_str("cannot target a retired Endpoint")

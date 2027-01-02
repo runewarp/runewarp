@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
-    AccountIdentity, AssignmentEnforcement, AssignmentHostnameKind, CallerGrant,
-    ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions, EndpointApiError,
-    EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError, GatewayAssignment,
-    GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError, GrantCreateOutcome,
-    GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness, ManagedEndpoint,
-    ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
+    AccountIdentity, AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle,
+    CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
+    EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError,
+    GatewayAssignment, GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError,
+    GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness,
+    ManagedEndpoint, ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
     ManagementClientError, ManagementOrigin, ManagementSession, PublishAssignmentSpec,
     RUNEWARP_CLOUD_ENV, SessionStore, StoredSession, WILDCARD_SERVICE_WARNING,
     WithdrawAssignmentSpec, find_assignment_for_withdrawal, generate_request_id,
@@ -2828,6 +2828,7 @@ async fn run_gateway_publish(
 
     if rechecked_gw.id != gateway.id
         || rechecked_gw.version != gateway.version
+        || rechecked_gw.state != gateway.state
         || rechecked_gw.cell_edit_version != gateway.cell_edit_version
         || rechecked_gw.public_address != gateway.public_address
         || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
@@ -3057,6 +3058,69 @@ async fn run_gateway_unpublish(
     )?
     .clone();
 
+    if target_assignment.lifecycle == AssignmentLifecycle::Withdrawn {
+        if args.assignment_id.is_some() && args.request_id.is_some() {
+            let enforcement = target_assignment
+                .enforcement
+                .unwrap_or(AssignmentEnforcement::Enforced);
+            if args.json {
+                write_json_stdout(&GatewayUnpublishJson {
+                    origin: session.origin,
+                    request_id,
+                    status: enforcement,
+                    gateway,
+                    assignment: target_assignment,
+                })?;
+                return Ok(());
+            }
+            let mut stdout = io::stdout().lock();
+            match enforcement {
+                AssignmentEnforcement::Pending => {
+                    writeln!(
+                        stdout,
+                        "Withdrawal already saved; enforcement is pending for {} (assignment ID: {}, version {}, request ID: {}).",
+                        target_assignment.hostname,
+                        target_assignment.id,
+                        target_assignment.version,
+                        request_id
+                    )?;
+                    writeln!(
+                        stdout,
+                        "  Status:          pending withdrawal (server is removing this hostname from live Relays and Endpoint)."
+                    )?;
+                }
+                AssignmentEnforcement::Enforced => {
+                    writeln!(
+                        stdout,
+                        "Withdrawal already confirmed (enforced) for {} (assignment ID: {}, version {}, request ID: {}).",
+                        target_assignment.hostname,
+                        target_assignment.id,
+                        target_assignment.version,
+                        request_id
+                    )?;
+                    writeln!(
+                        stdout,
+                        "  Status:          confirmed completion (enforced)."
+                    )?;
+                }
+            }
+            writeln!(
+                stdout,
+                "  Gateway:         {} ({})",
+                gateway.name, gateway.id
+            )?;
+            writeln!(
+                stdout,
+                "  Target Endpoint: {} ({}, {})",
+                gateway.target_endpoint.name,
+                gateway.target_endpoint.id,
+                gateway.target_endpoint.endpoint_identity
+            )?;
+            return Ok(());
+        }
+        return Err(GatewayApiError::AlreadyWithdrawn.into());
+    }
+
     let retry_cmd = format_gateway_unpublish_retry_command(
         &normalized_host,
         Some(&gateway.id),
@@ -3193,6 +3257,7 @@ async fn run_gateway_unpublish(
 
     if rechecked_gw.id != gateway.id
         || rechecked_gw.version != gateway.version
+        || rechecked_gw.state != gateway.state
         || rechecked_gw.cell_edit_version != gateway.cell_edit_version
         || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
         || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
@@ -3212,6 +3277,7 @@ async fn run_gateway_unpublish(
     )?;
     if rechecked_assignment.id != target_assignment.id
         || rechecked_assignment.version != target_assignment.version
+        || rechecked_assignment.lifecycle != target_assignment.lifecycle
         || rechecked_assignment.service != target_assignment.service
         || rechecked_assignment.hostname != target_assignment.hostname
     {

@@ -13,18 +13,20 @@ use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
     AccountIdentity, AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle,
-    CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    DomainAddOutcome, DomainApiError, DomainEnforcement, DomainProofState, EndpointApiError,
-    EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError, GatewayAssignment,
-    GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError, GrantCreateOutcome,
-    GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness, ManagedDomain,
-    ManagedEndpoint, ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
+    CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DeleteGatewaySpec,
+    DevicePollOptions, DomainAddOutcome, DomainApiError, DomainEnforcement, DomainProofState,
+    EndpointApiError, EndpointConnectionState, EndpointEnforcement, EndpointLifecycle,
+    EnrollmentError, GatewayApiError, GatewayAssignment, GatewayCreateOutcome, GatewayCreateSpec,
+    GatewayEnforcement, GatewayState, GrantApiError, GrantCreateOutcome, GrantEnforcement,
+    GrantLifecycle, GrantTargetSpec, InventoryFreshness, ManagedDomain, ManagedEndpoint,
+    ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
     ManagementClientError, ManagementOrigin, ManagementSession, PublishAssignmentSpec,
-    RUNEWARP_CLOUD_ENV, ReleaseDomainSpec, SessionStore, StoredSession, WILDCARD_SERVICE_WARNING,
-    WithdrawAssignmentSpec, find_assignment_for_withdrawal, generate_request_id,
-    validate_assignment_id, validate_domain_id, validate_endpoint_id, validate_expected_version,
-    validate_gateway_id, validate_grant_id, validate_installation_name, validate_request_id,
-    validate_service_name, validate_session_id,
+    RUNEWARP_CLOUD_ENV, ReleaseDomainSpec, ResumeGatewaySpec, RetargetGatewaySpec, SessionStore,
+    StoredSession, SuspendGatewaySpec, WILDCARD_SERVICE_WARNING, WithdrawAssignmentSpec,
+    find_assignment_for_withdrawal, generate_request_id, validate_assignment_id,
+    validate_domain_id, validate_endpoint_id, validate_expected_version, validate_gateway_id,
+    validate_grant_id, validate_installation_name, validate_request_id, validate_service_name,
+    validate_session_id,
 };
 #[cfg(unix)]
 use runewarp::cloud::{
@@ -42,10 +44,12 @@ use crate::cli::{
     CloudAccountSubcommand, CloudArgs, CloudDomainAddArgs, CloudDomainReleaseArgs,
     CloudDomainShowArgs, CloudDomainSubcommand, CloudDomainVerifyArgs, CloudEndpointRenameArgs,
     CloudEndpointRetireArgs, CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs,
-    CloudGatewayCreateArgs, CloudGatewayPublishArgs, CloudGatewayRenameArgs, CloudGatewayShowArgs,
-    CloudGatewaySubcommand, CloudGatewayUnpublishArgs, CloudGrantCreateArgs, CloudGrantListArgs,
-    CloudGrantRevokeArgs, CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs, CloudLogoutArgs,
-    CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
+    CloudGatewayCreateArgs, CloudGatewayDeleteArgs, CloudGatewayPublishArgs,
+    CloudGatewayRenameArgs, CloudGatewayResumeArgs, CloudGatewayShowArgs, CloudGatewaySubcommand,
+    CloudGatewaySuspendArgs, CloudGatewayTargetArgs, CloudGatewayUnpublishArgs,
+    CloudGrantCreateArgs, CloudGrantListArgs, CloudGrantRevokeArgs, CloudGrantSubcommand,
+    CloudJsonArgs, CloudLoginArgs, CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand,
+    CloudSubcommand,
 };
 
 pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> CommandResult {
@@ -110,6 +114,18 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
             }
             CloudGatewaySubcommand::Unpublish(opts) => {
                 run_gateway_unpublish(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Target(opts) => {
+                run_gateway_target(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Suspend(opts) => {
+                run_gateway_suspend(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Resume(opts) => {
+                run_gateway_resume(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Delete(opts) => {
+                run_gateway_delete(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Grant(grant) => match grant.command {
@@ -1050,6 +1066,26 @@ struct GatewayUnpublishJson {
     status: AssignmentEnforcement,
     gateway: ManagedGateway,
     assignment: GatewayAssignment,
+}
+
+#[derive(Serialize)]
+struct GatewayRetargetJson {
+    origin: String,
+    request_id: String,
+    enforcement: GatewayEnforcement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserved_public_address: Option<String>,
+    gateway: ManagedGateway,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    inactive_assignments: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct GatewayLifecycleJson {
+    origin: String,
+    request_id: String,
+    enforcement: GatewayEnforcement,
+    gateway: ManagedGateway,
 }
 
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
@@ -2000,6 +2036,9 @@ fn write_gateway_detail_human(
         "State:                  {}",
         gateway.state.display_label()
     )?;
+    if let Some(enforcement) = gateway.enforcement {
+        writeln!(stdout, "Enforcement:            {}", enforcement.as_str())?;
+    }
     if let Some(addr) = &gateway.public_address {
         writeln!(stdout, "Public address:         {addr}")?;
     } else {
@@ -3417,6 +3456,1957 @@ async fn run_gateway_unpublish(
     }
     Err(map_grant_terminal_error(
         "Hostname withdrawal",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+fn format_gateway_target_retry_command(
+    gateway_id: &str,
+    endpoint_id: &str,
+    expected_version: Option<u64>,
+    endpoint_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud gateway target", origin, explicit_cloud);
+    cmd.push_str(&format!(" --endpoint {endpoint_id}"));
+    if let Some(ver) = expected_version {
+        cmd.push_str(&format!(" --expected-version {ver}"));
+    }
+    if let Some(ep_ver) = endpoint_version {
+        cmd.push_str(&format!(" --endpoint-version {ep_ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd.push_str(&format!(" {gateway_id}"));
+    cmd
+}
+
+fn format_gateway_lifecycle_retry_command(
+    subcommand: &str,
+    gateway_id: &str,
+    expected_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command(
+        &format!("runewarp cloud gateway {subcommand}"),
+        origin,
+        explicit_cloud,
+    );
+    if let Some(ver) = expected_version {
+        cmd.push_str(&format!(" --expected-version {ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd.push_str(&format!(" {gateway_id}"));
+    cmd
+}
+
+#[cfg(unix)]
+fn format_endpoint_connection_summary(endpoint: Option<&ManagedEndpoint>) -> String {
+    match endpoint {
+        Some(ep) => {
+            let base = ep.connection.state.display_label();
+            if ep.connection.state == EndpointConnectionState::Disconnected
+                || ep.connection.state == EndpointConnectionState::NeverConnected
+            {
+                format!("{base} (offline; public traffic cannot reach this Endpoint)")
+            } else {
+                base.to_owned()
+            }
+        }
+        None => {
+            "unavailable (Endpoint record not found; proceeding with Gateway snapshot)".to_owned()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_assignments_eligibility_preview(
+    prompt_block: &mut String,
+    assignments: &[GatewayAssignment],
+    target_endpoint: Option<&ManagedEndpoint>,
+    target_label: &str,
+) {
+    use std::fmt::Write as _;
+
+    let active: Vec<&GatewayAssignment> = assignments
+        .iter()
+        .filter(|a| a.lifecycle == AssignmentLifecycle::Active)
+        .collect();
+    if active.is_empty() {
+        let _ = writeln!(prompt_block, "  Affected hostnames:     none");
+        return;
+    }
+
+    let mut missing_services = Vec::new();
+    let _ = writeln!(prompt_block, "  Affected hostnames ({}):", active.len());
+    for assignment in &active {
+        let status = match target_endpoint {
+            Some(ep) => {
+                let opted_in = ep
+                    .last_known_inventory
+                    .services
+                    .iter()
+                    .any(|svc| svc == &assignment.service);
+                if opted_in {
+                    match ep.last_known_inventory.freshness {
+                        InventoryFreshness::Fresh => "eligible (opted in, fresh inventory)",
+                        InventoryFreshness::Stale => {
+                            "listed in stale inventory (may be out of date)"
+                        }
+                        InventoryFreshness::Unknown => {
+                            "listed in unknown-freshness inventory (may be out of date)"
+                        }
+                    }
+                } else {
+                    if !missing_services.contains(&assignment.service) {
+                        missing_services.push(assignment.service.clone());
+                    }
+                    "MISSING or not opted in on target (will remain inactive)"
+                }
+            }
+            None => "target inventory unavailable",
+        };
+        let _ = writeln!(
+            prompt_block,
+            "    - {} -> Service `{}` [{}]",
+            assignment.hostname, assignment.service, status
+        );
+    }
+
+    if let Some(ep) = target_endpoint
+        && ep.last_known_inventory.freshness != InventoryFreshness::Fresh
+    {
+        let _ = writeln!(
+            prompt_block,
+            "  Inventory warning:      {target_label} Service inventory is {}; Service eligibility may be out of date.",
+            ep.last_known_inventory.freshness.as_str()
+        );
+    }
+    if !missing_services.is_empty() {
+        let _ = writeln!(
+            prompt_block,
+            "  Eligibility gap:        Service(s) not opted in on {target_label}: {}. Unmatched assignments will remain inactive until those Services set `managed-hostnames = true` and reload.",
+            missing_services.join(", ")
+        );
+    }
+}
+
+#[cfg(unix)]
+async fn run_gateway_target(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayTargetArgs,
+) -> CommandResult {
+    let gateway_id = validate_gateway_id(&args.id)?.to_owned();
+    let new_endpoint_id = validate_endpoint_id(&args.endpoint)
+        .map_err(|_| GatewayApiError::InvalidEndpointId)?
+        .to_owned();
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ep_ver) = args.endpoint_version {
+        validate_expected_version(ep_ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    let supplied_request_id = args.request_id.is_some();
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Gateway move", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let initial_retry_cmd = format_gateway_target_retry_command(
+        &gateway_id,
+        &new_endpoint_id,
+        args.expected_version,
+        args.endpoint_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway_id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting Gateway `{gateway_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                true,
+            )
+        })?,
+    };
+
+    if gateway.state == GatewayState::Deleted {
+        return Err(GatewayApiError::AlreadyDeleted.into());
+    }
+    if gateway.target_endpoint.id == new_endpoint_id {
+        if !supplied_request_id {
+            return Err(GatewayApiError::SameTargetEndpoint.into());
+        }
+        if let Some(expected_ver) = args.expected_version
+            && gateway.version < expected_ver
+        {
+            return Err(GatewayApiError::StaleResponse(
+                "Gateway version is older than expected_version",
+            )
+            .into());
+        }
+        let replay_expected_version = args.expected_version.unwrap_or(gateway.version);
+        let replay_endpoint_version = args
+            .endpoint_version
+            .unwrap_or(gateway.target_endpoint.version);
+        let replay_retry_cmd = format_gateway_target_retry_command(
+            &gateway.id,
+            &new_endpoint_id,
+            Some(replay_expected_version),
+            Some(replay_endpoint_version),
+            Some(&request_id),
+            &origin,
+            explicit_cloud,
+        );
+        let spec = RetargetGatewaySpec {
+            gateway_id: &gateway.id,
+            gateway_expected_version: replay_expected_version,
+            cell_edit_version: gateway.cell_edit_version,
+            expected_public_address: gateway.public_address.as_deref(),
+            previous_endpoint_id: &gateway.target_endpoint.id,
+            previous_endpoint_expected_version: gateway.target_endpoint.version,
+            previous_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+            target_endpoint_id: &gateway.target_endpoint.id,
+            target_endpoint_expected_version: replay_endpoint_version,
+            target_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+        };
+        let moved = client
+            .retarget_gateway_with_recovery(
+                &origin,
+                &session.access_token,
+                &request_id,
+                &spec,
+                poll_options,
+                &mut cancel,
+            )
+            .await
+            .map_err(|error| {
+                map_gateway_client_error(
+                    error,
+                    &format!(
+                        "confirming move of Gateway `{}` to Endpoint `{new_endpoint_id}`",
+                        gateway.id
+                    ),
+                    &replay_retry_cmd,
+                    &origin,
+                    explicit_cloud,
+                    false,
+                )
+            })?;
+        if args.json {
+            write_json_stdout(&GatewayRetargetJson {
+                origin: session.origin,
+                request_id: moved.request_id,
+                enforcement: moved.enforcement,
+                preserved_public_address: moved.gateway.public_address.clone(),
+                gateway: moved.gateway,
+                inactive_assignments: moved.inactive_assignments,
+            })?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Gateway {} ({}, version {}) targets {} ({}, enforcement: {}, request ID: {}).",
+            moved.gateway.name,
+            moved.gateway.id,
+            moved.gateway.version,
+            moved.gateway.target_endpoint.name,
+            moved.gateway.target_endpoint.id,
+            moved.enforcement.as_str(),
+            moved.request_id
+        )?;
+        if let Some(ref addr) = moved.gateway.public_address {
+            writeln!(stdout, "  Public address:         {addr} (preserved)")?;
+        }
+        if !moved.inactive_assignments.is_empty() {
+            writeln!(
+                stdout,
+                "  Inactive assignments:   {} (missing or not opted in on new target)",
+                moved.inactive_assignments.join(", ")
+            )?;
+        }
+        return Ok(());
+    }
+    if let Some(expected_ver) = args.expected_version
+        && gateway.version != expected_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    let assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("listing assignments for Gateway `{}`", gateway.id),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let new_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &new_endpoint_id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting new target Endpoint `{new_endpoint_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    if new_ep.lifecycle == EndpointLifecycle::Retired {
+        return Err(GatewayApiError::EndpointRetired.into());
+    }
+    if let Some(ep_ver) = args.endpoint_version
+        && new_ep.version != ep_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    // Best-effort lookup of old target Endpoint status (tolerate NotFound so moving off a
+    // removed or offline old target still works).
+    let old_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &gateway.target_endpoint.id) => {
+            match result {
+                Ok(ep) => Some(ep),
+                Err(ManagementClientError::EndpointApi(EndpointApiError::NotFound)) => None,
+                Err(error) => {
+                    return Err(map_gateway_client_error(
+                        error,
+                        &format!("inspecting current target Endpoint `{}`", gateway.target_endpoint.id),
+                        &initial_retry_cmd,
+                        &origin,
+                        explicit_cloud,
+                        false,
+                    ));
+                }
+            }
+        }
+    };
+
+    let retry_cmd = format_gateway_target_retry_command(
+        &gateway.id,
+        &new_ep.id,
+        Some(gateway.version),
+        Some(new_ep.version),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to move this Gateway to a different target Endpoint:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                cell_ver,
+                gateway.state.display_label()
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                gateway.state.display_label()
+            );
+        }
+        if let Some(enforcement) = gateway.enforcement {
+            let _ = writeln!(
+                prompt_block,
+                "  Pending enforcement:    {}",
+                enforcement.as_str()
+            );
+        }
+        if let Some(ref addr) = gateway.public_address {
+            let _ = writeln!(
+                prompt_block,
+                "  Stable public address:  {addr} (preserved across move)"
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Current target:         {} ({}, v{})",
+            gateway.target_endpoint.name,
+            gateway.target_endpoint.id,
+            gateway.target_endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Current fingerprint:    {} ({})",
+            gateway.target_endpoint.comparison_fingerprint,
+            gateway.target_endpoint.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Current target status:  {}",
+            format_endpoint_connection_summary(old_ep.as_ref())
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  New target:             {} ({}, v{})",
+            new_ep.name, new_ep.id, new_ep.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  New fingerprint:        {} ({})",
+            new_ep.comparison_fingerprint, new_ep.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  New target status:      {}",
+            format_endpoint_connection_summary(Some(&new_ep))
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  New target inventory:   {}",
+            new_ep.last_known_inventory.freshness.as_str()
+        );
+        write_assignments_eligibility_preview(
+            &mut prompt_block,
+            &assignments,
+            Some(&new_ep),
+            "new target Endpoint",
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Downtime notice:        Moving the target Endpoint interrupts active public connections and may cause brief downtime while routing switches."
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Safety notice:          Private calls, private Caller grants, and local files are unaffected. An interrupted move never schedules automatic activation."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation().map_err(|e| map_grant_terminal_error("Gateway move", e))?;
+
+    write_stderr_prompt(&format!(
+        "Confirm moving Gateway {} ({}) from {} ({}) to {} ({})? [y/N]: ",
+        gateway.name,
+        gateway.id,
+        gateway.target_endpoint.name,
+        gateway.target_endpoint.id,
+        new_ep.name,
+        new_ep.id
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Gateway move", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Gateway move",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Pre-commit recheck: verify immutable Gateway ID, version/state/cell_edit_version, stable
+    // address, and both old and new Endpoint identities and versions did not drift.
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    let rechecked_new_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &new_ep.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking new target Endpoint `{}`", new_ep.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.state != gateway.state
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.public_address != gateway.public_address
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Gateway move aborted: Gateway or current target Endpoint changed while confirming (stale version or target drift); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+    if rechecked_new_ep.id != new_ep.id
+        || rechecked_new_ep.version != new_ep.version
+        || rechecked_new_ep.endpoint_identity != new_ep.endpoint_identity
+        || rechecked_new_ep.lifecycle == EndpointLifecycle::Retired
+    {
+        return Err(
+            "Gateway move aborted: new target Endpoint changed or was retired while confirming; re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = RetargetGatewaySpec {
+        gateway_id: &rechecked_gw.id,
+        gateway_expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        expected_public_address: rechecked_gw.public_address.as_deref(),
+        previous_endpoint_id: &rechecked_gw.target_endpoint.id,
+        previous_endpoint_expected_version: rechecked_gw.target_endpoint.version,
+        previous_endpoint_expected_identity: &rechecked_gw.target_endpoint.endpoint_identity,
+        target_endpoint_id: &rechecked_new_ep.id,
+        target_endpoint_expected_version: rechecked_new_ep.version,
+        target_endpoint_expected_identity: &rechecked_new_ep.endpoint_identity,
+    };
+
+    let moved = client
+        .retarget_gateway_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!(
+                    "moving Gateway `{}` to Endpoint `{}`",
+                    rechecked_gw.id, rechecked_new_ep.id
+                ),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayRetargetJson {
+            origin: session.origin,
+            request_id: moved.request_id,
+            enforcement: moved.enforcement,
+            preserved_public_address: moved.gateway.public_address.clone(),
+            gateway: moved.gateway,
+            inactive_assignments: moved.inactive_assignments,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match moved.enforcement {
+        GatewayEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Move saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                moved.gateway.name, moved.gateway.id, moved.gateway.version, moved.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Enforcement:            pending (no automatic activation is scheduled; inspect the Gateway and run a fresh explicit retry if interrupted)."
+            )?;
+        }
+        GatewayEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Moved Gateway {} ({}, version {}, request ID: {}).",
+                moved.gateway.name, moved.gateway.id, moved.gateway.version, moved.request_id
+            )?;
+            writeln!(stdout, "  Enforcement:            enforced.")?;
+        }
+    }
+    if let Some(ref addr) = moved.gateway.public_address {
+        writeln!(stdout, "  Public address:         {addr} (preserved)")?;
+    }
+    writeln!(
+        stdout,
+        "  Target Endpoint:        {} ({}, v{}, {})",
+        moved.gateway.target_endpoint.name,
+        moved.gateway.target_endpoint.id,
+        moved.gateway.target_endpoint.version,
+        moved.gateway.target_endpoint.endpoint_identity
+    )?;
+    if !moved.inactive_assignments.is_empty() {
+        writeln!(
+            stdout,
+            "  Inactive assignments:   {} (missing or not opted in on new target)",
+            moved.inactive_assignments.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_target(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewayTargetArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+    validate_endpoint_id(&args.endpoint).map_err(|_| GatewayApiError::InvalidEndpointId)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ep_ver) = args.endpoint_version {
+        validate_expected_version(ep_ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Gateway move",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_gateway_suspend(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewaySuspendArgs,
+) -> CommandResult {
+    let gateway_id = validate_gateway_id(&args.id)?.to_owned();
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    let supplied_request_id = args.request_id.is_some();
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Gateway suspension", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let initial_retry_cmd = format_gateway_lifecycle_retry_command(
+        "suspend",
+        &gateway_id,
+        args.expected_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway_id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting Gateway `{gateway_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                true,
+            )
+        })?,
+    };
+
+    if gateway.state == GatewayState::Deleted {
+        return Err(GatewayApiError::AlreadyDeleted.into());
+    }
+    if gateway.state == GatewayState::Suspended {
+        if !supplied_request_id {
+            return Err(GatewayApiError::AlreadySuspended.into());
+        }
+        if let Some(expected_ver) = args.expected_version
+            && gateway.version < expected_ver
+        {
+            return Err(GatewayApiError::StaleResponse(
+                "Gateway version is older than expected_version",
+            )
+            .into());
+        }
+        let replay_expected_version = args.expected_version.unwrap_or(gateway.version);
+        let replay_retry_cmd = format_gateway_lifecycle_retry_command(
+            "suspend",
+            &gateway.id,
+            Some(replay_expected_version),
+            Some(&request_id),
+            &origin,
+            explicit_cloud,
+        );
+        let spec = SuspendGatewaySpec {
+            gateway_id: &gateway.id,
+            expected_version: replay_expected_version,
+            cell_edit_version: gateway.cell_edit_version,
+            target_endpoint_id: &gateway.target_endpoint.id,
+            target_endpoint_expected_version: gateway.target_endpoint.version,
+            target_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+        };
+        let suspended = client
+            .suspend_gateway_with_recovery(
+                &origin,
+                &session.access_token,
+                &request_id,
+                &spec,
+                poll_options,
+                &mut cancel,
+            )
+            .await
+            .map_err(|error| {
+                map_gateway_client_error(
+                    error,
+                    &format!("confirming suspension of Gateway `{}`", gateway.id),
+                    &replay_retry_cmd,
+                    &origin,
+                    explicit_cloud,
+                    false,
+                )
+            })?;
+        if args.json {
+            write_json_stdout(&GatewayLifecycleJson {
+                origin: session.origin,
+                request_id: suspended.request_id,
+                enforcement: suspended.enforcement,
+                gateway: suspended.gateway,
+            })?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Gateway {} ({}, version {}) is suspended (enforcement: {}, request ID: {}). Private calls and Caller grants continue unaffected.",
+            suspended.gateway.name,
+            suspended.gateway.id,
+            suspended.gateway.version,
+            suspended.enforcement.as_str(),
+            suspended.request_id
+        )?;
+        return Ok(());
+    }
+
+    if let Some(expected_ver) = args.expected_version
+        && gateway.version != expected_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    let assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("listing assignments for Gateway `{}`", gateway.id),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let retry_cmd = format_gateway_lifecycle_retry_command(
+        "suspend",
+        &gateway.id,
+        Some(gateway.version),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let active_hostnames: Vec<String> = assignments
+        .iter()
+        .filter(|a| a.lifecycle == AssignmentLifecycle::Active)
+        .map(|a| format!("{} (Service `{}`)", a.hostname, a.service))
+        .collect();
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to suspend public ingress on this Gateway:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                cell_ver,
+                gateway.state.display_label()
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                gateway.state.display_label()
+            );
+        }
+        if let Some(ref addr) = gateway.public_address {
+            let _ = writeln!(
+                prompt_block,
+                "  Stable public address:  {addr} (preserved while suspended)"
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Target Endpoint:        {} ({}, v{})",
+            gateway.target_endpoint.name,
+            gateway.target_endpoint.id,
+            gateway.target_endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target fingerprint:     {} ({})",
+            gateway.target_endpoint.comparison_fingerprint,
+            gateway.target_endpoint.endpoint_identity
+        );
+        if active_hostnames.is_empty() {
+            let _ = writeln!(prompt_block, "  Affected hostnames:     none");
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Affected hostnames:     {}",
+                active_hostnames.join(", ")
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Downtime notice:        Suspending stops public Visitor traffic for all assigned hostnames until resumed."
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Private access:         Private calls, private Caller grants, and local files continue unaffected."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Gateway suspension", e))?;
+
+    write_stderr_prompt(&format!(
+        "Confirm suspending Gateway {} ({})? [y/N]: ",
+        gateway.name, gateway.id
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Gateway suspension", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Gateway suspension",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.state != gateway.state
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Gateway suspension aborted: Gateway or target Endpoint changed while confirming (stale version or state change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = SuspendGatewaySpec {
+        gateway_id: &rechecked_gw.id,
+        expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        target_endpoint_id: &rechecked_gw.target_endpoint.id,
+        target_endpoint_expected_version: rechecked_gw.target_endpoint.version,
+        target_endpoint_expected_identity: &rechecked_gw.target_endpoint.endpoint_identity,
+    };
+
+    let suspended = client
+        .suspend_gateway_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("suspending Gateway `{}`", rechecked_gw.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayLifecycleJson {
+            origin: session.origin,
+            request_id: suspended.request_id,
+            enforcement: suspended.enforcement,
+            gateway: suspended.gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match suspended.enforcement {
+        GatewayEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Suspension saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                suspended.gateway.name,
+                suspended.gateway.id,
+                suspended.gateway.version,
+                suspended.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Enforcement:            pending (server is withdrawing public ingress from live Relays)."
+            )?;
+        }
+        GatewayEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Suspended Gateway {} ({}, version {}, request ID: {}).",
+                suspended.gateway.name,
+                suspended.gateway.id,
+                suspended.gateway.version,
+                suspended.request_id
+            )?;
+            writeln!(stdout, "  Enforcement:            enforced.")?;
+        }
+    }
+    writeln!(
+        stdout,
+        "  Private access:         Private calls and private Caller grants continue unaffected."
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_suspend(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewaySuspendArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Gateway suspension",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_gateway_resume(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayResumeArgs,
+) -> CommandResult {
+    let gateway_id = validate_gateway_id(&args.id)?.to_owned();
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    let supplied_request_id = args.request_id.is_some();
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Gateway resume", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let initial_retry_cmd = format_gateway_lifecycle_retry_command(
+        "resume",
+        &gateway_id,
+        args.expected_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway_id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting Gateway `{gateway_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                true,
+            )
+        })?,
+    };
+
+    if gateway.state == GatewayState::Deleted {
+        return Err(GatewayApiError::AlreadyDeleted.into());
+    }
+    if gateway.state == GatewayState::Active
+        && gateway.enforcement != Some(GatewayEnforcement::Pending)
+    {
+        if !supplied_request_id {
+            return Err(GatewayApiError::AlreadyActive.into());
+        }
+        if let Some(expected_ver) = args.expected_version
+            && gateway.version < expected_ver
+        {
+            return Err(GatewayApiError::StaleResponse(
+                "Gateway version is older than expected_version",
+            )
+            .into());
+        }
+        let replay_expected_version = args.expected_version.unwrap_or(gateway.version);
+        let replay_retry_cmd = format_gateway_lifecycle_retry_command(
+            "resume",
+            &gateway.id,
+            Some(replay_expected_version),
+            Some(&request_id),
+            &origin,
+            explicit_cloud,
+        );
+        let spec = ResumeGatewaySpec {
+            gateway_id: &gateway.id,
+            expected_version: replay_expected_version,
+            cell_edit_version: gateway.cell_edit_version,
+            target_endpoint_id: &gateway.target_endpoint.id,
+            target_endpoint_expected_version: gateway.target_endpoint.version,
+            target_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+        };
+        let resumed = client
+            .resume_gateway_with_recovery(
+                &origin,
+                &session.access_token,
+                &request_id,
+                &spec,
+                poll_options,
+                &mut cancel,
+            )
+            .await
+            .map_err(|error| {
+                map_gateway_client_error(
+                    error,
+                    &format!("confirming resume of Gateway `{}`", gateway.id),
+                    &replay_retry_cmd,
+                    &origin,
+                    explicit_cloud,
+                    false,
+                )
+            })?;
+        if args.json {
+            write_json_stdout(&GatewayLifecycleJson {
+                origin: session.origin,
+                request_id: resumed.request_id,
+                enforcement: resumed.enforcement,
+                gateway: resumed.gateway,
+            })?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Gateway {} ({}, version {}) is active (enforcement: {}, request ID: {}).",
+            resumed.gateway.name,
+            resumed.gateway.id,
+            resumed.gateway.version,
+            resumed.enforcement.as_str(),
+            resumed.request_id
+        )?;
+        return Ok(());
+    }
+
+    if let Some(expected_ver) = args.expected_version
+        && gateway.version != expected_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    let assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("listing assignments for Gateway `{}`", gateway.id),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let target_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &gateway.target_endpoint.id) => {
+            match result {
+                Ok(ep) => Some(ep),
+                Err(ManagementClientError::EndpointApi(EndpointApiError::NotFound)) => None,
+                Err(error) => {
+                    return Err(map_gateway_client_error(
+                        error,
+                        &format!("inspecting target Endpoint `{}`", gateway.target_endpoint.id),
+                        &initial_retry_cmd,
+                        &origin,
+                        explicit_cloud,
+                        false,
+                    ));
+                }
+            }
+        }
+    };
+
+    let retry_cmd = format_gateway_lifecycle_retry_command(
+        "resume",
+        &gateway.id,
+        Some(gateway.version),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to resume public ingress on this Gateway:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                cell_ver,
+                gateway.state.display_label()
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                gateway.state.display_label()
+            );
+        }
+        if let Some(enforcement) = gateway.enforcement {
+            let _ = writeln!(
+                prompt_block,
+                "  Pending enforcement:    {}",
+                enforcement.as_str()
+            );
+        }
+        if let Some(ref addr) = gateway.public_address {
+            let _ = writeln!(prompt_block, "  Stable public address:  {addr}");
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Target Endpoint:        {} ({}, v{})",
+            gateway.target_endpoint.name,
+            gateway.target_endpoint.id,
+            gateway.target_endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target fingerprint:     {} ({})",
+            gateway.target_endpoint.comparison_fingerprint,
+            gateway.target_endpoint.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target status:          {}",
+            format_endpoint_connection_summary(target_ep.as_ref())
+        );
+        write_assignments_eligibility_preview(
+            &mut prompt_block,
+            &assignments,
+            target_ep.as_ref(),
+            "target Endpoint",
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Safety notice:          An interrupted resume never schedules automatic activation; if enforcement remains pending, inspect and run a fresh explicit retry."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Gateway resume", e))?;
+
+    write_stderr_prompt(&format!(
+        "Confirm resuming Gateway {} ({})? [y/N]: ",
+        gateway.name, gateway.id
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Gateway resume", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Gateway resume",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.state != gateway.state
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Gateway resume aborted: Gateway or target Endpoint changed while confirming (stale version or state change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = ResumeGatewaySpec {
+        gateway_id: &rechecked_gw.id,
+        expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        target_endpoint_id: &rechecked_gw.target_endpoint.id,
+        target_endpoint_expected_version: rechecked_gw.target_endpoint.version,
+        target_endpoint_expected_identity: &rechecked_gw.target_endpoint.endpoint_identity,
+    };
+
+    let resumed = client
+        .resume_gateway_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("resuming Gateway `{}`", rechecked_gw.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayLifecycleJson {
+            origin: session.origin,
+            request_id: resumed.request_id,
+            enforcement: resumed.enforcement,
+            gateway: resumed.gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match resumed.enforcement {
+        GatewayEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Resume saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                resumed.gateway.name,
+                resumed.gateway.id,
+                resumed.gateway.version,
+                resumed.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Enforcement:            pending (no automatic activation is scheduled; inspect the Gateway and run a fresh explicit retry if interrupted)."
+            )?;
+        }
+        GatewayEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Resumed Gateway {} ({}, version {}, request ID: {}).",
+                resumed.gateway.name,
+                resumed.gateway.id,
+                resumed.gateway.version,
+                resumed.request_id
+            )?;
+            writeln!(stdout, "  Enforcement:            enforced.")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_resume(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewayResumeArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Gateway resume",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_gateway_delete(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayDeleteArgs,
+) -> CommandResult {
+    let gateway_id = validate_gateway_id(&args.id)?.to_owned();
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    let supplied_request_id = args.request_id.is_some();
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Gateway deletion", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let initial_retry_cmd = format_gateway_lifecycle_retry_command(
+        "delete",
+        &gateway_id,
+        args.expected_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway_id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting Gateway `{gateway_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                true,
+            )
+        })?,
+    };
+
+    if gateway.state == GatewayState::Deleted {
+        if !supplied_request_id {
+            return Err(GatewayApiError::AlreadyDeleted.into());
+        }
+        if let Some(expected_ver) = args.expected_version
+            && gateway.version < expected_ver
+        {
+            return Err(GatewayApiError::StaleResponse(
+                "Gateway version is older than expected_version",
+            )
+            .into());
+        }
+        let replay_expected_version = args.expected_version.unwrap_or(gateway.version);
+        let replay_retry_cmd = format_gateway_lifecycle_retry_command(
+            "delete",
+            &gateway.id,
+            Some(replay_expected_version),
+            Some(&request_id),
+            &origin,
+            explicit_cloud,
+        );
+        let spec = DeleteGatewaySpec {
+            gateway_id: &gateway.id,
+            expected_version: replay_expected_version,
+            cell_edit_version: gateway.cell_edit_version,
+            expected_name: &gateway.name,
+            target_endpoint_id: &gateway.target_endpoint.id,
+            target_endpoint_expected_version: gateway.target_endpoint.version,
+            target_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+        };
+        let deleted = client
+            .delete_gateway_with_recovery(
+                &origin,
+                &session.access_token,
+                &request_id,
+                &spec,
+                poll_options,
+                &mut cancel,
+            )
+            .await
+            .map_err(|error| {
+                map_gateway_client_error(
+                    error,
+                    &format!("confirming deletion of Gateway `{}`", gateway.id),
+                    &replay_retry_cmd,
+                    &origin,
+                    explicit_cloud,
+                    false,
+                )
+            })?;
+        if args.json {
+            write_json_stdout(&GatewayLifecycleJson {
+                origin: session.origin,
+                request_id: deleted.request_id,
+                enforcement: deleted.enforcement,
+                gateway: deleted.gateway,
+            })?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Gateway {} ({}, version {}) is already deleted (enforcement: {}, request ID: {}).",
+            deleted.gateway.name,
+            deleted.gateway.id,
+            deleted.gateway.version,
+            deleted.enforcement.as_str(),
+            deleted.request_id
+        )?;
+        return Ok(());
+    }
+
+    if let Some(expected_ver) = args.expected_version
+        && gateway.version != expected_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    let assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("listing assignments for Gateway `{}`", gateway.id),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let retry_cmd = format_gateway_lifecycle_retry_command(
+        "delete",
+        &gateway.id,
+        Some(gateway.version),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let active_hostnames: Vec<String> = assignments
+        .iter()
+        .filter(|a| a.lifecycle == AssignmentLifecycle::Active)
+        .map(|a| format!("{} (Service `{}`)", a.hostname, a.service))
+        .collect();
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to permanently delete this Gateway:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                cell_ver,
+                gateway.state.display_label()
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, state: {})",
+                gateway.name,
+                gateway.id,
+                gateway.version,
+                gateway.state.display_label()
+            );
+        }
+        if let Some(enforcement) = gateway.enforcement {
+            let _ = writeln!(
+                prompt_block,
+                "  Pending enforcement:    {}",
+                enforcement.as_str()
+            );
+        }
+        if let Some(ref addr) = gateway.public_address {
+            let _ = writeln!(
+                prompt_block,
+                "  Stable public address:  {addr} (will be permanently released)"
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Target Endpoint:        {} ({}, v{})",
+            gateway.target_endpoint.name,
+            gateway.target_endpoint.id,
+            gateway.target_endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target fingerprint:     {} ({})",
+            gateway.target_endpoint.comparison_fingerprint,
+            gateway.target_endpoint.endpoint_identity
+        );
+        if active_hostnames.is_empty() {
+            let _ = writeln!(prompt_block, "  Affected hostnames:     none");
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Affected hostnames:     {}",
+                active_hostnames.join(", ")
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Downtime notice:        Deleting permanently removes public ingress and releases the stable public address."
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Safety notice:          Bound to immutable Gateway ID `{}` and version {}. Reusing this display name on a replacement Gateway cannot redirect this request. Private calls, private Caller grants, and local files are unaffected.",
+            gateway.id, gateway.version
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Gateway deletion", e))?;
+
+    let expected_name = gateway.name.clone();
+    write_stderr_prompt(&format!(
+        "Type the current Gateway display name ({expected_name}) to confirm deleting Gateway {} (v{}): ",
+        gateway.id, gateway.version
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Gateway deletion", e))?
+    {
+        TerminalLineOutcome::Line(line) => line.trim() == expected_name,
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Gateway deletion",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Pre-commit recheck: verify immutable Gateway ID, version, current display name, state, and
+    // target Endpoint so reusing a display name on a replacement Gateway cannot redirect this
+    // request.
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.name != gateway.name
+        || rechecked_gw.state != gateway.state
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Gateway deletion aborted: Gateway changed while confirming (stale version, name, or state change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = DeleteGatewaySpec {
+        gateway_id: &rechecked_gw.id,
+        expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        expected_name: &rechecked_gw.name,
+        target_endpoint_id: &rechecked_gw.target_endpoint.id,
+        target_endpoint_expected_version: rechecked_gw.target_endpoint.version,
+        target_endpoint_expected_identity: &rechecked_gw.target_endpoint.endpoint_identity,
+    };
+
+    let deleted = client
+        .delete_gateway_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!(
+                    "deleting Gateway `{}` ({})",
+                    rechecked_gw.id, rechecked_gw.name
+                ),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayLifecycleJson {
+            origin: session.origin,
+            request_id: deleted.request_id,
+            enforcement: deleted.enforcement,
+            gateway: deleted.gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match deleted.enforcement {
+        GatewayEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Deletion saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                deleted.gateway.name,
+                deleted.gateway.id,
+                deleted.gateway.version,
+                deleted.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Enforcement:            pending (server is removing public ingress from live Relays)."
+            )?;
+        }
+        GatewayEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Deleted Gateway {} ({}, version {}, request ID: {}).",
+                deleted.gateway.name,
+                deleted.gateway.id,
+                deleted.gateway.version,
+                deleted.request_id
+            )?;
+            writeln!(stdout, "  Enforcement:            enforced.")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_delete(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewayDeleteArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+    if let Some(ver) = args.expected_version {
+        validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Gateway deletion",
         EnrollmentError::InteractiveTerminalRequired,
     ))
 }

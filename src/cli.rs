@@ -116,6 +116,10 @@ Examples:
   runewarp cloud gateway publish <SERVICE>
   runewarp cloud gateway publish <SERVICE> --hostname photos.example.com --http-redirect false
   runewarp cloud gateway unpublish photos.example.com
+  runewarp cloud gateway target <GATEWAY_ID> --endpoint <ENDPOINT_ID>
+  runewarp cloud gateway suspend <GATEWAY_ID>
+  runewarp cloud gateway resume <GATEWAY_ID>
+  runewarp cloud gateway delete <GATEWAY_ID> --expected-version <VERSION>
   runewarp cloud grant list
   runewarp cloud grant create --caller <CALLER_ID> --host <HOST_ID>
   runewarp cloud grant revoke <GRANT_ID>
@@ -160,10 +164,18 @@ Examples:
   runewarp cloud gateway publish apps --hostname '*.apps.example.com' --http-redirect false
   runewarp cloud gateway unpublish photos.example.com
   runewarp cloud gateway unpublish '*.apps.example.com' --gateway <GATEWAY_ID>
+  runewarp cloud gateway target <GATEWAY_ID> --endpoint <ENDPOINT_ID>
+  runewarp cloud gateway suspend <GATEWAY_ID>
+  runewarp cloud gateway resume <GATEWAY_ID>
+  runewarp cloud gateway delete <GATEWAY_ID> --expected-version <VERSION>
 
 Creating a Gateway selects an enrolled Endpoint explicitly (never inferred from the local machine)
-and publishes no Service. Publishing and withdrawing require interactive confirmation (default no)
-and never edit local config. --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
+and publishes no Service. Publishing, withdrawing, moving (`target`), suspending, resuming, and
+deleting require interactive Unix terminal confirmation (delete requires typing the exact current
+display name) and never edit local config or private Caller grants. Move, resume, and delete check
+recent verification (run `runewarp cloud login` and retry if prompted); interrupted moves or
+resumes never schedule automatic activation. --cloud beats RUNEWARP_CLOUD, which defaults to
+cloud.runewarp.com.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -652,6 +664,14 @@ pub enum CloudGatewaySubcommand {
     Publish(CloudGatewayPublishArgs),
     /// Withdraw one assigned hostname or literal wildcard pattern by immutable assignment ID.
     Unpublish(CloudGatewayUnpublishArgs),
+    /// Move a Gateway to a different enrolled Endpoint while keeping its stable public address.
+    Target(CloudGatewayTargetArgs),
+    /// Suspend public ingress on a Gateway without changing private calls or private Caller grants.
+    Suspend(CloudGatewaySuspendArgs),
+    /// Resume public ingress on a suspended Gateway (requires recent verification).
+    Resume(CloudGatewayResumeArgs),
+    /// Permanently delete a Gateway by immutable ID, expected version, and exact display name.
+    Delete(CloudGatewayDeleteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -746,6 +766,80 @@ pub struct CloudGatewayUnpublishArgs {
     #[arg(long = "request-id", value_name = "ID")]
     pub request_id: Option<String>,
     /// Emit the withdrawal result as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayTargetArgs {
+    /// Immutable Gateway ID to move.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Immutable enrolled Endpoint ID that will become the new target (never inferred locally).
+    #[arg(long, value_name = "ID")]
+    pub endpoint: String,
+    /// Optional expected current version of the Gateway for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional expected current version of the new target Endpoint for optimistic concurrency.
+    #[arg(long = "endpoint-version", value_name = "VERSION")]
+    pub endpoint_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the move result as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewaySuspendArgs {
+    /// Immutable Gateway ID to suspend.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version of the Gateway for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the suspension result as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayResumeArgs {
+    /// Immutable Gateway ID to resume.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version of the Gateway for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the resume result as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayDeleteArgs {
+    /// Immutable Gateway ID to delete.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version of the Gateway for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the deletion result as a single secret-free JSON value on stdout.
     #[arg(long)]
     pub json: bool,
 }

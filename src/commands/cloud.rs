@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use runewarp::cloud::{
     AccountIdentity, CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST,
     DevicePollOptions, EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError,
-    GrantApiError, GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec,
-    ManagedEndpoint, ManagementApiError, ManagementClient, ManagementClientConfig,
+    GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError,
+    GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec, ManagedEndpoint,
+    ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
     ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
     StoredSession, WILDCARD_SERVICE_WARNING, generate_request_id, validate_endpoint_id,
-    validate_expected_version, validate_grant_id, validate_installation_name, validate_request_id,
-    validate_session_id,
+    validate_expected_version, validate_gateway_id, validate_grant_id, validate_installation_name,
+    validate_request_id, validate_session_id,
 };
 #[cfg(unix)]
 use runewarp::cloud::{
@@ -32,7 +33,8 @@ use serde::Serialize;
 use super::CommandResult;
 use crate::cli::{
     CloudAccountSubcommand, CloudArgs, CloudEndpointRenameArgs, CloudEndpointRetireArgs,
-    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudGrantCreateArgs,
+    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudGatewayCreateArgs,
+    CloudGatewayRenameArgs, CloudGatewayShowArgs, CloudGatewaySubcommand, CloudGrantCreateArgs,
     CloudGrantListArgs, CloudGrantRevokeArgs, CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs,
     CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
 };
@@ -64,6 +66,20 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
             }
             CloudEndpointSubcommand::Retire(opts) => {
                 run_endpoint_retire(origin, explicit_cloud, opts).await
+            }
+        },
+        CloudSubcommand::Gateway(gateway) => match gateway.command {
+            CloudGatewaySubcommand::Create(opts) => {
+                run_gateway_create(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::List(opts) => {
+                run_gateway_list(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Show(opts) => {
+                run_gateway_show(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Rename(opts) => {
+                run_gateway_rename(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Grant(grant) => match grant.command {
@@ -961,6 +977,27 @@ struct GrantRevokeJson {
     grant: CallerGrant,
 }
 
+#[derive(Serialize)]
+struct GatewayListJson {
+    origin: String,
+    gateways: Vec<ManagedGateway>,
+}
+
+#[derive(Serialize)]
+struct GatewayShowJson {
+    origin: String,
+    gateway: ManagedGateway,
+}
+
+#[derive(Serialize)]
+struct GatewayCreateJson {
+    origin: String,
+    request_id: String,
+    outcome: GatewayCreateOutcome,
+    published_services_count: usize,
+    gateway: ManagedGateway,
+}
+
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
     let secret = session.access_token.expose_secret();
     session
@@ -1837,6 +1874,515 @@ async fn run_endpoint_retire(
     Err(map_retire_terminal_error(
         EnrollmentError::InteractiveTerminalRequired,
     ))
+}
+
+fn format_shell_quoted_arg(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn format_gateway_create_hint(origin: &ManagementOrigin, explicit_cloud: bool) -> String {
+    format!(
+        "{} --endpoint <ENDPOINT_ID>",
+        format_cloud_command("runewarp cloud gateway create", origin, explicit_cloud)
+    )
+}
+
+fn format_gateway_create_retry_command(
+    endpoint_id: &str,
+    name: Option<&str>,
+    endpoint_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud gateway create", origin, explicit_cloud);
+    cmd.push_str(&format!(" --endpoint {endpoint_id}"));
+    if let Some(n) = name {
+        cmd.push_str(&format!(" --name {}", format_shell_quoted_arg(n)));
+    }
+    if let Some(ver) = endpoint_version {
+        cmd.push_str(&format!(" --endpoint-version {ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd
+}
+
+fn format_gateway_rename_retry_command(
+    id: &str,
+    name: &str,
+    expected_version: u64,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let base = format_cloud_command("runewarp cloud gateway rename", origin, explicit_cloud);
+    let quoted_name = format_shell_quoted_arg(name);
+    if id.starts_with('-') || name.starts_with('-') {
+        format!("{base} --expected-version {expected_version} -- {id} {quoted_name}")
+    } else {
+        format!("{base} --expected-version {expected_version} {id} {quoted_name}")
+    }
+}
+
+fn write_gateway_detail_human(
+    stdout: &mut impl Write,
+    origin: &str,
+    gateway: &ManagedGateway,
+) -> io::Result<()> {
+    writeln!(stdout, "Origin:                 {origin}")?;
+    writeln!(stdout, "Gateway ID:             {}", gateway.id)?;
+    writeln!(stdout, "Name:                   {}", gateway.name)?;
+    writeln!(stdout, "Version:                {}", gateway.version)?;
+    writeln!(
+        stdout,
+        "State:                  {}",
+        gateway.state.display_label()
+    )?;
+    if let Some(addr) = &gateway.public_address {
+        writeln!(stdout, "Public address:         {addr}")?;
+    } else {
+        writeln!(stdout, "Public address:         (pending allocation)")?;
+    }
+    if let Some(alloc) = &gateway.allocation_id {
+        writeln!(stdout, "Allocation ID:          {alloc}")?;
+    }
+    if let Some(detail) = &gateway.status_detail {
+        writeln!(stdout, "Status detail:          {detail}")?;
+    }
+    writeln!(
+        stdout,
+        "Target Endpoint:        {} (ID: {}, version: {})",
+        gateway.target_endpoint.name, gateway.target_endpoint.id, gateway.target_endpoint.version
+    )?;
+    writeln!(
+        stdout,
+        "Comparison fingerprint: {}",
+        gateway.target_endpoint.comparison_fingerprint
+    )?;
+    writeln!(
+        stdout,
+        "Endpoint identity:      {}",
+        gateway.target_endpoint.endpoint_identity
+    )?;
+    if gateway.published_services.is_empty() {
+        writeln!(stdout, "Published Services:     none")?;
+    } else {
+        writeln!(
+            stdout,
+            "Published Services:     {}",
+            gateway.published_services.join(", ")
+        )?;
+    }
+    if let Some(created_at) = &gateway.created_at {
+        writeln!(stdout, "Created at:             {created_at}")?;
+    }
+    if let Some(updated_at) = &gateway.updated_at {
+        writeln!(stdout, "Updated at:             {updated_at}")?;
+    }
+    if let Some(suspended_at) = &gateway.suspended_at {
+        writeln!(stdout, "Suspended at:           {suspended_at}")?;
+    }
+    Ok(())
+}
+
+fn map_gateway_client_error(
+    error: ManagementClientError,
+    action: &str,
+    retry_cmd: &str,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> Box<dyn std::error::Error> {
+    let login_hint = format_login_hint(origin, explicit_cloud);
+    let create_hint = format_gateway_create_hint(origin, explicit_cloud);
+    match error {
+        ManagementClientError::GatewayApi(GatewayApiError::RecentVerificationRequired)
+        | ManagementClientError::EndpointApi(EndpointApiError::RecentVerificationRequired) => {
+            format!(
+                "{action} requires recent verification (expired proof); run `{login_hint}` and then explicitly retry `{retry_cmd}`"
+            )
+            .into()
+        }
+        ManagementClientError::GatewayApi(GatewayApiError::Unauthorized { status })
+        | ManagementClientError::EndpointApi(EndpointApiError::Unauthorized { status }) => format!(
+            "management session for {} is unauthorized or revoked (HTTP {status}); run `{login_hint}` to sign in again",
+            origin.authority()
+        )
+        .into(),
+        ManagementClientError::GatewayApi(GatewayApiError::NotFound) => format!(
+            "Gateway target not found for {}; create one explicitly with `{create_hint}`",
+            origin.authority()
+        )
+        .into(),
+        ManagementClientError::GatewayApi(GatewayApiError::UncertainReply { request_id }) => {
+            format!(
+                "{action} received an uncertain reply (request ID: {request_id}); the server may have already allocated the Gateway. Retry with the original request identity to reuse any existing allocation: `{retry_cmd}`"
+            )
+            .into()
+        }
+        ManagementClientError::GatewayApi(GatewayApiError::CancelledUncertain { request_id }) => {
+            format!(
+                "{action} was cancelled after dispatch (request ID: {request_id}); the server may have already allocated the Gateway. Retry with the original request identity to reuse any existing allocation: `{retry_cmd}`"
+            )
+            .into()
+        }
+        other => other.into(),
+    }
+}
+
+async fn run_gateway_list(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    opts: CloudJsonArgs,
+) -> CommandResult {
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_cloud_command("runewarp cloud gateway list", &origin, explicit_cloud);
+    let gateways = client
+        .list_gateways(&origin, &session.access_token)
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "listing Gateways",
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if opts.json {
+        write_json_stdout(&GatewayListJson {
+            origin: session.origin,
+            gateways,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    if gateways.is_empty() {
+        let create_hint = format_gateway_create_hint(&origin, explicit_cloud);
+        writeln!(stdout, "No Gateway targets exist for {}.", session.origin)?;
+        writeln!(
+            stdout,
+            "Create one explicitly with `{create_hint}` (selecting an enrolled Endpoint ID)."
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        stdout,
+        "ID  NAME  VER  STATE  PUBLIC_ADDRESS  TARGET_ENDPOINT (ID, VER, FINGERPRINT)"
+    )?;
+    for gw in &gateways {
+        let addr = gw.public_address.as_deref().unwrap_or("-");
+        writeln!(
+            stdout,
+            "{}  {}  {}  {}  {addr}  {} ({}, v{}, {})",
+            gw.id,
+            gw.name,
+            gw.version,
+            gw.state.display_label(),
+            gw.target_endpoint.name,
+            gw.target_endpoint.id,
+            gw.target_endpoint.version,
+            gw.target_endpoint.comparison_fingerprint,
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_gateway_show(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayShowArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format!(
+        "{} {}",
+        format_cloud_command("runewarp cloud gateway show", &origin, explicit_cloud),
+        format_endpoint_id_arg(&args.id)
+    );
+    let gateway = client
+        .get_gateway(&origin, &session.access_token, &args.id)
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting Gateway `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayShowJson {
+            origin: session.origin,
+            gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    write_gateway_detail_human(&mut stdout, &session.origin, &gateway)?;
+    if gateway.state == GatewayState::ProvisioningFailed {
+        let create_cmd = format_gateway_create_retry_command(
+            &gateway.target_endpoint.id,
+            Some(&gateway.name),
+            None,
+            None,
+            &origin,
+            explicit_cloud,
+        );
+        writeln!(stdout)?;
+        writeln!(
+            stdout,
+            "Note: Provisioning failed, but the Gateway allocation is retained. Retry with `{create_cmd} --request-id <REQUEST_ID>`."
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_gateway_create(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayCreateArgs,
+) -> CommandResult {
+    validate_endpoint_id(&args.endpoint)?;
+    let valid_name = match args.name {
+        Some(ref raw) => {
+            Some(validate_installation_name(raw).map_err(|_| GatewayApiError::InvalidName)?)
+        }
+        None => None,
+    };
+    if let Some(ver) = args.endpoint_version {
+        validate_expected_version(ver)?;
+    }
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_gateway_create_retry_command(
+        &args.endpoint,
+        valid_name.as_deref(),
+        args.endpoint_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    // Fetch the explicitly selected enrolled Endpoint to verify its identity and version
+    // (never inferred from the CLI machine's local installation or identity key).
+    let target_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &args.endpoint) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting enrolled Endpoint `{}`", args.endpoint),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if target_ep.lifecycle == EndpointLifecycle::Retired {
+        return Err(GatewayApiError::EndpointRetired.into());
+    }
+    if let Some(expected_ver) = args.endpoint_version
+        && target_ep.version != expected_ver
+    {
+        return Err(GatewayApiError::VersionConflict.into());
+    }
+
+    let spec = GatewayCreateSpec {
+        endpoint_id: &target_ep.id,
+        endpoint_expected_version: target_ep.version,
+        endpoint_expected_identity: &target_ep.endpoint_identity,
+        name: valid_name.as_deref(),
+    };
+
+    let created = client
+        .create_gateway_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("creating Gateway for Endpoint `{}`", target_ep.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayCreateJson {
+            origin: session.origin,
+            request_id: created.request_id,
+            outcome: created.outcome,
+            published_services_count: created.gateway.published_services.len(),
+            gateway: created.gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match created.outcome {
+        GatewayCreateOutcome::Created => writeln!(
+            stdout,
+            "Created Gateway {} (version {}, request ID: {}).",
+            created.gateway.id, created.gateway.version, created.request_id
+        )?,
+        GatewayCreateOutcome::Reused => writeln!(
+            stdout,
+            "Reused existing Gateway allocation {} (version {}, request ID: {}).",
+            created.gateway.id, created.gateway.version, created.request_id
+        )?,
+    }
+    write_gateway_detail_human(&mut stdout, &session.origin, &created.gateway)?;
+    writeln!(
+        stdout,
+        "Note: Creating a Gateway publishes no Service. Verify the target Endpoint identity above before assigning hostnames."
+    )?;
+    if created.gateway.state == GatewayState::ProvisioningFailed {
+        writeln!(
+            stdout,
+            "Provisioning failed, but the allocation is retained. Retry with: `{retry_cmd}`"
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_gateway_rename(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayRenameArgs,
+) -> CommandResult {
+    validate_gateway_id(&args.id)?;
+    let valid_name =
+        validate_installation_name(&args.name).map_err(|_| GatewayApiError::InvalidName)?;
+    validate_expected_version(args.expected_version)?;
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_gateway_rename_retry_command(
+        &args.id,
+        &valid_name,
+        args.expected_version,
+        &origin,
+        explicit_cloud,
+    );
+    let gateway = client
+        .rename_gateway(
+            &origin,
+            &session.access_token,
+            &args.id,
+            &valid_name,
+            args.expected_version,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("renaming Gateway `{}`", args.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayShowJson {
+            origin: session.origin,
+            gateway,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "Renamed Gateway {} to {} (version {}).",
+        gateway.id, gateway.name, gateway.version
+    )?;
+    if let Some(addr) = &gateway.public_address {
+        writeln!(stdout, "Public address:    {addr} (preserved)")?;
+    }
+    writeln!(
+        stdout,
+        "Target Endpoint:   {} ({}, {})",
+        gateway.target_endpoint.name,
+        gateway.target_endpoint.id,
+        gateway.target_endpoint.endpoint_identity
+    )?;
+    Ok(())
 }
 
 fn format_grant_lifecycle_label(grant: &CallerGrant) -> &'static str {

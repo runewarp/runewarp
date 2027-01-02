@@ -1,0 +1,1145 @@
+use std::fmt;
+use std::future::Future;
+use std::time::Duration;
+
+use http::StatusCode;
+use serde::{Deserialize, Serialize, Serializer};
+
+use super::api::sanitize_display_text;
+use super::client::ManagementClientError;
+use super::device::SensitiveBytes;
+use super::endpoints::{validate_endpoint_id, validate_expected_version};
+use super::enrollment::validate_installation_name;
+use super::grants::validate_request_id;
+use super::token::{AccessToken, DevicePollOptions, MAX_TRANSIENT_BACKOFF_SECS};
+use crate::EndpointIdentity;
+
+/// Management API collection path for persistent public ingress Gateways.
+pub const GATEWAYS_PATH: &str = "/v1/gateways";
+
+/// Maximum accepted length for an immutable Gateway identifier.
+pub const MAX_GATEWAY_ID_LEN: usize = 256;
+
+/// Maximum attempts when recovering a Gateway create after uncertain replies (transport error,
+/// timeout, or 5xx).
+pub const MAX_GATEWAY_RECOVERY_ATTEMPTS: usize = 4;
+
+/// Lifecycle and provisioning state of a persistent public ingress Gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayState {
+    Provisioning,
+    ProvisioningFailed,
+    Active,
+    Suspended,
+}
+
+impl GatewayState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::ProvisioningFailed => "provisioning_failed",
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Provisioning => "provisioning",
+            Self::ProvisioningFailed => "failed provisioning (allocation retained for retry)",
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+/// Outcome of a `POST /v1/gateways` request, distinguishing a newly created allocation from
+/// reusing an existing allocation (for example on idempotent replay or provisioning retry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayCreateOutcome {
+    Created,
+    Reused,
+}
+
+impl GatewayCreateOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Reused => "reused",
+        }
+    }
+}
+
+/// Verified enrolled Endpoint reference receiving traffic for a Gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GatewayEndpointRef {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    #[serde(serialize_with = "serialize_endpoint_identity")]
+    pub endpoint_identity: EndpointIdentity,
+    pub comparison_fingerprint: String,
+}
+
+/// Verified persistent public ingress Gateway record returned by the management API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ManagedGateway {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub state: GatewayState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocation_id: Option<String>,
+    pub target_endpoint: GatewayEndpointRef,
+    pub published_services: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<String>,
+}
+
+/// Verified result of creating (or idempotently reusing) a persistent public ingress Gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CreateGatewayResult {
+    pub request_id: String,
+    pub outcome: GatewayCreateOutcome,
+    pub gateway: ManagedGateway,
+}
+
+/// Explicitly selected enrolled Endpoint identity/version bound into a Gateway create request.
+#[derive(Clone, Copy, Debug)]
+pub struct GatewayCreateSpec<'a> {
+    pub endpoint_id: &'a str,
+    pub endpoint_expected_version: u64,
+    pub endpoint_expected_identity: &'a EndpointIdentity,
+    pub name: Option<&'a str>,
+}
+
+fn serialize_endpoint_identity<S>(
+    identity: &EndpointIdentity,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&identity.to_string())
+}
+
+/// Errors from validating, parsing, or classifying Gateway management API calls.
+///
+/// Never embeds raw server response text or Serde diagnostics so secrets cannot leak.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GatewayApiError {
+    InvalidGatewayId,
+    InvalidEndpointId,
+    InvalidExpectedVersion,
+    InvalidName,
+    InvalidRequestId,
+    InvalidResponseJson,
+    InvalidGatewayResponse(&'static str),
+    Unauthorized { status: StatusCode },
+    AccessDenied,
+    RecentVerificationRequired,
+    NotFound,
+    VersionConflict,
+    NameConflict,
+    EndpointRetired,
+    RequestIdConflict,
+    UncertainReply { request_id: String },
+    Cancelled,
+    CancelledUncertain { request_id: String },
+    ReflectedSecret,
+}
+
+impl fmt::Display for GatewayApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGatewayId => formatter.write_str(
+                "invalid Gateway ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
+            ),
+            Self::InvalidEndpointId => formatter.write_str(
+                "invalid Endpoint ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
+            ),
+            Self::InvalidExpectedVersion => {
+                formatter.write_str("invalid expected version: must be a positive integer (>= 1)")
+            }
+            Self::InvalidName => formatter.write_str(
+                "invalid Gateway name: must be 1 to 128 visible characters with no control characters",
+            ),
+            Self::InvalidRequestId => formatter.write_str(
+                "invalid request ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
+            ),
+            Self::InvalidResponseJson => {
+                formatter.write_str("invalid JSON response from management server")
+            }
+            Self::InvalidGatewayResponse(reason) => write!(
+                formatter,
+                "invalid Gateway response from management server: {reason}"
+            ),
+            Self::Unauthorized { status } => write!(
+                formatter,
+                "management session is unauthorized or revoked (HTTP {status}); run `runewarp cloud login` to sign in again"
+            ),
+            Self::AccessDenied => formatter.write_str(
+                "access denied by management server (HTTP 403): this session does not have permission for this Gateway",
+            ),
+            Self::RecentVerificationRequired => formatter.write_str(
+                "this action requires recent verification (expired proof); run `runewarp cloud login` and explicitly retry the command",
+            ),
+            Self::NotFound => formatter.write_str("Gateway target not found"),
+            Self::VersionConflict => formatter.write_str(
+                "Gateway or Endpoint changed concurrently (stale expected version); re-read the resource and retry with its current version",
+            ),
+            Self::NameConflict => {
+                formatter.write_str("Gateway name conflicts with an existing Gateway")
+            }
+            Self::EndpointRetired => {
+                formatter.write_str("cannot create a Gateway targeting a retired Endpoint")
+            }
+            Self::RequestIdConflict => formatter.write_str(
+                "request ID was already used for a different Gateway request; omit --request-id or supply a fresh request ID",
+            ),
+            Self::UncertainReply { request_id } => write!(
+                formatter,
+                "Gateway request received an uncertain reply and could not be verified (request ID: {request_id}); the server may have already allocated or updated the Gateway"
+            ),
+            Self::Cancelled => formatter.write_str("Gateway operation cancelled"),
+            Self::CancelledUncertain { request_id } => write!(
+                formatter,
+                "Gateway operation cancelled after request was dispatched (request ID: {request_id}); the server may have already allocated or updated the Gateway"
+            ),
+            Self::ReflectedSecret => formatter.write_str(
+                "management server response unexpectedly reflected the active bearer token",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GatewayApiError {}
+
+/// Validates an immutable Gateway identifier before interpolating it into `/v1/gateways/<id>`.
+pub fn validate_gateway_id(id: &str) -> Result<&str, GatewayApiError> {
+    if id.is_empty()
+        || id.len() > MAX_GATEWAY_ID_LEN
+        || id == "."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(GatewayApiError::InvalidGatewayId);
+    }
+    Ok(id)
+}
+
+/// Encodes a `POST /v1/gateways` request body bound to the original request ID and the
+/// explicitly selected enrolled Endpoint's ID, version, and full `rw1...` identity.
+pub(crate) fn encode_create_gateway_request_body(
+    request_id: &str,
+    spec: &GatewayCreateSpec<'_>,
+) -> Result<SensitiveBytes, GatewayApiError> {
+    let valid_request_id =
+        validate_request_id(request_id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    let endpoint_id =
+        validate_endpoint_id(spec.endpoint_id).map_err(|_| GatewayApiError::InvalidEndpointId)?;
+    let endpoint_version = validate_expected_version(spec.endpoint_expected_version)
+        .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    let valid_name = match spec.name {
+        Some(raw) => {
+            Some(validate_installation_name(raw).map_err(|_| GatewayApiError::InvalidName)?)
+        }
+        None => None,
+    };
+
+    #[derive(Serialize)]
+    struct CreateGatewayRequest<'a> {
+        request_id: &'a str,
+        endpoint_id: &'a str,
+        endpoint_expected_version: u64,
+        endpoint_expected_identity: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+    }
+
+    let mut out = SensitiveBytes::empty();
+    serde_json::to_writer(
+        &mut out,
+        &CreateGatewayRequest {
+            request_id: valid_request_id,
+            endpoint_id,
+            endpoint_expected_version: endpoint_version,
+            endpoint_expected_identity: spec.endpoint_expected_identity.to_string(),
+            name: valid_name.as_deref(),
+        },
+    )
+    .map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    Ok(out)
+}
+
+/// Encodes a `PATCH /v1/gateways/<id>` rename request body with an expected version.
+pub(crate) fn encode_rename_gateway_request_body(
+    name: &str,
+    expected_version: u64,
+) -> Result<SensitiveBytes, GatewayApiError> {
+    let valid_name = validate_installation_name(name).map_err(|_| GatewayApiError::InvalidName)?;
+    let version = validate_expected_version(expected_version)
+        .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+
+    #[derive(Serialize)]
+    struct RenameGatewayRequest<'a> {
+        name: &'a str,
+        expected_version: u64,
+    }
+
+    let mut out = SensitiveBytes::empty();
+    serde_json::to_writer(
+        &mut out,
+        &RenameGatewayRequest {
+            name: &valid_name,
+            expected_version: version,
+        },
+    )
+    .map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    Ok(out)
+}
+
+fn check_not_reflected(
+    value: Option<&str>,
+    active_token: Option<&AccessToken>,
+) -> Result<(), GatewayApiError> {
+    let Some(token) = active_token else {
+        return Ok(());
+    };
+    let secret = token.expose_secret();
+    if secret.is_empty() {
+        return Ok(());
+    }
+    if let Some(text) = value
+        && text.contains(secret)
+    {
+        return Err(GatewayApiError::ReflectedSecret);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawGatewaysListEnvelope {
+    Wrapped { gateways: Vec<RawManagedGateway> },
+    List(Vec<RawManagedGateway>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawGatewayEnvelope {
+    Wrapped {
+        gateway: RawManagedGateway,
+        #[serde(default)]
+        outcome: Option<String>,
+        #[serde(default)]
+        already_exists: Option<bool>,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    Flat(RawManagedGateway),
+}
+
+#[derive(Deserialize)]
+struct RawGatewayEndpointRef {
+    #[serde(alias = "endpoint_id", alias = "installation_id")]
+    id: String,
+    #[serde(alias = "installation_name")]
+    name: String,
+    version: u64,
+    endpoint_identity: String,
+}
+
+#[derive(Deserialize)]
+struct RawManagedGateway {
+    #[serde(alias = "gateway_id")]
+    id: String,
+    #[serde(alias = "display_name")]
+    name: String,
+    version: u64,
+    #[serde(alias = "status", alias = "lifecycle")]
+    state: String,
+    #[serde(default, alias = "address", alias = "stable_address")]
+    public_address: Option<String>,
+    #[serde(default, alias = "reservation_id")]
+    allocation_id: Option<String>,
+    #[serde(alias = "endpoint", alias = "target")]
+    target_endpoint: RawGatewayEndpointRef,
+    #[serde(default)]
+    published_services: Vec<String>,
+    #[serde(
+        default,
+        alias = "detail",
+        alias = "failure_reason",
+        alias = "suspension_reason"
+    )]
+    status_detail: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    suspended_at: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    already_exists: Option<bool>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+fn parse_gateway_state(raw: &str) -> Result<GatewayState, GatewayApiError> {
+    match raw.trim() {
+        "provisioning" => Ok(GatewayState::Provisioning),
+        "provisioning_failed" | "failed_provisioning" | "failed" => {
+            Ok(GatewayState::ProvisioningFailed)
+        }
+        "active" => Ok(GatewayState::Active),
+        "suspended" => Ok(GatewayState::Suspended),
+        _ => Err(GatewayApiError::InvalidGatewayResponse(
+            "unknown Gateway state",
+        )),
+    }
+}
+
+fn validate_raw_endpoint_ref(
+    raw: RawGatewayEndpointRef,
+    active_token: Option<&AccessToken>,
+) -> Result<GatewayEndpointRef, GatewayApiError> {
+    for candidate in [
+        Some(raw.id.as_str()),
+        Some(raw.name.as_str()),
+        Some(raw.endpoint_identity.as_str()),
+    ] {
+        check_not_reflected(candidate, active_token)?;
+    }
+
+    let id = validate_endpoint_id(raw.id.trim())
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid target Endpoint ID"))?
+        .to_owned();
+    let name = validate_installation_name(&raw.name)
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid target Endpoint name"))?;
+    let version = validate_expected_version(raw.version)
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid target Endpoint version"))?;
+    let endpoint_identity: EndpointIdentity =
+        raw.endpoint_identity.trim().parse().map_err(|_| {
+            GatewayApiError::InvalidGatewayResponse("invalid target Endpoint identity")
+        })?;
+
+    for sanitized in [Some(id.as_str()), Some(name.as_str())] {
+        check_not_reflected(sanitized, active_token)?;
+    }
+
+    let comparison_fingerprint = endpoint_identity.comparison_fingerprint();
+    Ok(GatewayEndpointRef {
+        id,
+        name,
+        version,
+        endpoint_identity,
+        comparison_fingerprint,
+    })
+}
+
+fn validate_raw_gateway(
+    raw: RawManagedGateway,
+    active_token: Option<&AccessToken>,
+) -> Result<ManagedGateway, GatewayApiError> {
+    for candidate in [
+        Some(raw.id.as_str()),
+        Some(raw.name.as_str()),
+        Some(raw.state.as_str()),
+        raw.public_address.as_deref(),
+        raw.allocation_id.as_deref(),
+        raw.status_detail.as_deref(),
+        raw.created_at.as_deref(),
+        raw.updated_at.as_deref(),
+        raw.suspended_at.as_deref(),
+        raw.outcome.as_deref(),
+        raw.request_id.as_deref(),
+    ] {
+        check_not_reflected(candidate, active_token)?;
+    }
+    for svc in &raw.published_services {
+        check_not_reflected(Some(svc.as_str()), active_token)?;
+    }
+
+    let id = validate_gateway_id(raw.id.trim())
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid Gateway ID"))?
+        .to_owned();
+    let name = validate_installation_name(&raw.name)
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid Gateway name"))?;
+    let version = validate_expected_version(raw.version)
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid Gateway version"))?;
+    let state = parse_gateway_state(&raw.state)?;
+    let target_endpoint = validate_raw_endpoint_ref(raw.target_endpoint, active_token)?;
+
+    let public_address = raw
+        .public_address
+        .as_deref()
+        .and_then(sanitize_display_text);
+    let allocation_id = raw.allocation_id.as_deref().and_then(sanitize_display_text);
+    let status_detail = raw.status_detail.as_deref().and_then(sanitize_display_text);
+    let created_at = raw.created_at.as_deref().and_then(sanitize_display_text);
+    let updated_at = raw.updated_at.as_deref().and_then(sanitize_display_text);
+    let suspended_at = raw.suspended_at.as_deref().and_then(sanitize_display_text);
+
+    let mut published_services = Vec::with_capacity(raw.published_services.len());
+    for svc in raw.published_services {
+        if let Some(clean) = sanitize_display_text(&svc) {
+            check_not_reflected(Some(clean.as_str()), active_token)?;
+            published_services.push(clean);
+        }
+    }
+
+    for sanitized in [
+        Some(id.as_str()),
+        Some(name.as_str()),
+        public_address.as_deref(),
+        allocation_id.as_deref(),
+        status_detail.as_deref(),
+        created_at.as_deref(),
+        updated_at.as_deref(),
+        suspended_at.as_deref(),
+    ] {
+        check_not_reflected(sanitized, active_token)?;
+    }
+
+    Ok(ManagedGateway {
+        id,
+        name,
+        version,
+        state,
+        public_address,
+        allocation_id,
+        target_endpoint,
+        published_services,
+        status_detail,
+        created_at,
+        updated_at,
+        suspended_at,
+    })
+}
+
+/// Parses and validates a `GET /v1/gateways` JSON response, rejecting reflected bearer tokens.
+pub fn parse_gateways_list_response_checked(
+    body: &[u8],
+    active_token: Option<&AccessToken>,
+) -> Result<Vec<ManagedGateway>, GatewayApiError> {
+    let envelope: RawGatewaysListEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let raw_list = match envelope {
+        RawGatewaysListEnvelope::Wrapped { gateways } | RawGatewaysListEnvelope::List(gateways) => {
+            gateways
+        }
+    };
+
+    let mut gateways = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        gateways.push(validate_raw_gateway(raw, active_token)?);
+    }
+    Ok(gateways)
+}
+
+/// Parses and validates a single Gateway JSON response (`GET /v1/gateways/<id>` or
+/// `PATCH /v1/gateways/<id>`), optionally verifying that the returned immutable ID matches
+/// `expected_id`.
+pub fn parse_gateway_response_checked(
+    body: &[u8],
+    expected_id: Option<&str>,
+    active_token: Option<&AccessToken>,
+) -> Result<ManagedGateway, GatewayApiError> {
+    let envelope: RawGatewayEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let raw = match envelope {
+        RawGatewayEnvelope::Wrapped {
+            gateway,
+            outcome,
+            request_id,
+            ..
+        } => {
+            check_not_reflected(outcome.as_deref(), active_token)?;
+            check_not_reflected(request_id.as_deref(), active_token)?;
+            gateway
+        }
+        RawGatewayEnvelope::Flat(gateway) => gateway,
+    };
+    let gateway = validate_raw_gateway(raw, active_token)?;
+    if let Some(expected) = expected_id
+        && gateway.id != expected
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned Gateway ID does not match requested ID",
+        ));
+    }
+    Ok(gateway)
+}
+
+fn parse_create_outcome(
+    outcome: Option<&str>,
+    already_exists: Option<bool>,
+) -> Result<GatewayCreateOutcome, GatewayApiError> {
+    if let Some(raw) = outcome {
+        return match raw.trim() {
+            "created" => Ok(GatewayCreateOutcome::Created),
+            "reused" | "unchanged" | "existing" | "already_exists" | "retried" => {
+                Ok(GatewayCreateOutcome::Reused)
+            }
+            _ => Err(GatewayApiError::InvalidGatewayResponse(
+                "unknown Gateway create outcome",
+            )),
+        };
+    }
+    if already_exists == Some(true) {
+        return Ok(GatewayCreateOutcome::Reused);
+    }
+    Ok(GatewayCreateOutcome::Created)
+}
+
+/// Parses and validates a `POST /v1/gateways` response (`200 OK`, `201 Created`, or
+/// `202 Accepted`).
+///
+/// Verifies that the returned Gateway targets the explicitly selected enrolled Endpoint ID and
+/// full `rw1...` identity, that any echoed `request_id` matches the original request identity,
+/// and that creating a target publishes no Service.
+pub fn parse_create_gateway_response_checked(
+    body: &[u8],
+    request_id: &str,
+    spec: &GatewayCreateSpec<'_>,
+    active_token: Option<&AccessToken>,
+) -> Result<CreateGatewayResult, GatewayApiError> {
+    let envelope: RawGatewayEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let (raw, env_outcome, env_already_exists, env_request_id) = match envelope {
+        RawGatewayEnvelope::Wrapped {
+            gateway,
+            outcome,
+            already_exists,
+            request_id: resp_req_id,
+        } => {
+            check_not_reflected(outcome.as_deref(), active_token)?;
+            check_not_reflected(resp_req_id.as_deref(), active_token)?;
+            (gateway, outcome, already_exists, resp_req_id)
+        }
+        RawGatewayEnvelope::Flat(gateway) => (gateway, None, None, None),
+    };
+
+    let outcome_raw = env_outcome.or_else(|| raw.outcome.clone());
+    let already_exists = env_already_exists.or(raw.already_exists);
+    let resp_req_id = env_request_id.or_else(|| raw.request_id.clone());
+    if let Some(ref echoed_id) = resp_req_id
+        && echoed_id.trim() != request_id
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned request ID does not match original request identity",
+        ));
+    }
+
+    let gateway = validate_raw_gateway(raw, active_token)?;
+    if gateway.target_endpoint.id != spec.endpoint_id
+        || &gateway.target_endpoint.endpoint_identity != spec.endpoint_expected_identity
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned Gateway target Endpoint does not match explicitly selected Endpoint",
+        ));
+    }
+    if !gateway.published_services.is_empty() {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "creating a Gateway must publish no Service",
+        ));
+    }
+
+    let outcome = parse_create_outcome(outcome_raw.as_deref(), already_exists)?;
+    Ok(CreateGatewayResult {
+        request_id: request_id.to_owned(),
+        outcome,
+        gateway,
+    })
+}
+
+#[derive(Deserialize)]
+struct RawGatewayErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+fn is_step_up_or_expired_proof_code(code: &str) -> bool {
+    code.eq_ignore_ascii_case("recent_verification_required")
+        || code.eq_ignore_ascii_case("fresh_verification_required")
+        || code.eq_ignore_ascii_case("step_up_required")
+        || code.eq_ignore_ascii_case("expired_proof")
+        || code.eq_ignore_ascii_case("proof_expired")
+}
+
+/// Classifies non-2xx Gateway management API errors without echoing arbitrary server text.
+pub fn classify_gateway_error(status: StatusCode, body: &[u8]) -> GatewayApiError {
+    let code = serde_json::from_slice::<RawGatewayErrorBody>(body)
+        .ok()
+        .and_then(|parsed| parsed.error.or(parsed.code));
+
+    if let Some(ref code) = code {
+        if is_step_up_or_expired_proof_code(code) {
+            return GatewayApiError::RecentVerificationRequired;
+        }
+        if code.eq_ignore_ascii_case("endpoint_retired")
+            || code.eq_ignore_ascii_case("already_retired")
+            || code.eq_ignore_ascii_case("installation_retired")
+        {
+            return GatewayApiError::EndpointRetired;
+        }
+        if code.eq_ignore_ascii_case("request_id_conflict")
+            || code.eq_ignore_ascii_case("idempotency_conflict")
+        {
+            return GatewayApiError::RequestIdConflict;
+        }
+        if code.eq_ignore_ascii_case("version_conflict")
+            || code.eq_ignore_ascii_case("stale_version")
+            || code.eq_ignore_ascii_case("precondition_failed")
+        {
+            return GatewayApiError::VersionConflict;
+        }
+        if code.eq_ignore_ascii_case("name_conflict") || code.eq_ignore_ascii_case("alias_in_use") {
+            return GatewayApiError::NameConflict;
+        }
+    }
+
+    match status {
+        StatusCode::UNAUTHORIZED => GatewayApiError::Unauthorized { status },
+        StatusCode::FORBIDDEN => GatewayApiError::AccessDenied,
+        StatusCode::NOT_FOUND => GatewayApiError::NotFound,
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => GatewayApiError::VersionConflict,
+        _ => GatewayApiError::InvalidGatewayResponse("unexpected management server error"),
+    }
+}
+
+/// Returns `true` when `error` represents an uncertain mutation reply (transport error, timeout,
+/// or 5xx) where the server may have already created or allocated the Gateway.
+pub(crate) fn is_uncertain_gateway_reply(error: &ManagementClientError) -> bool {
+    matches!(
+        error,
+        ManagementClientError::Timeout
+            | ManagementClientError::Connect(_)
+            | ManagementClientError::Dns(_)
+            | ManagementClientError::Http(_)
+    ) || matches!(
+        error,
+        ManagementClientError::UnexpectedStatus { status } if status.is_server_error()
+    )
+}
+
+/// Returns `true` when `error` represents an unverified post-dispatch response (malformed,
+/// oversized, reflected-secret, or unexpected 2xx reply such as 204) where the server may have
+/// already created or allocated the Gateway.
+fn is_unverified_dispatched_reply(error: &ManagementClientError) -> bool {
+    matches!(
+        error,
+        ManagementClientError::ResponseTooLarge { .. }
+            | ManagementClientError::GatewayApi(
+                GatewayApiError::InvalidResponseJson
+                    | GatewayApiError::InvalidGatewayResponse(_)
+                    | GatewayApiError::ReflectedSecret
+            )
+    ) || matches!(
+        error,
+        ManagementClientError::UnexpectedStatus { status } if status.is_success()
+    )
+}
+
+/// Retries a Gateway create mutation across uncertain replies (transport error, timeout, or 5xx)
+/// while preserving the original `request_id` on every attempt. Once a request has been dispatched
+/// and its outcome is uncertain, any subsequent non-authoritative or unverified failure preserves
+/// `UncertainReply { request_id }` so the operator never loses the original request identity.
+pub(crate) async fn retry_gateway_mutation_with<
+    T,
+    AttemptFn,
+    AttemptFut,
+    DispatchedFn,
+    SleepFn,
+    SleepFut,
+    CancelFut,
+>(
+    request_id: &str,
+    max_attempts: usize,
+    options: DevicePollOptions,
+    mut attempt: AttemptFn,
+    was_dispatched: DispatchedFn,
+    mut sleep: SleepFn,
+    cancel: CancelFut,
+) -> Result<T, ManagementClientError>
+where
+    AttemptFn: FnMut() -> AttemptFut,
+    AttemptFut: Future<Output = Result<T, ManagementClientError>>,
+    DispatchedFn: Fn() -> bool,
+    SleepFn: FnMut(Duration) -> SleepFut,
+    SleepFut: Future<Output = ()>,
+    CancelFut: Future<Output = ()>,
+{
+    tokio::pin!(cancel);
+
+    let attempts = max_attempts.max(1);
+    let mut backoff_secs: u64 = 1;
+    let mut saw_uncertain = false;
+
+    for attempt_index in 0..attempts {
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                if saw_uncertain || was_dispatched() {
+                    return Err(ManagementClientError::GatewayApi(
+                        GatewayApiError::CancelledUncertain {
+                            request_id: request_id.to_owned(),
+                        },
+                    ));
+                }
+                return Err(ManagementClientError::GatewayApi(GatewayApiError::Cancelled));
+            }
+            result = attempt() => result,
+        };
+
+        match outcome {
+            Ok(value) => return Ok(value),
+            Err(error) if is_uncertain_gateway_reply(&error) => {
+                saw_uncertain = true;
+                if attempt_index + 1 >= attempts {
+                    return Err(ManagementClientError::GatewayApi(
+                        GatewayApiError::UncertainReply {
+                            request_id: request_id.to_owned(),
+                        },
+                    ));
+                }
+                let delay = options.scale_seconds(backoff_secs);
+                backoff_secs = (backoff_secs.saturating_mul(2)).min(MAX_TRANSIENT_BACKOFF_SECS);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel => {
+                        return Err(ManagementClientError::GatewayApi(
+                            GatewayApiError::CancelledUncertain {
+                                request_id: request_id.to_owned(),
+                            },
+                        ));
+                    }
+                    _ = sleep(delay) => {}
+                }
+            }
+            Err(error)
+                if saw_uncertain
+                    || (was_dispatched() && is_unverified_dispatched_reply(&error)) =>
+            {
+                return Err(ManagementClientError::GatewayApi(
+                    GatewayApiError::UncertainReply {
+                        request_id: request_id.to_owned(),
+                    },
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(ManagementClientError::GatewayApi(
+        GatewayApiError::UncertainReply {
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use http::StatusCode;
+    use serde_json::json;
+
+    use super::{
+        GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec, GatewayState,
+        classify_gateway_error, encode_create_gateway_request_body,
+        encode_rename_gateway_request_body, parse_create_gateway_response_checked,
+        parse_gateway_response_checked, parse_gateways_list_response_checked,
+        retry_gateway_mutation_with, validate_gateway_id,
+    };
+    use crate::EndpointIdentity;
+    use crate::cloud::{AccessToken, DevicePollOptions, ManagementClientError};
+
+    const KEY_A: &str = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
+    const KEY_B: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
+
+    fn sample_gateway_json(state: &str) -> serde_json::Value {
+        json!({
+            "id": "gw_01",
+            "name": "public-edge",
+            "version": 1,
+            "state": state,
+            "public_address": "gw-01.ingress.example.test",
+            "allocation_id": "alloc_01",
+            "target_endpoint": {
+                "id": "inst_home",
+                "name": "home",
+                "version": 2,
+                "endpoint_identity": KEY_A,
+            },
+            "published_services": [],
+            "created_at": "2026-12-28T10:00:00Z",
+        })
+    }
+
+    #[test]
+    fn validates_gateway_id() {
+        for valid in [
+            "gw_01",
+            "gw-abc-123",
+            "0195f1e2-3a4b-7c8d-9e0f-123456789abc",
+            "gateway.v1",
+        ] {
+            assert_eq!(validate_gateway_id(valid).unwrap(), valid);
+        }
+
+        for invalid in ["", ".", "..", "../other", "a/b", "a..b", "gw?x=1", "gw id"] {
+            assert_eq!(
+                validate_gateway_id(invalid).unwrap_err(),
+                GatewayApiError::InvalidGatewayId
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_create_and_rename_requests_with_explicit_endpoint_and_version() {
+        let key_a: EndpointIdentity = KEY_A.parse().unwrap();
+        let spec = GatewayCreateSpec {
+            endpoint_id: "inst_home",
+            endpoint_expected_version: 2,
+            endpoint_expected_identity: &key_a,
+            name: Some("public-edge"),
+        };
+        let create_bytes = encode_create_gateway_request_body("req_01", &spec).unwrap();
+        let create_json: serde_json::Value =
+            serde_json::from_slice(create_bytes.as_slice()).unwrap();
+        assert_eq!(create_json["request_id"], "req_01");
+        assert_eq!(create_json["endpoint_id"], "inst_home");
+        assert_eq!(create_json["endpoint_expected_version"], 2);
+        assert_eq!(create_json["endpoint_expected_identity"], KEY_A);
+        assert_eq!(create_json["name"], "public-edge");
+
+        let rename_bytes = encode_rename_gateway_request_body("edge-renamed", 3).unwrap();
+        let rename_json: serde_json::Value =
+            serde_json::from_slice(rename_bytes.as_slice()).unwrap();
+        assert_eq!(rename_json["name"], "edge-renamed");
+        assert_eq!(rename_json["expected_version"], 3);
+
+        assert_eq!(
+            encode_rename_gateway_request_body("edge-renamed", 0).unwrap_err(),
+            GatewayApiError::InvalidExpectedVersion
+        );
+    }
+
+    #[test]
+    fn parses_all_gateway_states_and_rejects_reflected_secrets() {
+        let token = AccessToken::new("rw_tok_gateway_secret_check".to_owned()).unwrap();
+        let body = serde_json::to_vec(&json!({
+            "gateways": [
+                sample_gateway_json("provisioning"),
+                sample_gateway_json("provisioning_failed"),
+                sample_gateway_json("active"),
+                sample_gateway_json("suspended"),
+            ]
+        }))
+        .unwrap();
+        let gateways = parse_gateways_list_response_checked(&body, Some(&token)).unwrap();
+        assert_eq!(gateways.len(), 4);
+        assert_eq!(gateways[0].state, GatewayState::Provisioning);
+        assert_eq!(gateways[1].state, GatewayState::ProvisioningFailed);
+        assert_eq!(gateways[2].state, GatewayState::Active);
+        assert_eq!(gateways[3].state, GatewayState::Suspended);
+        assert_eq!(gateways[2].target_endpoint.id, "inst_home");
+        assert_eq!(
+            gateways[2].target_endpoint.endpoint_identity.to_string(),
+            KEY_A
+        );
+        assert_eq!(
+            gateways[2].public_address.as_deref(),
+            Some("gw-01.ingress.example.test")
+        );
+
+        let mut reflected = sample_gateway_json("active");
+        reflected["public_address"] = json!("gw-rw_tok_gateway_secret_check.example.test");
+        let reflected_body = serde_json::to_vec(&json!({ "gateways": [reflected] })).unwrap();
+        assert_eq!(
+            parse_gateways_list_response_checked(&reflected_body, Some(&token)).unwrap_err(),
+            GatewayApiError::ReflectedSecret
+        );
+    }
+
+    #[test]
+    fn create_parser_enforces_selected_endpoint_request_id_and_no_published_services() {
+        let token = AccessToken::new("rw_tok_gateway_create".to_owned()).unwrap();
+        let key_a: EndpointIdentity = KEY_A.parse().unwrap();
+        let spec = GatewayCreateSpec {
+            endpoint_id: "inst_home",
+            endpoint_expected_version: 2,
+            endpoint_expected_identity: &key_a,
+            name: Some("public-edge"),
+        };
+
+        // Reused allocation on retry.
+        let reused_body = serde_json::to_vec(&json!({
+            "request_id": "req_01",
+            "outcome": "reused",
+            "gateway": sample_gateway_json("active"),
+        }))
+        .unwrap();
+        let res =
+            parse_create_gateway_response_checked(&reused_body, "req_01", &spec, Some(&token))
+                .unwrap();
+        assert_eq!(res.outcome, GatewayCreateOutcome::Reused);
+        assert!(res.gateway.published_services.is_empty());
+
+        // Creating a target must publish no Service.
+        let mut with_svc = sample_gateway_json("active");
+        with_svc["published_services"] = json!(["web"]);
+        let with_svc_bytes = serde_json::to_vec(&json!({ "gateway": with_svc })).unwrap();
+        assert_eq!(
+            parse_create_gateway_response_checked(&with_svc_bytes, "req_01", &spec, Some(&token))
+                .unwrap_err(),
+            GatewayApiError::InvalidGatewayResponse("creating a Gateway must publish no Service")
+        );
+
+        // Mismatched target Endpoint identity is rejected.
+        let mut wrong_ep = sample_gateway_json("active");
+        wrong_ep["target_endpoint"]["endpoint_identity"] = json!(KEY_B);
+        let wrong_ep_bytes = serde_json::to_vec(&json!({ "gateway": wrong_ep })).unwrap();
+        assert_eq!(
+            parse_create_gateway_response_checked(&wrong_ep_bytes, "req_01", &spec, Some(&token))
+                .unwrap_err(),
+            GatewayApiError::InvalidGatewayResponse(
+                "returned Gateway target Endpoint does not match explicitly selected Endpoint"
+            )
+        );
+
+        // Mismatched echoed request_id is rejected.
+        let wrong_req = serde_json::to_vec(&json!({
+            "request_id": "req_other",
+            "gateway": sample_gateway_json("active"),
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_create_gateway_response_checked(&wrong_req, "req_01", &spec, Some(&token))
+                .unwrap_err(),
+            GatewayApiError::InvalidGatewayResponse(
+                "returned request ID does not match original request identity"
+            )
+        );
+
+        // Single gateway lookup enforces expected ID.
+        let single_bytes = serde_json::to_vec(&sample_gateway_json("active")).unwrap();
+        assert_eq!(
+            parse_gateway_response_checked(&single_bytes, Some("gw_other"), Some(&token))
+                .unwrap_err(),
+            GatewayApiError::InvalidGatewayResponse(
+                "returned Gateway ID does not match requested ID"
+            )
+        );
+    }
+
+    #[test]
+    fn classifies_gateway_errors_without_echoing_raw_server_text() {
+        assert_eq!(
+            classify_gateway_error(
+                StatusCode::FORBIDDEN,
+                br#"{"error":"expired_proof","detail":"raw secret"}"#
+            ),
+            GatewayApiError::RecentVerificationRequired
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::FORBIDDEN, br#"{"error":"forbidden"}"#),
+            GatewayApiError::AccessDenied
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::UNAUTHORIZED, br#"{"error":"revoked"}"#),
+            GatewayApiError::Unauthorized {
+                status: StatusCode::UNAUTHORIZED
+            }
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::NOT_FOUND, br#"{"error":"not_found"}"#),
+            GatewayApiError::NotFound
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::CONFLICT, br#"{"error":"idempotency_conflict"}"#),
+            GatewayApiError::RequestIdConflict
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::PRECONDITION_FAILED, br#"{}"#),
+            GatewayApiError::VersionConflict
+        );
+        assert_eq!(
+            classify_gateway_error(StatusCode::CONFLICT, br#"{"error":"endpoint_retired"}"#),
+            GatewayApiError::EndpointRetired
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_uncertain_gateway_create_and_preserves_request_id_on_exhaustion() {
+        let attempts = AtomicUsize::new(0);
+        let dispatched = AtomicBool::new(false);
+        let options = DevicePollOptions {
+            second_unit: Duration::from_millis(1),
+        };
+
+        // Recovers on 3rd attempt after two 503 replies.
+        let recovered = retry_gateway_mutation_with(
+            "req_recover",
+            4,
+            options,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                dispatched.store(true, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(ManagementClientError::UnexpectedStatus {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                        })
+                    } else {
+                        Ok("ok")
+                    }
+                }
+            },
+            || dispatched.load(Ordering::SeqCst),
+            |_| async {},
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, "ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Exhausting retries preserves UncertainReply with the exact request_id.
+        let err = retry_gateway_mutation_with(
+            "req_exhausted",
+            2,
+            options,
+            || async { Err::<(), _>(ManagementClientError::Timeout) },
+            || true,
+            |_| async {},
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ManagementClientError::GatewayApi(GatewayApiError::UncertainReply { ref request_id })
+                if request_id == "req_exhausted"
+        ));
+    }
+}

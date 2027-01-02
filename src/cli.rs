@@ -104,6 +104,10 @@ Examples:
   runewarp cloud endpoint show <ID> --json
   runewarp cloud endpoint rename <ID> <NAME> --expected-version <VERSION>
   runewarp cloud endpoint retire <ID>
+  runewarp cloud gateway list
+  runewarp cloud gateway create --endpoint <ENDPOINT_ID> --name <NAME>
+  runewarp cloud gateway show <GATEWAY_ID> --json
+  runewarp cloud gateway rename <GATEWAY_ID> <NAME> --expected-version <VERSION>
   runewarp cloud grant list
   runewarp cloud grant create --caller <CALLER_ID> --host <HOST_ID>
   runewarp cloud grant revoke <GRANT_ID>
@@ -113,6 +117,19 @@ Examples:
   runewarp cloud logout --all
 
 --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
+
+const GATEWAY_EXAMPLES: &str = "\
+Examples:
+  runewarp cloud gateway list
+  runewarp cloud gateway list --json
+  runewarp cloud gateway create --endpoint <ENDPOINT_ID> --name public-edge
+  runewarp cloud gateway create --endpoint <ENDPOINT_ID> --request-id <REQUEST_ID>
+  runewarp cloud gateway show <GATEWAY_ID>
+  runewarp cloud gateway show <GATEWAY_ID> --json
+  runewarp cloud gateway rename <GATEWAY_ID> <NAME> --expected-version <VERSION>
+
+Creating a Gateway selects an enrolled Endpoint explicitly (never inferred from the local machine)
+and publishes no Service. --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -352,6 +369,8 @@ pub enum CloudSubcommand {
     Account(CloudAccountArgs),
     /// Inspect, rename, and retire enrolled Endpoints.
     Endpoint(CloudEndpointArgs),
+    /// Create, inspect, and rename persistent public ingress Gateways.
+    Gateway(CloudGatewayArgs),
     /// Inspect, create, and revoke directional Caller grants between enrolled Endpoints.
     Grant(CloudGrantArgs),
     /// Inspect and revoke management sessions.
@@ -483,6 +502,80 @@ pub struct CloudEndpointRetireArgs {
     pub expected_version: Option<u64>,
     /// Emit the retired Endpoint as a single secret-free JSON value on stdout (prompts go to
     /// stderr).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Create, inspect, and rename persistent public ingress Gateways",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = GATEWAY_EXAMPLES
+)]
+pub struct CloudGatewayArgs {
+    #[command(subcommand)]
+    pub command: CloudGatewaySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudGatewaySubcommand {
+    /// Create a persistent public ingress Gateway targeting an explicitly selected enrolled Endpoint.
+    Create(CloudGatewayCreateArgs),
+    /// List persistent public ingress Gateways for the signed-in account.
+    List(CloudJsonArgs),
+    /// Show details, state, stable address, and target Endpoint identity for one Gateway.
+    Show(CloudGatewayShowArgs),
+    /// Rename a Gateway by immutable ID with an expected version while preserving its stable address.
+    Rename(CloudGatewayRenameArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayCreateArgs {
+    /// Immutable enrolled Endpoint ID that will receive traffic (never inferred from this machine).
+    #[arg(long, value_name = "ID")]
+    pub endpoint: String,
+    /// Optional display name for the Gateway.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Optional expected current version of the selected Endpoint for optimistic concurrency.
+    #[arg(long = "endpoint-version", value_name = "VERSION")]
+    pub endpoint_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to reuse an existing allocation on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the created or reused Gateway as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayShowArgs {
+    /// Immutable Gateway ID.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Emit a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayRenameArgs {
+    /// Immutable Gateway ID.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// New display name for the Gateway.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Expected current version of the Gateway for optimistic concurrency.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: u64,
+    /// Emit the updated Gateway as a single secret-free JSON value on stdout.
     #[arg(long)]
     pub json: bool,
 }

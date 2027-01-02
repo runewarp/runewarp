@@ -2881,3 +2881,291 @@ allow-peers = ["*"]
     refused_visit(&relay, "app.example.test").await;
     refused_visit(&relay, "api.example.test").await;
 }
+
+fn generate_san_cert_pem(sans: &[&str]) -> (String, String, Vec<u8>) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params =
+        rcgen::CertificateParams::new(sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+            .unwrap();
+    params.is_ca = rcgen::IsCa::NoCa;
+    let cert = params.self_signed(&key).unwrap();
+    let der = cert.der().to_vec();
+    (cert.pem(), key.serialize_pem(), der)
+}
+
+async fn terminated_visit(
+    relay: &TestRelay,
+    sni: &str,
+    expected_cert_der: &[u8],
+    backend: &TcpListener,
+) -> (
+    tokio_rustls::client::TlsStream<TcpStream>,
+    TcpStream,
+    Vec<u8>,
+) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            expected_cert_der.to_vec(),
+        ))
+        .unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = TcpStream::connect(relay.visitor).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from(sni.to_owned()).unwrap();
+    let (tls_res, backend_res) = tokio::join!(
+        timeout(STEP, connector.connect(server_name, tcp)),
+        timeout(STEP, backend.accept()),
+    );
+    let mut visitor = tls_res.expect("TLS handshake timed out").unwrap();
+    let (mut backend_stream, _) = backend_res.expect("backend accept timed out").unwrap();
+    let peer_der = visitor
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .expect("server must present a certificate")
+        .as_ref()
+        .to_vec();
+    assert_eq!(peer_der.as_slice(), expected_cert_der);
+    visitor.write_all(b"hi").await.unwrap();
+    let mut buf = [0u8; 2];
+    timeout(STEP, backend_stream.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"hi");
+    (visitor, backend_stream, peer_der)
+}
+
+#[tokio::test]
+async fn managed_assigned_sni_terminates_with_supplied_certificates_and_preserves_last_valid() {
+    let home = generate_endpoint_identity().unwrap();
+    let relay = start_relay_with_names(
+        &[(&home.endpoint_identity, &[&home.endpoint_identity])],
+        &[
+            "*.example.test",
+            "*.preview.example.test",
+            "*.bad.example.test",
+        ],
+    )
+    .await;
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wild = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let badwild = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pass = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+    let (web_v1_cert, web_v1_key, web_v1_der) = generate_san_cert_pem(&["app.example.test"]);
+    let (wild_cert, wild_key, wild_der) = generate_san_cert_pem(&["*.preview.example.test"]);
+    let (badwild_cert, badwild_key, _) = generate_san_cert_pem(&["one.bad.example.test"]);
+    let (pass_cert, pass_key, pass_der) = generate_san_cert_pem(&["pass.example.test"]);
+
+    let material = generate_control_mtls_material("supplied-tls");
+    let input = json!({"relays":[address(&relay)],"routing":{"policy":"assignment_only","assignments":[
+        {"hostname":"app.example.test","service":"web","certificate_source":"supplied"},
+        {"hostname":"missing-san.example.test","service":"web","certificate_source":"supplied"},
+        {"hostname":"*.preview.example.test","service":"wild","certificate_source":"supplied"},
+        {"hostname":"*.bad.example.test","service":"badwild","certificate_source":"supplied"},
+        {"hostname":"pass.example.test","service":"pass","certificate_source":"supplied"},
+        {"hostname":"acme.example.test","service":"web","certificate_source":"acme"},
+        {"hostname":"prov.example.test","service":"web","certificate_source":"provider","provider_wildcard":"*.example.test"}
+    ]}});
+    let control = FakeControl::start(&material, &[(&home.private_key_pem, input.clone())]).await;
+    let config = format!(
+        r#"control = "localhost:{}"
+ca-file = "relay-ca.pem"
+identity-key = "identity.key"
+[[service]]
+name = "web"
+managed-hostnames = true
+backend = "tcp://{}"
+visitor-tls = "terminate"
+cert-file = "web.crt"
+key-file = "web.key"
+[[service]]
+name = "wild"
+managed-hostnames = true
+backend = "tcp://{}"
+visitor-tls = "terminate"
+cert-file = "wild.crt"
+key-file = "wild.key"
+[[service]]
+name = "badwild"
+managed-hostnames = true
+backend = "tcp://{}"
+visitor-tls = "terminate"
+cert-file = "badwild.crt"
+key-file = "badwild.key"
+[[service]]
+name = "pass"
+managed-hostnames = true
+backend = "tcp://{}"
+"#,
+        control.port,
+        web.local_addr().unwrap(),
+        wild.local_addr().unwrap(),
+        badwild.local_addr().unwrap(),
+        pass.local_addr().unwrap()
+    );
+    let site = Site::trusting(
+        &home,
+        &format!("{}{}", relay.certificate_pem, material.ca_cert_pem),
+        &config,
+    );
+    std::fs::write(site.directory.path().join("web.crt"), &web_v1_cert).unwrap();
+    std::fs::write(site.directory.path().join("web.key"), &web_v1_key).unwrap();
+    std::fs::write(site.directory.path().join("wild.crt"), &wild_cert).unwrap();
+    std::fs::write(site.directory.path().join("wild.key"), &wild_key).unwrap();
+    std::fs::write(site.directory.path().join("badwild.crt"), &badwild_cert).unwrap();
+    std::fs::write(site.directory.path().join("badwild.key"), &badwild_key).unwrap();
+
+    let run = site.run_until("status=converged").await;
+
+    // Exact Terminate assignment serves supplied web.crt v1 and delivers plaintext to web backend.
+    let (web_v, web_b, _) = terminated_visit(&relay, "app.example.test", &web_v1_der, &web).await;
+    let mut active_exact = (web_v, web_b);
+
+    // Wildcard Terminate assignment serves supplied wild.crt for distinct one-label children.
+    let (wild_v, wild_b, _) =
+        terminated_visit(&relay, "one.preview.example.test", &wild_der, &wild).await;
+    let mut active_wild = (wild_v, wild_b);
+    let _ = terminated_visit(&relay, "two.preview.example.test", &wild_der, &wild).await;
+
+    // Passthrough assignment leaves TLS to the Local backend.
+    let pass_server_config = {
+        let cert_der = rustls::pki_types::CertificateDer::from(pass_der.clone());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                rustls::pki_types::pem::PemObject::from_pem_slice(pass_key.as_bytes())
+                    .map(|k: rustls::pki_types::PrivateKeyDer<'_>| k.secret_der().to_vec())
+                    .unwrap(),
+            ));
+        Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        )
+    };
+    let pass_acceptor = tokio_rustls::TlsAcceptor::from(pass_server_config);
+    let pass_backend_task = tokio::spawn(async move {
+        let (tcp, _) = timeout(STEP, pass.accept()).await.unwrap().unwrap();
+        let mut tls = timeout(STEP, pass_acceptor.accept(tcp))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0u8; 4];
+        timeout(STEP, tls.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"pass");
+    });
+    let mut pass_roots = rustls::RootCertStore::empty();
+    pass_roots
+        .add(rustls::pki_types::CertificateDer::from(pass_der.clone()))
+        .unwrap();
+    let pass_connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(pass_roots)
+            .with_no_client_auth(),
+    ));
+    let pass_tcp = TcpStream::connect(relay.visitor).await.unwrap();
+    let mut pass_tls = timeout(
+        STEP,
+        pass_connector.connect(
+            rustls::pki_types::ServerName::try_from("pass.example.test".to_owned()).unwrap(),
+            pass_tcp,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = pass_cert;
+    pass_tls.write_all(b"pass").await.unwrap();
+    pass_backend_task.await.unwrap();
+
+    // SAN mismatches, non-identical wildcard SAN, ACME and provider are rejected without
+    // substituting another certificate source or contacting the backend.
+    for refused in [
+        "missing-san.example.test",
+        "one.bad.example.test",
+        "acme.example.test",
+        "prov.example.test",
+        "preview.example.test",
+        "a.b.preview.example.test",
+    ] {
+        refused_visit(&relay, refused).await;
+    }
+    assert!(
+        timeout(Duration::from_millis(50), badwild.accept())
+            .await
+            .is_err(),
+        "badwild backend must not be contacted"
+    );
+
+    // Mismatched key replacement on SIGHUP is rejected and preserves web.crt v1.
+    std::fs::write(site.directory.path().join("web.key"), &wild_key).unwrap();
+    assert!(
+        run.reload(&site, &config, 0)
+            .await
+            .contains("outcome=rejected")
+    );
+    still_open(&mut active_exact).await;
+    still_open(&mut active_wild).await;
+    let _ = terminated_visit(&relay, "app.example.test", &web_v1_der, &web).await;
+    let _ = terminated_visit(&relay, "three.preview.example.test", &wild_der, &wild).await;
+
+    // SAN-mismatched valid keypair replacement on SIGHUP is rejected and preserves web.crt v1.
+    let (wrong_cert, wrong_key, _) = generate_san_cert_pem(&["wrong.example.test"]);
+    std::fs::write(site.directory.path().join("web.crt"), &wrong_cert).unwrap();
+    std::fs::write(site.directory.path().join("web.key"), &wrong_key).unwrap();
+    assert!(
+        run.reload(&site, &config, 1)
+            .await
+            .contains("outcome=rejected")
+    );
+    still_open(&mut active_exact).await;
+    still_open(&mut active_wild).await;
+    let _ = terminated_visit(&relay, "app.example.test", &web_v1_der, &web).await;
+    let _ = terminated_visit(&relay, "four.preview.example.test", &wild_der, &wild).await;
+
+    // Valid certificate rotation swaps in web.crt v2 for new handshakes while keeping active ones.
+    let (web_v2_cert, web_v2_key, web_v2_der) = generate_san_cert_pem(&["app.example.test"]);
+    assert_ne!(web_v1_der, web_v2_der);
+    std::fs::write(site.directory.path().join("web.crt"), &web_v2_cert).unwrap();
+    std::fs::write(site.directory.path().join("web.key"), &web_v2_key).unwrap();
+    assert!(
+        run.reload(&site, &config, 2)
+            .await
+            .contains("outcome=applied")
+    );
+    still_open(&mut active_exact).await;
+    still_open(&mut active_wild).await;
+    let _ = terminated_visit(&relay, "app.example.test", &web_v2_der, &web).await;
+
+    // Withdrawing app.example.test closes the active terminated stream without disturbing wild.
+    let mut withdrawn = input.clone();
+    withdrawn["routing"]["assignments"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|row| row["hostname"] != "app.example.test");
+    control.update_input(&home.endpoint_identity, "withdraw-app", withdrawn);
+    await_revision(&control, "withdraw-app").await;
+    let (_, mut active_exact_backend) = active_exact;
+    let err = timeout(STEP, active_exact_backend.read_u8())
+        .await
+        .expect("terminated backend stream must close on withdrawal")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "{err}"
+    );
+    refused_visit(&relay, "app.example.test").await;
+    still_open(&mut active_wild).await;
+}

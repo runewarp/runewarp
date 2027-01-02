@@ -14,9 +14,13 @@ use tracing::Instrument as _;
 #[cfg(test)]
 use super::ServicesSnapshot;
 use super::service::VisitorRoute;
+#[cfg(test)]
+use crate::ServiceConfig;
 use crate::acme::ACME_TLS_ALPN;
 use crate::client_hello::ParsedClientHello;
-use crate::endpoint::{EndpointStreamLimits, LiveServices, TerminationTlsConfigs};
+#[cfg(test)]
+use crate::endpoint::TerminationTlsConfigs;
+use crate::endpoint::{EndpointStreamLimits, LiveServices};
 use crate::metrics::{
     BackendDirection, CountedIo, EndpointMetrics, EndpointVisitor, EndpointVisitorRejectReason,
 };
@@ -26,7 +30,7 @@ use crate::runtime_log::{AcmeEvent, AcmeRole, EndpointRouteOutcome};
 use crate::tls_alert::{UNRECOGNIZED_NAME_ALERT_LIMIT, send_unrecognized_name_alert};
 use crate::trace_export::TracedStage;
 use crate::tunnel_framing::read_tunnel_stream;
-use crate::{PublicHostname, ServiceConfig, proxy::proxy_tcp_over_tunnel};
+use crate::{PublicHostname, proxy::proxy_tcp_over_tunnel};
 
 /// Start the `endpoint.visitor` span. It ends when the backend TCP connection is established or
 /// the stream is rejected, not at stream close.
@@ -177,13 +181,22 @@ impl TunnelConnectionStreamHandler {
         };
 
         let (backend, proxy, mut withdrawn) = match route {
-            VisitorRoute::Terminate(service, tls) => {
+            VisitorRoute::Terminate {
+                backend,
+                proxy,
+                tls_config,
+                acme_challenge,
+                withdrawn,
+            } => {
                 return self
                     .handle_terminate(
                         stream,
                         parsed_client_hello,
-                        service,
-                        tls,
+                        backend,
+                        proxy,
+                        tls_config,
+                        acme_challenge,
+                        withdrawn,
                         addresses,
                         visitor,
                         trace,
@@ -270,16 +283,18 @@ impl TunnelConnectionStreamHandler {
         &'a self,
         stream: EndpointTunnelStream,
         parsed_client_hello: ParsedClientHello,
-        service: &'a ServiceConfig,
-        tls: &'a TerminationTlsConfigs,
+        backend: std::borrow::Cow<'a, str>,
+        proxy: bool,
+        tls_config: Option<Arc<rustls::ServerConfig>>,
+        acme_challenge: Option<Arc<rustls::ServerConfig>>,
+        mut withdrawn: Option<tokio::sync::watch::Receiver<()>>,
         addresses: crate::VisitorTcpAddresses,
         visitor: EndpointVisitor,
         trace: TracedStage,
     ) -> io::Result<Option<AfterEndpointVisitorSpan<'a>>> {
         let public_hostname = parsed_client_hello.public_hostname().clone();
         if parsed_client_hello.offers_alpn_protocol(ACME_TLS_ALPN)
-            && let Some(challenge_tls_config) =
-                tls.acme_challenge_server_config(public_hostname.as_str())
+            && let Some(challenge_tls_config) = acme_challenge
         {
             trace.finish("acme_challenge");
             return Ok(Some(AfterEndpointVisitorSpan::AcmeChallenge {
@@ -291,7 +306,7 @@ impl TunnelConnectionStreamHandler {
             }));
         }
 
-        let Some(tls_config) = tls.default_server_config(public_hostname.as_str()) else {
+        let Some(tls_config) = tls_config else {
             runtime_log::endpoint_route(
                 public_hostname.as_str(),
                 EndpointRouteOutcome::MissingTlsConfig,
@@ -304,17 +319,20 @@ impl TunnelConnectionStreamHandler {
             )));
         };
 
-        let acceptor = TlsAcceptor::from(tls_config.clone());
+        let acceptor = TlsAcceptor::from(tls_config);
         // Replay the buffered ClientHello bytes back into the stream so TlsAcceptor can
         // complete the handshake from the beginning of the TLS record stream.
         let tunnel_stream =
             ReplayedTunnelStream::new(stream, parsed_client_hello.into_buffered_bytes());
-        let tls_stream = match tokio::time::timeout(
-            self.stream_limits.terminate_handshake_timeout,
-            acceptor.accept(tunnel_stream),
-        )
-        .await
-        {
+        let handshake = tokio::select! {
+            biased;
+            _ = withdrawal(&mut withdrawn) => return Ok(None),
+            result = tokio::time::timeout(
+                self.stream_limits.terminate_handshake_timeout,
+                acceptor.accept(tunnel_stream),
+            ) => result,
+        };
+        let tls_stream = match handshake {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
                 visitor.reject(EndpointVisitorRejectReason::TlsTerminationFailed);
@@ -336,13 +354,18 @@ impl TunnelConnectionStreamHandler {
             }
         };
 
-        let backend_stream = match self.connect_backend(service.backend_address.as_str()).await {
+        let connected = tokio::select! {
+            biased;
+            _ = withdrawal(&mut withdrawn) => return Ok(None),
+            result = self.connect_backend(&backend) => result,
+        };
+        let backend_stream = match connected {
             Ok(stream) => stream,
             Err(error) => {
                 runtime_log::endpoint_route(
                     public_hostname.as_str(),
                     EndpointRouteOutcome::BackendConnectFailed {
-                        backend_address: service.backend_address.as_str(),
+                        backend_address: &backend,
                     },
                 );
                 trace.fail("rejected");
@@ -355,7 +378,9 @@ impl TunnelConnectionStreamHandler {
                 tls_stream,
                 backend_stream,
                 public_hostname,
-                service,
+                backend,
+                proxy,
+                withdrawn,
                 addresses,
                 _visitor: visitor,
             },
@@ -435,7 +460,7 @@ enum AfterEndpointVisitorSpan<'a> {
         stream: EndpointTunnelStream,
         public_hostname: PublicHostname,
         buffered_bytes: Vec<u8>,
-        challenge_tls_config: &'a Arc<rustls::ServerConfig>,
+        challenge_tls_config: Arc<rustls::ServerConfig>,
         _visitor: EndpointVisitor,
     },
     /// No Service matches. The stream is owed only the alert the Relay sends for a name no
@@ -479,7 +504,14 @@ impl AfterEndpointVisitorSpan<'_> {
                 );
                 result
             }
-            Self::Terminated(terminated) => terminated.proxy(handler, connection_closed).await,
+            Self::Terminated(mut terminated) => {
+                let mut withdrawn = terminated.withdrawn.take();
+                tokio::select! {
+                    biased;
+                    _ = withdrawal(&mut withdrawn) => Ok(()),
+                    result = terminated.proxy(handler, connection_closed) => result,
+                }
+            }
             Self::AcmeChallenge {
                 stream,
                 public_hostname,
@@ -492,7 +524,7 @@ impl AfterEndpointVisitorSpan<'_> {
                         stream,
                         public_hostname.as_str(),
                         buffered_bytes,
-                        challenge_tls_config,
+                        &challenge_tls_config,
                     )
                     .await
             }
@@ -587,7 +619,9 @@ struct Terminated<'a> {
     tls_stream: TlsStream<ReplayedTunnelStream>,
     backend_stream: TcpStream,
     public_hostname: PublicHostname,
-    service: &'a ServiceConfig,
+    backend: std::borrow::Cow<'a, str>,
+    proxy: bool,
+    withdrawn: Option<tokio::sync::watch::Receiver<()>>,
     addresses: crate::VisitorTcpAddresses,
     _visitor: EndpointVisitor,
 }
@@ -602,7 +636,9 @@ impl Terminated<'_> {
             mut tls_stream,
             backend_stream,
             public_hostname,
-            service,
+            backend,
+            proxy,
+            withdrawn: _,
             addresses,
             _visitor,
         } = self;
@@ -613,11 +649,11 @@ impl Terminated<'_> {
         runtime_log::endpoint_route(
             public_hostname.as_str(),
             EndpointRouteOutcome::Terminated {
-                backend_address: service.backend_address.as_str(),
+                backend_address: &backend,
             },
         );
 
-        if service.proxy_protocol.is_some() {
+        if proxy {
             write_backend_with_timeout(
                 &mut backend_stream,
                 &addresses.encode_proxy_v2(),

@@ -72,7 +72,8 @@ pub use crate::config::endpoint::{
 };
 pub(crate) use service::{
     LiveServices, MISSING_SERVICE_CERTIFICATE_MESSAGE, MISSING_SERVICE_CERTIFICATE_REASON,
-    ServicesSnapshot, WILDCARD_ACME_MESSAGE, WILDCARD_ACME_REASON, load_service_certificate,
+    ServicesSnapshot, WILDCARD_ACME_MESSAGE, WILDCARD_ACME_REASON,
+    load_managed_service_certificate, load_service_certificate, managed_service_runtimes,
     validate_services,
 };
 

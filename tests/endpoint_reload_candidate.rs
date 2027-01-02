@@ -816,7 +816,15 @@ fn managed_hostnames_validate_at_startup_and_reload_without_disclosing_private_v
     let deployment = Deployment::start(&format!("{root}{opt}"), EndpointRuntimeArgs::default());
     let path = deployment.path("config.toml");
     let loaded = runewarp::load_endpoint_config(&path).unwrap();
-    assert_eq!(loaded.managed_services["private-app"], "private.test:8443");
+    assert_eq!(
+        loaded.managed_services["private-app"].backend_address,
+        "private.test:8443"
+    );
+    assert_eq!(
+        loaded.managed_services["private-app"].tls_mode,
+        runewarp::EndpointTlsMode::Passthrough
+    );
+    assert!(loaded.managed_services["private-app"].certificate.is_none());
     assert!(loaded.services.is_empty());
     for (invalid, reason) in [
         (config_toml("", opt), "Managed mode"),
@@ -830,7 +838,20 @@ fn managed_hostnames_validate_at_startup_and_reload_without_disclosing_private_v
         ),
         (
             format!("{root}{opt}visitor-tls = \"terminate\""),
-            "visitor-tls",
+            "cert-file",
+        ),
+        (format!("{root}{opt}visitor-tls = \"bogus\""), "visitor-tls"),
+        (
+            format!("{root}{opt}cert-file = \"app.crt\"\nkey-file = \"app.key\"\n"),
+            "visitor-tls = \"terminate\"",
+        ),
+        (
+            format!("{root}{opt}visitor-tls = \"terminate\"\ncert-file = \"app.crt\"\n"),
+            "must both be set",
+        ),
+        (
+            format!("{root}{opt}visitor-tls = \"terminate\"\nkey-file = \"app.key\"\n"),
+            "must both be set",
         ),
         (
             format!("{root}{opt}visitor-tcp-proxy-protocol = \"v2\""),
@@ -850,6 +871,41 @@ fn managed_hostnames_validate_at_startup_and_reload_without_disclosing_private_v
 }
 
 #[test]
+fn managed_hostnames_accept_supplied_termination_files_and_reject_mismatched_key() {
+    let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
+    let passthrough = "[[service]]\nname = \"web\"\nmanaged-hostnames = true\nbackend = \"tcp://127.0.0.1:8080\"\n";
+    let deployment = Deployment::start(
+        &format!("{root}{passthrough}"),
+        EndpointRuntimeArgs::default(),
+    );
+    write_certificate(&deployment.directory, "web", "app.example.test");
+    write_certificate(&deployment.directory, "other", "other.example.test");
+    let terminate = format!(
+        "{root}{passthrough}visitor-tls = \"terminate\"\ncert-file = \"web.crt\"\nkey-file = \"web.key\"\n"
+    );
+    let candidate = deployment.reload(&terminate).unwrap();
+    let service = &candidate.config.managed_services["web"];
+    assert_eq!(service.backend_address, "127.0.0.1:8080");
+    assert_eq!(service.tls_mode, runewarp::EndpointTlsMode::Terminate);
+    assert!(service.certificate.is_some());
+    assert!(runewarp::load_endpoint_config(&deployment.path("config.toml")).is_ok());
+
+    let mismatched = format!(
+        "{root}{passthrough}visitor-tls = \"terminate\"\ncert-file = \"web.crt\"\nkey-file = \"other.key\"\n"
+    );
+    let err = deployment.reload(&mismatched).unwrap_err().to_string();
+    assert!(err.contains("does not match"), "{err}");
+    assert!(runewarp::load_endpoint_config(&deployment.path("config.toml")).is_err());
+
+    let missing = format!(
+        "{root}{passthrough}visitor-tls = \"terminate\"\ncert-file = \"missing.crt\"\nkey-file = \"web.key\"\n"
+    );
+    let err = deployment.reload(&missing).unwrap_err().to_string();
+    assert!(err.contains("not found"), "{err}");
+    assert!(runewarp::load_endpoint_config(&deployment.path("config.toml")).is_err());
+}
+
+#[test]
 fn managed_hostname_overrides_stay_frozen_on_reload() {
     let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
     let item = "tcp://private.test:443,name=web,managed-hostnames=true";
@@ -864,6 +920,9 @@ fn managed_hostname_overrides_stay_frozen_on_reload() {
             .reload(&format!("{root}[[service]]\nmanaged-hostnames = 1"))
             .unwrap();
         assert!(candidate.config.services.is_empty());
-        assert_eq!(candidate.config.managed_services["web"], "private.test:443");
+        assert_eq!(
+            candidate.config.managed_services["web"].backend_address,
+            "private.test:443"
+        );
     }
 }

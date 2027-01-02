@@ -197,8 +197,8 @@ pub struct EndpointConfig {
     pub trace_export: Option<crate::TraceExportConfig>,
     pub relay_trust: crate::trust::RelayTrust,
     pub identity_key: PathBuf,
-    /// Service names and TCP backends eligible for assignment, separate from active routes.
-    pub managed_services: std::collections::BTreeMap<String, String>,
+    /// Services opted into Managed hostname assignment, separate from local Visitor routes.
+    pub managed_services: std::collections::BTreeMap<String, ManagedServiceConfig>,
     pub services: Vec<ServiceConfig>,
     /// What this Endpoint offers peers and reaches on them.
     pub peers: peers::EndpointPeers,
@@ -230,6 +230,13 @@ pub struct ServiceCertificateFiles {
 }
 
 pub(crate) const MAX_ENDPOINT_SERVICES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedServiceConfig {
+    pub backend_address: String,
+    pub tls_mode: EndpointTlsMode,
+    pub certificate: Option<ServiceCertificateFiles>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceConfig {
@@ -1031,6 +1038,7 @@ pub(crate) fn validate_prepared_endpoint_config(
             prepared,
             services,
             managed,
+            check_service_tls_material,
             &mut managed_services,
             error_detail,
             &mut messages,

@@ -521,7 +521,8 @@ pub(super) fn validate(
     prepared: PreparedPeers,
     services: Vec<PreparedEndpointServiceConfig>,
     managed: bool,
-    managed_services: &mut BTreeMap<String, String>,
+    check_service_tls_material: bool,
+    managed_services: &mut BTreeMap<String, super::ManagedServiceConfig>,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Vec<PreparedEndpointServiceConfig>, EndpointPeers) {
@@ -578,6 +579,7 @@ pub(super) fn validate(
             service,
             &known,
             managed,
+            check_service_tls_material,
             managed_services,
             error_detail,
             messages,
@@ -664,7 +666,8 @@ fn validate_service(
     service: PreparedEndpointServiceConfig,
     known: &HashSet<String>,
     managed: bool,
-    managed_services: &mut BTreeMap<String, String>,
+    check_service_tls_material: bool,
+    managed_services: &mut BTreeMap<String, super::ManagedServiceConfig>,
     error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Option<PreparedEndpointServiceConfig>, Option<ServiceConfig>) {
@@ -686,7 +689,7 @@ fn validate_service(
             fields.field(proxy_key)
         ));
     }
-    if !for_visitors {
+    if !for_visitors && !service.managed_hostnames {
         for (key, set) in [
             ("visitor-tls", service.visitor_tls.is_some()),
             ("cert-file", service.cert_file.is_some()),
@@ -737,12 +740,108 @@ fn validate_service(
         if for_visitors {
             messages.push(format!("{key} cannot be combined with visitor-hostnames"));
         }
-        if let Some(backends) = &backends {
-            match (&service.name, &backends.tcp) {
-                (Some(name), Some(tcp)) => {
-                    managed_services.insert(name.clone(), tcp.clone());
+        let tls_mode = if for_visitors {
+            None
+        } else {
+            match service.visitor_tls.as_deref() {
+                None | Some("passthrough") => Some(super::EndpointTlsMode::Passthrough),
+                Some("terminate") => Some(super::EndpointTlsMode::Terminate),
+                Some(_) => {
+                    messages.push(format!(
+                        "{} must be \"passthrough\" or \"terminate\"",
+                        fields.field("visitor-tls")
+                    ));
+                    None
                 }
-                (_, None) => messages.push(format!("{key} needs a tcp:// backend")),
+            }
+        };
+        let mut cert_valid = true;
+        let mut certificate = None;
+        if !for_visitors {
+            match (service.cert_file.clone(), service.key_file.clone()) {
+                (Some(_), None) | (None, Some(_)) => {
+                    messages.push(format!(
+                        "{} and {} must both be set or both omitted",
+                        fields.field("cert-file"),
+                        fields.sibling("key-file")
+                    ));
+                    cert_valid = false;
+                }
+                (Some(cert_file), Some(key_file)) => {
+                    if tls_mode != Some(super::EndpointTlsMode::Terminate) {
+                        messages.push(format!(
+                            "{} and {} are allowed only with visitor-tls = \"terminate\"",
+                            fields.field("cert-file"),
+                            fields.sibling("key-file")
+                        ));
+                        cert_valid = false;
+                    } else {
+                        let cert_file = super::validate_existing_file(
+                            &fields.field("cert-file"),
+                            cert_file,
+                            messages,
+                        );
+                        let key_file = super::validate_existing_file(
+                            &fields.field("key-file"),
+                            key_file,
+                            messages,
+                        );
+                        match (cert_file, key_file) {
+                            (Some(cert_file), Some(key_file)) if !check_service_tls_material => {
+                                certificate = Some(super::ServiceCertificateFiles {
+                                    cert_file,
+                                    key_file,
+                                });
+                            }
+                            (Some(cert_file), Some(key_file)) => {
+                                if let Err(error) = crate::tls_material::validate_leaf_tls_material(
+                                    &cert_file,
+                                    &key_file,
+                                    &[] as &[&str],
+                                ) {
+                                    messages.push(fields.item_message(
+                                        &format!("Service TLS material is invalid: {error}"),
+                                        &format!("Service TLS material is invalid: {error}"),
+                                    ));
+                                    cert_valid = false;
+                                } else {
+                                    certificate = Some(super::ServiceCertificateFiles {
+                                        cert_file,
+                                        key_file,
+                                    });
+                                }
+                            }
+                            _ => {
+                                cert_valid = false;
+                            }
+                        }
+                    }
+                }
+                (None, None) if tls_mode == Some(super::EndpointTlsMode::Terminate) => {
+                    messages.push(format!(
+                        "{} = \"terminate\" with {key} requires {} and {}",
+                        fields.field("visitor-tls"),
+                        fields.sibling("cert-file"),
+                        fields.sibling("key-file")
+                    ));
+                    cert_valid = false;
+                }
+                (None, None) => {}
+            }
+        }
+        if let Some(backends) = &backends {
+            match (&service.name, &backends.tcp, tls_mode) {
+                (Some(name), Some(tcp), Some(tls_mode)) if cert_valid => {
+                    managed_services.insert(
+                        name.clone(),
+                        super::ManagedServiceConfig {
+                            backend_address: tcp.clone(),
+                            tls_mode,
+                            certificate,
+                        },
+                    );
+                }
+                (_, None, _) => messages.push(format!("{key} needs a tcp:// backend")),
                 _ => {}
             }
         }

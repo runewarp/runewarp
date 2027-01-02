@@ -52,14 +52,20 @@ use super::enrollment::{
     poll_enrollment_status_with,
 };
 use super::gateways::{
-    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayAssignment, GatewayCreateSpec,
-    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, PublishAssignmentResult, PublishAssignmentSpec,
+    CreateGatewayResult, DeleteGatewayResult, DeleteGatewaySpec, GATEWAYS_PATH, GatewayApiError,
+    GatewayAssignment, GatewayCreateSpec, MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway,
+    PublishAssignmentResult, PublishAssignmentSpec, ResumeGatewayResult, ResumeGatewaySpec,
+    RetargetGatewayResult, RetargetGatewaySpec, SuspendGatewayResult, SuspendGatewaySpec,
     WithdrawAssignmentResult, WithdrawAssignmentSpec, classify_gateway_error,
-    encode_create_gateway_request_body, encode_publish_assignment_request_body,
-    encode_rename_gateway_request_body, encode_withdraw_assignment_request_body,
-    parse_create_gateway_response_checked, parse_gateway_assignments_list_response_checked,
-    parse_gateway_response_checked, parse_gateways_list_response_checked,
-    parse_publish_assignment_response_checked, parse_withdraw_assignment_response_checked,
+    encode_create_gateway_request_body, encode_delete_gateway_request_body,
+    encode_publish_assignment_request_body, encode_rename_gateway_request_body,
+    encode_resume_gateway_request_body, encode_retarget_gateway_request_body,
+    encode_suspend_gateway_request_body, encode_withdraw_assignment_request_body,
+    parse_create_gateway_response_checked, parse_delete_gateway_response_checked,
+    parse_gateway_assignments_list_response_checked, parse_gateway_response_checked,
+    parse_gateways_list_response_checked, parse_publish_assignment_response_checked,
+    parse_resume_gateway_response_checked, parse_retarget_gateway_response_checked,
+    parse_suspend_gateway_response_checked, parse_withdraw_assignment_response_checked,
     retry_gateway_mutation_with, validate_assignment_id, validate_gateway_id,
 };
 use super::grants::{
@@ -875,6 +881,361 @@ impl ManagementClient {
             options,
             || {
                 self.withdraw_gateway_assignment_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    async fn retarget_gateway_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &RetargetGatewaySpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<RetargetGatewayResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_retarget_gateway_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_gateway_id}/target");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_retarget_gateway_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Moves a Gateway to a new target Endpoint while keeping its stable public address,
+    /// preserving `request_id` (`Idempotency-Key`) across bounded recovery retries on uncertain
+    /// replies and surfacing `RequestIdConflict` and `StaleResponse` unmasked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retarget_gateway_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &RetargetGatewaySpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<RetargetGatewayResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.retarget_gateway_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    async fn suspend_gateway_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &SuspendGatewaySpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<SuspendGatewayResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_suspend_gateway_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_gateway_id}/suspend");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_suspend_gateway_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Suspends public ingress on a Gateway without changing private calls or private Caller
+    /// grants, preserving `request_id` (`Idempotency-Key`) across bounded recovery retries.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn suspend_gateway_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &SuspendGatewaySpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<SuspendGatewayResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.suspend_gateway_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    async fn resume_gateway_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &ResumeGatewaySpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<ResumeGatewayResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_resume_gateway_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_gateway_id}/resume");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_resume_gateway_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Resumes public ingress on a suspended Gateway, preserving `request_id` (`Idempotency-Key`)
+    /// across bounded recovery retries on uncertain replies and never scheduling automatic
+    /// activation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_gateway_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &ResumeGatewaySpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<ResumeGatewayResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.resume_gateway_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    async fn delete_gateway_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &DeleteGatewaySpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<DeleteGatewayResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_delete_gateway_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_gateway_id}/delete");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_delete_gateway_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Deletes a Gateway bound to its immutable ID, expected version, and current display name,
+    /// preserving `request_id` (`Idempotency-Key`) across bounded recovery retries on uncertain
+    /// replies.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_gateway_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &DeleteGatewaySpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<DeleteGatewayResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.delete_gateway_once_tracked(
                     origin,
                     token,
                     valid_request_id,

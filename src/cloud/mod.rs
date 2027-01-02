@@ -67,13 +67,17 @@ pub use enrollment::{
 };
 pub use gateways::{
     AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle, CreateGatewayResult,
-    GATEWAYS_PATH, GatewayApiError, GatewayAssignment, GatewayCreateOutcome, GatewayCreateSpec,
-    GatewayEndpointRef, GatewayState, MAX_ASSIGNMENT_ID_LEN, MAX_GATEWAY_ID_LEN,
-    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, PublishAssignmentResult, PublishAssignmentSpec,
+    DeleteGatewayResult, DeleteGatewaySpec, GATEWAYS_PATH, GatewayApiError, GatewayAssignment,
+    GatewayCreateOutcome, GatewayCreateSpec, GatewayEndpointRef, GatewayEnforcement, GatewayState,
+    MAX_ASSIGNMENT_ID_LEN, MAX_GATEWAY_ID_LEN, MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway,
+    PublishAssignmentResult, PublishAssignmentSpec, ResumeGatewayResult, ResumeGatewaySpec,
+    RetargetGatewayResult, RetargetGatewaySpec, SuspendGatewayResult, SuspendGatewaySpec,
     WithdrawAssignmentResult, WithdrawAssignmentSpec, classify_gateway_error,
     find_assignment_for_withdrawal, parse_create_gateway_response_checked,
-    parse_gateway_assignments_list_response_checked, parse_gateway_response_checked,
-    parse_gateways_list_response_checked, parse_publish_assignment_response_checked,
+    parse_delete_gateway_response_checked, parse_gateway_assignments_list_response_checked,
+    parse_gateway_response_checked, parse_gateways_list_response_checked,
+    parse_publish_assignment_response_checked, parse_resume_gateway_response_checked,
+    parse_retarget_gateway_response_checked, parse_suspend_gateway_response_checked,
     parse_withdraw_assignment_response_checked, validate_assignment_id, validate_gateway_id,
     validate_service_name,
 };

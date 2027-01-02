@@ -3687,9 +3687,14 @@ async fn run_gateway_target(
     if gateway.state == GatewayState::Deleted {
         return Err(GatewayApiError::AlreadyDeleted.into());
     }
-    if gateway.target_endpoint.id == new_endpoint_id
-        && (supplied_request_id || gateway.enforcement != Some(GatewayEnforcement::Pending))
-    {
+    let is_pending_stale_replay = supplied_request_id
+        && gateway.enforcement == Some(GatewayEnforcement::Pending)
+        && args
+            .expected_version
+            .is_some_and(|expected_ver| gateway.version > expected_ver);
+    let is_already_moved_same_target = gateway.target_endpoint.id == new_endpoint_id
+        && gateway.enforcement != Some(GatewayEnforcement::Pending);
+    if is_already_moved_same_target || is_pending_stale_replay {
         if !supplied_request_id {
             return Err(GatewayApiError::SameTargetEndpoint.into());
         }
@@ -3702,14 +3707,42 @@ async fn run_gateway_target(
             .into());
         }
         let replay_expected_version = args.expected_version.unwrap_or(gateway.version);
-        let replay_endpoint_version = args
-            .endpoint_version
-            .unwrap_or(gateway.target_endpoint.version);
+        let fetched_target_ep = if gateway.target_endpoint.id == new_endpoint_id {
+            None
+        } else {
+            Some(tokio::select! {
+                biased;
+                _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+                result = client.get_endpoint(&origin, &session.access_token, &new_endpoint_id) => result.map_err(|error| {
+                    map_gateway_client_error(
+                        error,
+                        &format!("inspecting target Endpoint `{new_endpoint_id}`"),
+                        &initial_retry_cmd,
+                        &origin,
+                        explicit_cloud,
+                        false,
+                    )
+                })?,
+            })
+        };
+        let (target_ep_id, target_ep_ver, target_ep_identity) = match fetched_target_ep.as_ref() {
+            Some(ep) => (
+                ep.id.as_str(),
+                args.endpoint_version.unwrap_or(ep.version),
+                &ep.endpoint_identity,
+            ),
+            None => (
+                gateway.target_endpoint.id.as_str(),
+                args.endpoint_version
+                    .unwrap_or(gateway.target_endpoint.version),
+                &gateway.target_endpoint.endpoint_identity,
+            ),
+        };
         let replay_retry_cmd = format_gateway_target_retry_command(
             &gateway.id,
-            &new_endpoint_id,
+            target_ep_id,
             Some(replay_expected_version),
-            Some(replay_endpoint_version),
+            Some(target_ep_ver),
             Some(&request_id),
             &origin,
             explicit_cloud,
@@ -3722,9 +3755,9 @@ async fn run_gateway_target(
             previous_endpoint_id: &gateway.target_endpoint.id,
             previous_endpoint_expected_version: gateway.target_endpoint.version,
             previous_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
-            target_endpoint_id: &gateway.target_endpoint.id,
-            target_endpoint_expected_version: replay_endpoint_version,
-            target_endpoint_expected_identity: &gateway.target_endpoint.endpoint_identity,
+            target_endpoint_id: target_ep_id,
+            target_endpoint_expected_version: target_ep_ver,
+            target_endpoint_expected_identity: target_ep_identity,
         };
         let moved = client
             .retarget_gateway_with_recovery(
@@ -3761,17 +3794,32 @@ async fn run_gateway_target(
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "Gateway {} ({}, version {}) targets {} ({}, enforcement: {}, request ID: {}).",
-            moved.gateway.name,
-            moved.gateway.id,
-            moved.gateway.version,
-            moved.gateway.target_endpoint.name,
-            moved.gateway.target_endpoint.id,
-            moved.enforcement.as_str(),
-            moved.request_id
-        )?;
+        match moved.enforcement {
+            GatewayEnforcement::Pending => {
+                writeln!(
+                    stdout,
+                    "Move saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                    moved.gateway.name, moved.gateway.id, moved.gateway.version, moved.request_id
+                )?;
+                writeln!(
+                    stdout,
+                    "  Enforcement:            pending (no automatic activation is scheduled; inspect the Gateway and run a fresh explicit retry if interrupted)."
+                )?;
+            }
+            GatewayEnforcement::Enforced => {
+                writeln!(
+                    stdout,
+                    "Gateway {} ({}, version {}) targets {} ({}, enforcement: {}, request ID: {}).",
+                    moved.gateway.name,
+                    moved.gateway.id,
+                    moved.gateway.version,
+                    moved.gateway.target_endpoint.name,
+                    moved.gateway.target_endpoint.id,
+                    moved.enforcement.as_str(),
+                    moved.request_id
+                )?;
+            }
+        }
         if let Some(ref addr) = moved.gateway.public_address {
             writeln!(stdout, "  Public address:         {addr} (preserved)")?;
         }
@@ -4655,7 +4703,10 @@ async fn run_gateway_resume(
         && matches!(
             gateway.state,
             GatewayState::Active | GatewayState::Suspended
-        );
+        )
+        && args
+            .expected_version
+            .is_some_and(|expected_ver| gateway.version > expected_ver);
     if (gateway.state == GatewayState::Active
         && gateway.enforcement != Some(GatewayEnforcement::Pending))
         || pending_resume_replay
@@ -4718,15 +4769,33 @@ async fn run_gateway_resume(
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "Gateway {} ({}, version {}) is active (enforcement: {}, request ID: {}).",
-            resumed.gateway.name,
-            resumed.gateway.id,
-            resumed.gateway.version,
-            resumed.enforcement.as_str(),
-            resumed.request_id
-        )?;
+        match resumed.enforcement {
+            GatewayEnforcement::Pending => {
+                writeln!(
+                    stdout,
+                    "Resume saved; enforcement is pending for Gateway {} ({}, version {}, request ID: {}).",
+                    resumed.gateway.name,
+                    resumed.gateway.id,
+                    resumed.gateway.version,
+                    resumed.request_id
+                )?;
+                writeln!(
+                    stdout,
+                    "  Enforcement:            pending (no automatic activation is scheduled; inspect the Gateway and run a fresh explicit retry if interrupted)."
+                )?;
+            }
+            GatewayEnforcement::Enforced => {
+                writeln!(
+                    stdout,
+                    "Gateway {} ({}, version {}) is active (enforcement: {}, request ID: {}).",
+                    resumed.gateway.name,
+                    resumed.gateway.id,
+                    resumed.gateway.version,
+                    resumed.enforcement.as_str(),
+                    resumed.request_id
+                )?;
+            }
+        }
         return Ok(());
     }
 

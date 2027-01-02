@@ -165,6 +165,7 @@ mod cli_gateway_lifecycle_fixture_tests {
         fail_with_503: usize,
         apply_before_503: bool,
         return_pending: bool,
+        keep_previous_target_on_pending: bool,
         recent_verification_code: Option<String>,
     }
 
@@ -483,6 +484,7 @@ mod cli_gateway_lifecycle_fixture_tests {
                     .collect();
 
                 let pending = guard.retarget.return_pending;
+                let keep_previous = guard.retarget.keep_previous_target_on_pending;
                 let Some(gw) = guard.gateways.get_mut(gw_id) else {
                     return Ok(json_response(
                         StatusCode::NOT_FOUND,
@@ -496,7 +498,9 @@ mod cli_gateway_lifecycle_fixture_tests {
                     ));
                 }
                 gw.version += 1;
-                gw.target_endpoint = new_ep;
+                if !(pending && keep_previous) {
+                    gw.target_endpoint = new_ep;
+                }
                 gw.enforcement = Some(if pending { "pending" } else { "enforced" }.to_owned());
                 let snapshot = gw.to_json();
                 let status = if pending {
@@ -557,8 +561,8 @@ mod cli_gateway_lifecycle_fixture_tests {
                             json!({ "error": "request_id_conflict" }),
                         ));
                     }
-                    if guard.resume.fail_with_503 > 0 {
-                        guard.resume.fail_with_503 -= 1;
+                    if guard.suspend.fail_with_503 > 0 {
+                        guard.suspend.fail_with_503 -= 1;
                         return Ok(json_response(
                             StatusCode::SERVICE_UNAVAILABLE,
                             json!({ "error": "temporary_unavailable" }),
@@ -567,8 +571,8 @@ mod cli_gateway_lifecycle_fixture_tests {
                     return Ok(json_response(prev_status, prev_body));
                 }
 
-                if guard.resume.fail_with_503 > 0 && !guard.resume.apply_before_503 {
-                    guard.resume.fail_with_503 -= 1;
+                if guard.suspend.fail_with_503 > 0 && !guard.suspend.apply_before_503 {
+                    guard.suspend.fail_with_503 -= 1;
                     return Ok(json_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         json!({ "error": "temporary_unavailable" }),
@@ -744,8 +748,8 @@ mod cli_gateway_lifecycle_fixture_tests {
                             json!({ "error": "request_id_conflict" }),
                         ));
                     }
-                    if guard.resume.fail_with_503 > 0 {
-                        guard.resume.fail_with_503 -= 1;
+                    if guard.delete.fail_with_503 > 0 {
+                        guard.delete.fail_with_503 -= 1;
                         return Ok(json_response(
                             StatusCode::SERVICE_UNAVAILABLE,
                             json!({ "error": "temporary_unavailable" }),
@@ -754,8 +758,8 @@ mod cli_gateway_lifecycle_fixture_tests {
                     return Ok(json_response(prev_status, prev_body));
                 }
 
-                if guard.resume.fail_with_503 > 0 && !guard.resume.apply_before_503 {
-                    guard.resume.fail_with_503 -= 1;
+                if guard.delete.fail_with_503 > 0 && !guard.delete.apply_before_503 {
+                    guard.delete.fail_with_503 -= 1;
                     return Ok(json_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         json!({ "error": "temporary_unavailable" }),
@@ -1411,8 +1415,8 @@ mod cli_gateway_lifecycle_fixture_tests {
             "gateway list should show pending enforcement: {list_text}"
         );
 
-        // Fresh explicit retry of the pending move to `inst_new_edge` (without --request-id)
-        // previews pending enforcement and completes when enforced.
+        // Fresh explicit retry of the pending move to `inst_new_edge` WITH a fresh `--request-id`
+        // must STILL preview pending enforcement and require `[y/N]` confirmation (never bypass).
         server.state.lock().expect("lock").retarget.return_pending = false;
         let mut fresh_move = PtyChild::spawn(
             &env,
@@ -1424,6 +1428,8 @@ mod cli_gateway_lifecycle_fixture_tests {
                 "gw_01",
                 "--endpoint",
                 "inst_new_edge",
+                "--request-id",
+                "req_move_fresh_retry_1",
                 "--json",
             ],
             None,
@@ -1445,8 +1451,9 @@ mod cli_gateway_lifecycle_fixture_tests {
         assert_eq!(fm_json["enforcement"], "enforced");
         assert_eq!(fm_json["gateway"]["target_endpoint"]["id"], "inst_new_edge");
 
-        // Now test exhausted 503 after server applied -> manual retry with same --request-id
-        // confirms, and conflicting replay with same --request-id against another target surfaces
+        // Now test exhausted 503 after server applied `202 Pending` keeping the PREVIOUS target
+        // Endpoint -> manual retry with `--expected-version` + `--request-id` confirms cleanly,
+        // and conflicting replay with same --request-id against another target surfaces
         // RequestIdConflict unmasked.
         {
             let mut guard = server.state.lock().expect("lock");
@@ -1465,7 +1472,8 @@ mod cli_gateway_lifecycle_fixture_tests {
             );
             guard.retarget.fail_with_503 = 10;
             guard.retarget.apply_before_503 = true;
-            guard.retarget.return_pending = false;
+            guard.retarget.return_pending = true;
+            guard.retarget.keep_previous_target_on_pending = true;
         }
 
         let mut pty2 = PtyChild::spawn(
@@ -1494,7 +1502,8 @@ mod cli_gateway_lifecycle_fixture_tests {
             "uncertain reply must print request ID for manual retry: {stderr2}"
         );
 
-        // Clear 503s and manually retry with the preserved --request-id.
+        // Clear 503s and manually retry with the preserved --expected-version + --request-id
+        // while Gateway still shows previous target (`inst_new_edge`) + `enforcement: pending`.
         server.state.lock().expect("lock").retarget.fail_with_503 = 0;
         let manual_retry = PtyChild::spawn(
             &env,
@@ -1519,7 +1528,7 @@ mod cli_gateway_lifecycle_fixture_tests {
         assert!(retry_status.success(), "stderr: {retry_stderr}");
         let retry_json: Value = serde_json::from_str(retry_stdout.trim())?;
         assert_eq!(retry_json["request_id"], "req_move_lost_2");
-        assert_eq!(retry_json["gateway"]["target_endpoint"]["id"], "inst_third");
+        assert_eq!(retry_json["enforcement"], "pending");
 
         // Reusing req_move_lost_2 for a different target must surface RequestIdConflict unmasked.
         let mut conflict_pty = PtyChild::spawn(
@@ -1714,7 +1723,8 @@ mod cli_gateway_lifecycle_fixture_tests {
         assert!(rl_stdout.is_empty());
         assert!(rl_stderr.contains("req_resume_pending_1"));
 
-        // Clear 503s and manually recover with the exact printed `--expected-version` + `--request-id`.
+        // Clear 503s and manually recover with the exact printed `--expected-version` + `--request-id`
+        // (human output must report pending enforcement, never "is active").
         server.state.lock().expect("lock").resume.fail_with_503 = 0;
         let res_recover = PtyChild::spawn(
             &env,
@@ -1728,24 +1738,36 @@ mod cli_gateway_lifecycle_fixture_tests {
                 "4",
                 "--request-id",
                 "req_resume_pending_1",
-                "--json",
             ],
             None,
         )?;
         let (rp_status, rp_stdout, rp_stderr) =
             res_recover.wait_for_exit(Duration::from_secs(5))?;
         assert!(rp_status.success(), "stderr: {rp_stderr}");
-        let rp_json: Value = serde_json::from_str(rp_stdout.trim())?;
-        assert_eq!(rp_json["request_id"], "req_resume_pending_1");
-        assert_eq!(rp_json["enforcement"], "pending");
+        assert!(
+            rp_stdout.contains("Resume saved; enforcement is pending"),
+            "human output of pending resume recovery must report pending: {rp_stdout}"
+        );
+        assert!(
+            !rp_stdout.contains("is active"),
+            "pending resume recovery must never claim Gateway is active: {rp_stdout}"
+        );
 
-        // 4. Fresh explicit retry previews pending enforcement and completes when enforced.
+        // 4. Fresh explicit retry WITH a fresh `--request-id` still previews pending enforcement
+        //    and requires `[y/N]` confirmation (never bypassing confirmation), then completes.
         server.state.lock().expect("lock").resume.return_pending = false;
         let mut res_enforced = PtyChild::spawn(
             &env,
             &server,
             &origin_arg,
-            &["gateway", "resume", "gw_01", "--json"],
+            &[
+                "gateway",
+                "resume",
+                "gw_01",
+                "--request-id",
+                "req_resume_fresh_2",
+                "--json",
+            ],
             None,
         )?;
         res_enforced.stderr.wait_for(

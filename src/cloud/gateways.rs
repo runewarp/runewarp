@@ -834,6 +834,9 @@ where
                     _ = sleep(delay) => {}
                 }
             }
+            Err(error @ ManagementClientError::GatewayApi(GatewayApiError::RequestIdConflict)) => {
+                return Err(error);
+            }
             Err(error)
                 if saw_uncertain
                     || (was_dispatched() && is_unverified_dispatched_reply(&error)) =>
@@ -1141,5 +1144,38 @@ mod tests {
             ManagementClientError::GatewayApi(GatewayApiError::UncertainReply { ref request_id })
                 if request_id == "req_exhausted"
         ));
+
+        // Transient 503 followed by authoritative RequestIdConflict must surface RequestIdConflict,
+        // never masking it as UncertainReply.
+        let conflict_attempts = AtomicUsize::new(0);
+        let conflict_err = retry_gateway_mutation_with(
+            "req_conflict",
+            4,
+            options,
+            || {
+                let n = conflict_attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Err::<(), _>(ManagementClientError::UnexpectedStatus {
+                            status: StatusCode::SERVICE_UNAVAILABLE,
+                        })
+                    } else {
+                        Err(ManagementClientError::GatewayApi(
+                            GatewayApiError::RequestIdConflict,
+                        ))
+                    }
+                }
+            },
+            || true,
+            |_| async {},
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            conflict_err,
+            ManagementClientError::GatewayApi(GatewayApiError::RequestIdConflict)
+        ));
+        assert_eq!(conflict_attempts.load(Ordering::SeqCst), 2);
     }
 }

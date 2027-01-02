@@ -1999,6 +1999,7 @@ fn map_gateway_client_error(
     retry_cmd: &str,
     origin: &ManagementOrigin,
     explicit_cloud: bool,
+    suggest_create_on_not_found: bool,
 ) -> Box<dyn std::error::Error> {
     let login_hint = format_login_hint(origin, explicit_cloud);
     let create_hint = format_gateway_create_hint(origin, explicit_cloud);
@@ -2016,8 +2017,17 @@ fn map_gateway_client_error(
             origin.authority()
         )
         .into(),
+        ManagementClientError::GatewayApi(GatewayApiError::NotFound)
+            if suggest_create_on_not_found =>
+        {
+            format!(
+                "Gateway target not found for {}; create one explicitly with `{create_hint}`",
+                origin.authority()
+            )
+            .into()
+        }
         ManagementClientError::GatewayApi(GatewayApiError::NotFound) => format!(
-            "Gateway target not found for {}; create one explicitly with `{create_hint}`",
+            "selected Endpoint or Gateway API resource not found while {action} on {}",
             origin.authority()
         )
         .into(),
@@ -2065,6 +2075,7 @@ async fn run_gateway_list(
                 &retry_cmd,
                 &origin,
                 explicit_cloud,
+                false,
             )
         })?;
 
@@ -2143,6 +2154,7 @@ async fn run_gateway_show(
                 &retry_cmd,
                 &origin,
                 explicit_cloud,
+                true,
             )
         })?;
 
@@ -2232,6 +2244,7 @@ async fn run_gateway_create(
                 &retry_cmd,
                 &origin,
                 explicit_cloud,
+                false,
             )
         })?,
     };
@@ -2269,6 +2282,7 @@ async fn run_gateway_create(
                 &retry_cmd,
                 &origin,
                 explicit_cloud,
+                false,
             )
         })?;
 
@@ -2355,6 +2369,7 @@ async fn run_gateway_rename(
                 &retry_cmd,
                 &origin,
                 explicit_cloud,
+                true,
             )
         })?;
 

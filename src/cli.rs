@@ -100,6 +100,11 @@ Examples:
   runewarp cloud enroll --identity-key ~/.local/share/runewarp/identity.key
   runewarp cloud status
   runewarp cloud account show --json
+  runewarp cloud domain list
+  runewarp cloud domain add app.example.com
+  runewarp cloud domain show <DOMAIN_ID> --json
+  runewarp cloud domain verify <DOMAIN_ID>
+  runewarp cloud domain release <DOMAIN_ID> --expected-version <VERSION>
   runewarp cloud endpoint list
   runewarp cloud endpoint show <ID> --json
   runewarp cloud endpoint rename <ID> <NAME> --expected-version <VERSION>
@@ -120,6 +125,26 @@ Examples:
   runewarp cloud logout --all
 
 --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
+
+const DOMAIN_EXAMPLES: &str = "\
+Examples:
+  runewarp cloud domain list
+  runewarp cloud domain list --json
+  runewarp cloud domain add app.example.com
+  runewarp cloud domain add '*.apps.example.com'
+  runewarp cloud domain show <DOMAIN_ID>
+  runewarp cloud domain show <DOMAIN_ID> --json
+  runewarp cloud domain verify <DOMAIN_ID>
+  runewarp cloud domain release <DOMAIN_ID> --expected-version <VERSION>
+
+Runewarp displays the direct DNS TXT proof records (in a dedicated TXT namespace, plus a separate
+wildcard-parent TXT proof for single-label wildcards) and alias/CNAME destination returned by the
+management server without editing your DNS or local config. A single-label wildcard
+(`*.parent.example`) covers one leftmost label under `parent.example`, never the parent itself or
+deeper labels. DNS proof alone cannot transfer ownership from another Account and never publishes
+or reactivates a hostname. Release requires interactive confirmation and recent verification (run
+`runewarp cloud login` and retry if prompted), and binds to the original immutable claim ID and
+expected version. --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
 
 const GATEWAY_EXAMPLES: &str = "\
 Examples:
@@ -376,6 +401,8 @@ pub enum CloudSubcommand {
     Status(CloudJsonArgs),
     /// Inspect the signed-in account and user identity.
     Account(CloudAccountArgs),
+    /// Request, inspect, verify, and explicitly release customer Domain claims.
+    Domain(CloudDomainArgs),
     /// Inspect, rename, and retire enrolled Endpoints.
     Endpoint(CloudEndpointArgs),
     /// Create, inspect, rename, publish, and withdraw hostnames on persistent public ingress Gateways.
@@ -444,6 +471,88 @@ pub struct CloudAccountArgs {
 pub enum CloudAccountSubcommand {
     /// Show the current Account and User identity.
     Show(CloudJsonArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    about = "Request, inspect, verify, and explicitly release customer Domain claims",
+    long_about = None,
+    before_help = CLOUD_HEADER,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    after_help = DOMAIN_EXAMPLES
+)]
+pub struct CloudDomainArgs {
+    #[command(subcommand)]
+    pub command: CloudDomainSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CloudDomainSubcommand {
+    /// Request a customer Domain claim and display the DNS TXT proof records returned by the server.
+    Add(CloudDomainAddArgs),
+    /// List customer Domain claims for the signed-in account.
+    List(CloudJsonArgs),
+    /// Show canonical owner, DNS records, and proof/attachment/certificate/routing states for one claim.
+    Show(CloudDomainShowArgs),
+    /// Trigger server-side DNS verification for a Domain claim (does not publish any hostname).
+    Verify(CloudDomainVerifyArgs),
+    /// Explicitly release a customer Domain claim by immutable ID after interactive confirmation.
+    Release(CloudDomainReleaseArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = DOMAIN_EXAMPLES)]
+pub struct CloudDomainAddArgs {
+    /// Customer domain name or single-label wildcard (`*.parent.example`) to claim.
+    #[arg(value_name = "DOMAIN")]
+    pub domain: String,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the created or reused Domain claim as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = DOMAIN_EXAMPLES)]
+pub struct CloudDomainShowArgs {
+    /// Immutable Domain claim ID.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Emit a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = DOMAIN_EXAMPLES)]
+pub struct CloudDomainVerifyArgs {
+    /// Immutable Domain claim ID to verify.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Emit the verified Domain claim as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = DOMAIN_EXAMPLES)]
+pub struct CloudDomainReleaseArgs {
+    /// Immutable Domain claim ID to release.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Optional expected current version of the Domain claim to verify before prompting and releasing.
+    #[arg(long = "expected-version", value_name = "VERSION")]
+    pub expected_version: Option<u64>,
+    /// Optional stable request ID (Idempotency-Key) to preserve original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the released Domain claim as a single secret-free JSON value on stdout (prompts go to
+    /// stderr).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

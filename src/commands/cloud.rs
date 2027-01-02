@@ -14,16 +14,17 @@ use std::time::{Duration, Instant};
 use runewarp::cloud::{
     AccountIdentity, AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle,
     CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions,
-    EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError,
-    GatewayAssignment, GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError,
-    GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness,
+    DomainAddOutcome, DomainApiError, DomainEnforcement, DomainProofState, EndpointApiError,
+    EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError, GatewayAssignment,
+    GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError, GrantCreateOutcome,
+    GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness, ManagedDomain,
     ManagedEndpoint, ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
     ManagementClientError, ManagementOrigin, ManagementSession, PublishAssignmentSpec,
-    RUNEWARP_CLOUD_ENV, SessionStore, StoredSession, WILDCARD_SERVICE_WARNING,
+    RUNEWARP_CLOUD_ENV, ReleaseDomainSpec, SessionStore, StoredSession, WILDCARD_SERVICE_WARNING,
     WithdrawAssignmentSpec, find_assignment_for_withdrawal, generate_request_id,
-    validate_assignment_id, validate_endpoint_id, validate_expected_version, validate_gateway_id,
-    validate_grant_id, validate_installation_name, validate_request_id, validate_service_name,
-    validate_session_id,
+    validate_assignment_id, validate_domain_id, validate_endpoint_id, validate_expected_version,
+    validate_gateway_id, validate_grant_id, validate_installation_name, validate_request_id,
+    validate_service_name, validate_session_id,
 };
 #[cfg(unix)]
 use runewarp::cloud::{
@@ -38,12 +39,13 @@ use serde::Serialize;
 
 use super::CommandResult;
 use crate::cli::{
-    CloudAccountSubcommand, CloudArgs, CloudEndpointRenameArgs, CloudEndpointRetireArgs,
-    CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudGatewayCreateArgs,
-    CloudGatewayPublishArgs, CloudGatewayRenameArgs, CloudGatewayShowArgs, CloudGatewaySubcommand,
-    CloudGatewayUnpublishArgs, CloudGrantCreateArgs, CloudGrantListArgs, CloudGrantRevokeArgs,
-    CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs, CloudLogoutArgs, CloudSessionRevokeArgs,
-    CloudSessionSubcommand, CloudSubcommand,
+    CloudAccountSubcommand, CloudArgs, CloudDomainAddArgs, CloudDomainReleaseArgs,
+    CloudDomainShowArgs, CloudDomainSubcommand, CloudDomainVerifyArgs, CloudEndpointRenameArgs,
+    CloudEndpointRetireArgs, CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs,
+    CloudGatewayCreateArgs, CloudGatewayPublishArgs, CloudGatewayRenameArgs, CloudGatewayShowArgs,
+    CloudGatewaySubcommand, CloudGatewayUnpublishArgs, CloudGrantCreateArgs, CloudGrantListArgs,
+    CloudGrantRevokeArgs, CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs, CloudLogoutArgs,
+    CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
 };
 
 pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> CommandResult {
@@ -59,6 +61,21 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
         CloudSubcommand::Account(account) => match account.command {
             CloudAccountSubcommand::Show(opts) => {
                 run_account_show(origin, explicit_cloud, opts).await
+            }
+        },
+        CloudSubcommand::Domain(domain) => match domain.command {
+            CloudDomainSubcommand::Add(opts) => run_domain_add(origin, explicit_cloud, opts).await,
+            CloudDomainSubcommand::List(opts) => {
+                run_domain_list(origin, explicit_cloud, opts).await
+            }
+            CloudDomainSubcommand::Show(opts) => {
+                run_domain_show(origin, explicit_cloud, opts).await
+            }
+            CloudDomainSubcommand::Verify(opts) => {
+                run_domain_verify(origin, explicit_cloud, opts).await
+            }
+            CloudDomainSubcommand::Release(opts) => {
+                run_domain_release(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Endpoint(endpoint) => match endpoint.command {
@@ -4504,6 +4521,838 @@ fn build_client_settings()
     Ok((
         ManagementClientConfig::default(),
         DevicePollOptions::default(),
+    ))
+}
+
+#[derive(Serialize)]
+struct DomainListJson {
+    origin: String,
+    domains: Vec<ManagedDomain>,
+}
+
+#[derive(Serialize)]
+struct DomainShowJson {
+    origin: String,
+    domain: ManagedDomain,
+}
+
+#[derive(Serialize)]
+struct DomainAddJson {
+    origin: String,
+    request_id: String,
+    outcome: DomainAddOutcome,
+    domain: ManagedDomain,
+}
+
+#[derive(Serialize)]
+struct DomainVerifyJson {
+    origin: String,
+    domain: ManagedDomain,
+}
+
+#[derive(Serialize)]
+struct DomainReleaseJson {
+    origin: String,
+    request_id: String,
+    enforcement: DomainEnforcement,
+    domain: ManagedDomain,
+}
+
+fn format_domain_owner_label(domain: &ManagedDomain) -> String {
+    match &domain.canonical_owner.account_name {
+        Some(name) => format!("{} ({name})", domain.canonical_owner.account_id),
+        None => domain.canonical_owner.account_id.clone(),
+    }
+}
+
+fn format_domain_add_retry_command(
+    domain: &str,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud domain add", origin, explicit_cloud);
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    let quoted_domain = format_shell_quoted_arg(domain);
+    cmd.push_str(&format!(" {quoted_domain}"));
+    cmd
+}
+
+fn format_domain_release_retry_command(
+    id: &str,
+    expected_version: Option<u64>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud domain release", origin, explicit_cloud);
+    if let Some(ver) = expected_version {
+        cmd.push_str(&format!(" --expected-version {ver}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    if id.starts_with('-') {
+        cmd.push_str(&format!(" -- {id}"));
+    } else {
+        cmd.push_str(&format!(" {id}"));
+    }
+    cmd
+}
+
+fn map_domain_client_error(
+    error: ManagementClientError,
+    action: &str,
+    retry_cmd: &str,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> Box<dyn std::error::Error> {
+    let login_hint = format_login_hint(origin, explicit_cloud);
+    match error {
+        ManagementClientError::DomainApi(DomainApiError::RecentVerificationRequired)
+        | ManagementClientError::Api(ManagementApiError::RecentVerificationRequired) => format!(
+            "{action} requires recent verification (expired proof); run `{login_hint}` and then explicitly retry `{retry_cmd}`"
+        )
+        .into(),
+        ManagementClientError::DomainApi(DomainApiError::Unauthorized { status })
+        | ManagementClientError::Api(ManagementApiError::Unauthorized { status }) => format!(
+            "management session for {} is unauthorized or revoked (HTTP {status}); run `{login_hint}` to sign in again",
+            origin.authority()
+        )
+        .into(),
+        ManagementClientError::DomainApi(DomainApiError::UncertainReply { request_id }) => format!(
+            "{action} received an uncertain reply (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
+        )
+        .into(),
+        ManagementClientError::DomainApi(DomainApiError::CancelledUncertain { request_id }) => {
+            format!(
+                "{action} was cancelled after dispatch (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
+            )
+            .into()
+        }
+        other => other.into(),
+    }
+}
+
+fn write_domain_detail_human(
+    stdout: &mut impl Write,
+    origin: &str,
+    domain: &ManagedDomain,
+) -> io::Result<()> {
+    writeln!(stdout, "Origin:                 {origin}")?;
+    writeln!(stdout, "Domain ID:              {}", domain.id)?;
+    writeln!(stdout, "Version:                {}", domain.version)?;
+    writeln!(
+        stdout,
+        "Canonical domain:       {}",
+        domain.canonical_domain
+    )?;
+    writeln!(
+        stdout,
+        "Canonical owner:        {}",
+        format_domain_owner_label(domain)
+    )?;
+    writeln!(
+        stdout,
+        "Proof state:            {}",
+        domain.proof_state.display_label()
+    )?;
+    writeln!(
+        stdout,
+        "Attachment state:       {}",
+        domain.attachment_state.display_label()
+    )?;
+    writeln!(
+        stdout,
+        "Certificate state:      {}",
+        domain.certificate_state.display_label()
+    )?;
+    writeln!(
+        stdout,
+        "Routing state:          {}",
+        domain.routing_state.display_label()
+    )?;
+    if domain.expansion_blocked {
+        writeln!(
+            stdout,
+            "Expansion blocked:      yes (uncertainty, proof loss, or dispute blocks expansion)"
+        )?;
+    }
+    if domain.dispute_frozen {
+        writeln!(
+            stdout,
+            "Dispute/freeze:         active (fresh Account-bound proof required after dispute resolution; DNS proof alone cannot transfer ownership)"
+        )?;
+    }
+    if domain.has_pending_enforcement() {
+        writeln!(
+            stdout,
+            "Pending withdrawal:     yes (server-side enforcement in progress; release is blocked until complete)"
+        )?;
+    }
+    if let Some(detail) = &domain.status_detail {
+        writeln!(stdout, "Status detail:          {detail}")?;
+    }
+    writeln!(
+        stdout,
+        "Dedicated namespace:    {}",
+        domain.dedicated_namespace
+    )?;
+    if let Some(parent) = &domain.wildcard_parent {
+        writeln!(stdout, "Wildcard parent:        {parent}")?;
+    }
+    if let Some(root_txt) = &domain.root_txt_proof {
+        writeln!(
+            stdout,
+            "Root TXT proof:         TXT {} = {}",
+            root_txt.host, root_txt.value
+        )?;
+    }
+    if let Some(parent_txt) = &domain.wildcard_parent_txt_proof {
+        writeln!(
+            stdout,
+            "Wildcard-parent TXT:    TXT {} = {}",
+            parent_txt.host, parent_txt.value
+        )?;
+    }
+    if let Some(alias) = &domain.alias_destination {
+        writeln!(
+            stdout,
+            "Alias destination:      {} {} -> {}",
+            alias.record_type, alias.host, alias.target
+        )?;
+    }
+    if let Some(created_at) = &domain.created_at {
+        writeln!(stdout, "Created at:             {created_at}")?;
+    }
+    if let Some(updated_at) = &domain.updated_at {
+        writeln!(stdout, "Updated at:             {updated_at}")?;
+    }
+    if let Some(verified_at) = &domain.verified_at {
+        writeln!(stdout, "Verified at:            {verified_at}")?;
+    }
+    if let Some(released_at) = &domain.released_at {
+        writeln!(stdout, "Released at:            {released_at}")?;
+    }
+    writeln!(stdout)?;
+    writeln!(
+        stdout,
+        "DNS guidance: Direct TXT proof records live in the dedicated `{}` namespace so existing DNS records stay untouched. Runewarp never edits your DNS.",
+        domain.dedicated_namespace
+    )?;
+    if domain.wildcard_parent.is_some() || domain.wildcard_parent_txt_proof.is_some() {
+        writeln!(
+            stdout,
+            "Wildcard scope: Wildcard claims require a separate wildcard-parent TXT proof in addition to the root TXT proof. Single-label scope (`*.parent.example`) covers one leftmost label under `parent.example`, never the parent itself or deeper labels."
+        )?;
+    }
+    writeln!(
+        stdout,
+        "Policy: DNS proof alone cannot transfer ownership from another Account and never publishes or reactivates a hostname (publish separately with `runewarp cloud gateway publish`)."
+    )?;
+    Ok(())
+}
+
+async fn run_domain_list(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudJsonArgs,
+) -> CommandResult {
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format_cloud_command("runewarp cloud domain list", &origin, explicit_cloud);
+    let domains = client
+        .list_domains(&origin, &session.access_token)
+        .await
+        .map_err(|error| {
+            map_domain_client_error(
+                error,
+                "listing Domain claims",
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&DomainListJson {
+            origin: session.origin,
+            domains,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    if domains.is_empty() {
+        let add_hint = format!(
+            "{} <DOMAIN>",
+            format_cloud_command("runewarp cloud domain add", &origin, explicit_cloud)
+        );
+        writeln!(
+            stdout,
+            "No customer Domain claims found for {}. Request one with `{add_hint}`.",
+            session.origin
+        )?;
+        return Ok(());
+    }
+
+    writeln!(
+        stdout,
+        "Customer Domain claims for {} ({}):",
+        session.origin,
+        domains.len()
+    )?;
+    for domain in &domains {
+        let mut flags = Vec::new();
+        if domain.expansion_blocked {
+            flags.push("expansion-blocked");
+        }
+        if domain.dispute_frozen {
+            flags.push("disputed/frozen");
+        }
+        if domain.has_pending_enforcement() {
+            flags.push("pending-withdrawal");
+        }
+        let flag_suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", flags.join(", "))
+        };
+        writeln!(
+            stdout,
+            "  {}  v{}  {}  owner={}  proof={}  attachment={}  certificate={}  routing={}{}",
+            domain.id,
+            domain.version,
+            domain.canonical_domain,
+            format_domain_owner_label(domain),
+            domain.proof_state.as_str(),
+            domain.attachment_state.as_str(),
+            domain.certificate_state.as_str(),
+            domain.routing_state.as_str(),
+            flag_suffix
+        )?;
+    }
+    Ok(())
+}
+
+async fn run_domain_show(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudDomainShowArgs,
+) -> CommandResult {
+    let domain_id = validate_domain_id(&args.id)?.to_owned();
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format!(
+        "{} {domain_id}",
+        format_cloud_command("runewarp cloud domain show", &origin, explicit_cloud)
+    );
+    let domain = client
+        .get_domain(&origin, &session.access_token, &domain_id)
+        .await
+        .map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!("inspecting Domain claim `{domain_id}`"),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&DomainShowJson {
+            origin: session.origin,
+            domain,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    write_domain_detail_human(&mut stdout, &session.origin, &domain)?;
+    Ok(())
+}
+
+async fn run_domain_add(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudDomainAddArgs,
+) -> CommandResult {
+    let requested_domain: PublicHostnamePattern = args
+        .domain
+        .parse()
+        .map_err(|_| DomainApiError::InvalidDomainName)?;
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| DomainApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let normalized = requested_domain.to_string();
+    let retry_cmd =
+        format_domain_add_retry_command(&normalized, Some(&request_id), &origin, explicit_cloud);
+    let result = client
+        .add_domain_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &requested_domain,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!("requesting Domain claim for `{normalized}`"),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&DomainAddJson {
+            origin: session.origin,
+            request_id: result.request_id,
+            outcome: result.outcome,
+            domain: result.domain,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match result.outcome {
+        DomainAddOutcome::Created => writeln!(
+            stdout,
+            "Created Domain claim {} for {} (request ID: {}).",
+            result.domain.id, result.domain.canonical_domain, result.request_id
+        )?,
+        DomainAddOutcome::Reused => writeln!(
+            stdout,
+            "Reused existing Domain claim {} for {} (request ID: {}).",
+            result.domain.id, result.domain.canonical_domain, result.request_id
+        )?,
+    }
+    writeln!(stdout)?;
+    write_domain_detail_human(&mut stdout, &session.origin, &result.domain)?;
+    Ok(())
+}
+
+async fn run_domain_verify(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudDomainVerifyArgs,
+) -> CommandResult {
+    let domain_id = validate_domain_id(&args.id)?.to_owned();
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    let (config, _) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let retry_cmd = format!(
+        "{} {domain_id}",
+        format_cloud_command("runewarp cloud domain verify", &origin, explicit_cloud)
+    );
+    let domain = client
+        .verify_domain(&origin, &session.access_token, &domain_id)
+        .await
+        .map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!("verifying Domain claim `{domain_id}`"),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&DomainVerifyJson {
+            origin: session.origin,
+            domain,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "Verification check completed for {} ({}, version {}): proof={}, routing={}.",
+        domain.canonical_domain,
+        domain.id,
+        domain.version,
+        domain.proof_state.as_str(),
+        domain.routing_state.as_str()
+    )?;
+    writeln!(stdout)?;
+    write_domain_detail_human(&mut stdout, &session.origin, &domain)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_domain_release(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudDomainReleaseArgs,
+) -> CommandResult {
+    let domain_id = validate_domain_id(&args.id)?.to_owned();
+    if let Some(expected_version) = args.expected_version {
+        validate_expected_version(expected_version)
+            .map_err(|_| DomainApiError::InvalidExpectedVersion)?;
+    }
+    let supplied_request_id = args.request_id.is_some();
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| DomainApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Domain release", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let initial_retry_cmd = format_domain_release_retry_command(
+        &domain_id,
+        args.expected_version,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(DomainApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_domain_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    let domain = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(DomainApiError::Cancelled.into()),
+        result = client.get_domain(&origin, &session.access_token, &domain_id) => result.map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!("inspecting Domain claim `{domain_id}`"),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if let Some(expected_version) = args.expected_version
+        && domain.version != expected_version
+    {
+        return Err(DomainApiError::VersionConflict.into());
+    }
+
+    if domain.proof_state == DomainProofState::Released {
+        if supplied_request_id {
+            let enforcement = domain.enforcement.unwrap_or(DomainEnforcement::Enforced);
+            if args.json {
+                write_json_stdout(&DomainReleaseJson {
+                    origin: session.origin,
+                    request_id,
+                    enforcement,
+                    domain,
+                })?;
+                return Ok(());
+            }
+            let mut stdout = io::stdout().lock();
+            writeln!(
+                stdout,
+                "Domain claim {} ({}, version {}) is already released (enforcement: {}, request ID: {}).",
+                domain.canonical_domain,
+                domain.id,
+                domain.version,
+                enforcement.as_str(),
+                request_id
+            )?;
+            return Ok(());
+        }
+        return Err(DomainApiError::AlreadyReleased.into());
+    }
+
+    if domain.has_pending_enforcement() {
+        return Err(DomainApiError::PendingEnforcement.into());
+    }
+
+    let retry_cmd = format_domain_release_retry_command(
+        &domain.id,
+        Some(domain.version),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            prompt_block,
+            "You are about to explicitly release this customer Domain claim:"
+        );
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Domain ID:              {} (v{})",
+            domain.id, domain.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Canonical domain:       {}",
+            domain.canonical_domain
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Canonical owner:        {}",
+            format_domain_owner_label(&domain)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Proof state:            {}",
+            domain.proof_state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Attachment state:       {}",
+            domain.attachment_state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Certificate state:      {}",
+            domain.certificate_state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Routing state:          {}",
+            domain.routing_state.display_label()
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Note:                   Releasing relinquishes authority over this claim; Runewarp never edits your DNS or local config."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Domain release", e))?;
+
+    let expected_name = domain.canonical_domain.to_string();
+    write_stderr_prompt(&format!(
+        "Type the canonical domain name ({expected_name}) to confirm releasing claim {} (v{}): ",
+        domain.id, domain.version
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Domain release", e))?
+    {
+        TerminalLineOutcome::Line(line) => line.trim() == expected_name,
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Domain release",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Pre-commit recheck: verify immutable claim ID, version, canonical domain, owner, and state.
+    let rechecked = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(DomainApiError::Cancelled.into()),
+        result = client.get_domain(&origin, &session.access_token, &domain.id) => result.map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!("rechecking Domain claim `{}`", domain.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?,
+    };
+
+    if rechecked.has_pending_enforcement() {
+        return Err(DomainApiError::PendingEnforcement.into());
+    }
+    if rechecked.id != domain.id
+        || rechecked.version != domain.version
+        || rechecked.canonical_domain != domain.canonical_domain
+        || rechecked.canonical_owner.account_id != domain.canonical_owner.account_id
+        || rechecked.proof_state != domain.proof_state
+    {
+        return Err(
+            "Domain release aborted: claim changed while confirming (stale version or state change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = ReleaseDomainSpec {
+        domain_id: &rechecked.id,
+        expected_version: rechecked.version,
+        canonical_domain: &rechecked.canonical_domain,
+        canonical_owner_account_id: &rechecked.canonical_owner.account_id,
+    };
+
+    let released = client
+        .release_domain_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_domain_client_error(
+                error,
+                &format!(
+                    "releasing Domain claim `{}` ({})",
+                    rechecked.id, rechecked.canonical_domain
+                ),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&DomainReleaseJson {
+            origin: session.origin,
+            request_id: released.request_id,
+            enforcement: released.enforcement,
+            domain: released.domain,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match released.enforcement {
+        DomainEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Release saved; enforcement is pending for {} (Domain ID: {}, version {}, request ID: {}).",
+                released.domain.canonical_domain,
+                released.domain.id,
+                released.domain.version,
+                released.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Enforcement: pending (server is completing release enforcement)."
+            )?;
+        }
+        DomainEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Released Domain claim {} (Domain ID: {}, version {}, request ID: {}).",
+                released.domain.canonical_domain,
+                released.domain.id,
+                released.domain.version,
+                released.request_id
+            )?;
+            writeln!(stdout, "  Enforcement: enforced.")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_domain_release(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudDomainReleaseArgs,
+) -> CommandResult {
+    validate_domain_id(&args.id)?;
+    if let Some(expected_version) = args.expected_version {
+        validate_expected_version(expected_version)
+            .map_err(|_| DomainApiError::InvalidExpectedVersion)?;
+    }
+    if let Some(ref req_id) = args.request_id {
+        validate_request_id(req_id).map_err(|_| DomainApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Domain release",
+        EnrollmentError::InteractiveTerminalRequired,
     ))
 }
 

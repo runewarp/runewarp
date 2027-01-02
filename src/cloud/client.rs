@@ -24,6 +24,14 @@ use super::device::{
     VerifiedDeviceAuthorization, encode_device_authorization_request_body,
     parse_and_verify_device_authorization,
 };
+use super::domains::{
+    AddDomainResult, DOMAINS_PATH, DomainApiError, MAX_DOMAIN_RECOVERY_ATTEMPTS, ManagedDomain,
+    ReleaseDomainResult, ReleaseDomainSpec, classify_domain_error, encode_add_domain_request_body,
+    encode_release_domain_request_body, parse_add_domain_response_checked,
+    parse_domain_response_checked, parse_domains_list_response_checked,
+    parse_release_domain_response_checked, parse_verify_domain_response_checked,
+    retry_domain_mutation_with, validate_domain_id,
+};
 use super::endpoints::{
     ENDPOINTS_PATH, EndpointApiError, ManagedEndpoint, classify_endpoint_error,
     encode_rename_endpoint_request_body, encode_retire_endpoint_request_body,
@@ -70,7 +78,7 @@ use super::token::{
     poll_device_token_with,
 };
 use crate::tls_material::load_certificate_chain;
-use crate::{ControlTrust, EndpointIdentity, IdentityKey};
+use crate::{ControlTrust, EndpointIdentity, IdentityKey, PublicHostnamePattern};
 
 /// Maximum response body accepted from management discovery and device endpoints (64 KiB).
 pub const MAX_MANAGEMENT_RESPONSE_BYTES: usize = 64 * 1024;
@@ -867,6 +875,268 @@ impl ManagementClient {
             options,
             || {
                 self.withdraw_gateway_assignment_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    /// Queries `GET /v1/domains` with bearer auth to list customer Domain claims.
+    pub async fn list_domains(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<Vec<ManagedDomain>, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, DOMAINS_PATH, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => parse_domains_list_response_checked(body.as_slice(), Some(token))
+                .map_err(ManagementClientError::DomainApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND => Err(ManagementClientError::DomainApi(
+                classify_domain_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/domains/<id>` with bearer auth to inspect one customer Domain claim by
+    /// immutable ID.
+    pub async fn get_domain(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        domain_id: &str,
+    ) -> Result<ManagedDomain, ManagementClientError> {
+        let valid_id = validate_domain_id(domain_id).map_err(ManagementClientError::DomainApi)?;
+        let path = format!("{DOMAINS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_domain_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                    .map_err(ManagementClientError::DomainApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::LOCKED => Err(ManagementClientError::DomainApi(classify_domain_error(
+                status,
+                body.as_slice(),
+            ))),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    async fn add_domain_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        domain: &PublicHostnamePattern,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<AddDomainResult, ManagementClientError> {
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::DomainApi(DomainApiError::InvalidRequestId))?;
+        let req_body = encode_add_domain_request_body(valid_request_id, domain)
+            .map_err(ManagementClientError::DomainApi)?;
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                DOMAINS_PATH,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED => parse_add_domain_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                domain,
+                Some(token),
+            )
+            .map_err(ManagementClientError::DomainApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::LOCKED => Err(ManagementClientError::DomainApi(classify_domain_error(
+                status,
+                body.as_slice(),
+            ))),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Requests (or idempotently reuses) a customer Domain claim via `POST /v1/domains`, retrying
+    /// uncertain replies (transport error, timeout, or 5xx) while preserving `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_domain_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        domain: &PublicHostnamePattern,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<AddDomainResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::DomainApi(DomainApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_domain_mutation_with(
+            valid_request_id,
+            MAX_DOMAIN_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.add_domain_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    domain,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    /// Triggers server-side DNS verification for an immutable Domain claim via
+    /// `POST /v1/domains/<id>/verify`.
+    pub async fn verify_domain(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        domain_id: &str,
+    ) -> Result<ManagedDomain, ManagementClientError> {
+        let valid_id = validate_domain_id(domain_id).map_err(ManagementClientError::DomainApi)?;
+        let path = format!("{DOMAINS_PATH}/{valid_id}/verify");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::POST, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_verify_domain_response_checked(body.as_slice(), valid_id, Some(token))
+                    .map_err(ManagementClientError::DomainApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::LOCKED => Err(ManagementClientError::DomainApi(classify_domain_error(
+                status,
+                body.as_slice(),
+            ))),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    async fn release_domain_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &ReleaseDomainSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<ReleaseDomainResult, ManagementClientError> {
+        let valid_id =
+            validate_domain_id(spec.domain_id).map_err(ManagementClientError::DomainApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::DomainApi(DomainApiError::InvalidRequestId))?;
+        let req_body = encode_release_domain_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::DomainApi)?;
+        let path = format!("{DOMAINS_PATH}/{valid_id}/release");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_release_domain_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::DomainApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::LOCKED => Err(ManagementClientError::DomainApi(classify_domain_error(
+                status,
+                body.as_slice(),
+            ))),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Explicitly releases a customer Domain claim via `POST /v1/domains/<id>/release`, retrying
+    /// uncertain replies (transport error, timeout, or 5xx) while preserving `request_id` and the
+    /// original immutable claim ID and version.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn release_domain_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &ReleaseDomainSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<ReleaseDomainResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_domain_id(spec.domain_id).map_err(ManagementClientError::DomainApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::DomainApi(DomainApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_domain_mutation_with(
+            valid_request_id,
+            MAX_DOMAIN_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.release_domain_once_tracked(
                     origin,
                     token,
                     valid_request_id,
@@ -1786,6 +2056,7 @@ pub enum ManagementClientError {
     DeviceAuthorization(DeviceAuthorizationValidationError),
     TokenPoll(TokenPollError),
     Api(ManagementApiError),
+    DomainApi(DomainApiError),
     EndpointApi(EndpointApiError),
     GatewayApi(GatewayApiError),
     GrantApi(GrantApiError),
@@ -1830,6 +2101,7 @@ impl fmt::Display for ManagementClientError {
             Self::DeviceAuthorization(error) => write!(formatter, "{error}"),
             Self::TokenPoll(error) => write!(formatter, "{error}"),
             Self::Api(error) => write!(formatter, "{error}"),
+            Self::DomainApi(error) => write!(formatter, "{error}"),
             Self::EndpointApi(error) => write!(formatter, "{error}"),
             Self::GatewayApi(error) => write!(formatter, "{error}"),
             Self::GrantApi(error) => write!(formatter, "{error}"),
@@ -1846,6 +2118,7 @@ impl std::error::Error for ManagementClientError {
             Self::DeviceAuthorization(error) => Some(error),
             Self::TokenPoll(error) => Some(error),
             Self::Api(error) => Some(error),
+            Self::DomainApi(error) => Some(error),
             Self::EndpointApi(error) => Some(error),
             Self::GatewayApi(error) => Some(error),
             Self::GrantApi(error) => Some(error),

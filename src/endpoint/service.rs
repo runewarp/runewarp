@@ -618,6 +618,7 @@ impl LiveServices {
         session_id: u64,
         attempt_generation: u64,
         cert: ValidatedAcmeCertificate,
+        clear_error: bool,
     ) -> InstallOutcome {
         let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
         if state.live_hosting_session != Some(session_id)
@@ -637,9 +638,12 @@ impl LiveServices {
                 return InstallOutcome::Fenced;
             }
             if let ActiveGrantMode::Acme { slot, .. } = &grant.mode {
-                return slot
-                    .0
-                    .install_validated_locked(session_id, attempt_generation, cert);
+                return slot.0.install_validated_locked(
+                    session_id,
+                    attempt_generation,
+                    cert,
+                    clear_error,
+                );
             }
         }
         InstallOutcome::Fenced
@@ -749,9 +753,11 @@ impl LiveServices {
                         serving,
                         challenge,
                     } => {
-                        let acme_challenge =
-                            slot.has_active_challenge().then(|| Arc::clone(challenge));
-                        let challenge_cancelled = slot.challenge_cancelled_receiver();
+                        let (acme_challenge, challenge_cancelled) =
+                            match slot.active_challenge_cancellation() {
+                                Some(rx) => (Some(Arc::clone(challenge)), Some(rx)),
+                                None => (None, None),
+                            };
                         VisitorRoute::Terminate {
                             backend: assigned.backend.clone().into(),
                             proxy: false,
@@ -907,10 +913,14 @@ impl LiveServices {
                             }
                             if grant.backend_address != service.backend_address {
                                 // Fence in-flight ACME work across local backend target changes.
+                                // Only restart ACME if this slot is already confirmed on `sid`;
+                                // a grant paused on disconnect must wait for `publish_for_session`
+                                // on the new hosting session before resuming ACME work.
                                 grant.backend_address = service.backend_address.clone();
                                 if let ActiveGrantMode::Acme { slot, .. } = &grant.mode {
                                     if let (Some(sid), Some(ctx)) =
                                         (live_session, assigned_acme.as_ref())
+                                        && slot.0.is_running_for_session(sid)
                                     {
                                         acme_restarts.push((Arc::clone(&slot.0), ctx.clone(), sid));
                                     } else {
@@ -1447,7 +1457,6 @@ mod tests {
                 pem.as_bytes(),
                 &PublicHostname::from_visitor(host).unwrap(),
                 &roots,
-                None,
                 SystemTime::now(),
             )
             .unwrap()
@@ -1489,7 +1498,7 @@ mod tests {
         // 1. Without a live hosting session, publishing does not authorize ACME installation.
         live.publish_for_session(policy.clone(), None);
         assert_eq!(
-            live.install_validated_acme_cert(1, 1, 1, make_cert("app.example.test")),
+            live.install_validated_acme_cert(1, 1, 1, make_cert("app.example.test"), true),
             InstallOutcome::Fenced
         );
 
@@ -1521,15 +1530,27 @@ mod tests {
         };
         assert_ne!(grant_1, grant_2);
         assert_eq!(
-            live.install_validated_acme_cert(grant_1, sid, gen_1, make_cert("app.example.test")),
+            live.install_validated_acme_cert(
+                grant_1,
+                sid,
+                gen_1,
+                make_cert("app.example.test"),
+                true,
+            ),
             InstallOutcome::Fenced
         );
         assert!(matches!(
-            live.install_validated_acme_cert(grant_2, sid, gen_2, make_cert("app.example.test")),
+            live.install_validated_acme_cert(
+                grant_2,
+                sid,
+                gen_2,
+                make_cert("app.example.test"),
+                true,
+            ),
             InstallOutcome::Installed { .. }
         ));
 
-        // 4. Local backend target change via SIGHUP creates a fresh grant_id and fences grant_2.
+        // 4. Local backend target change via SIGHUP fences grant_2's attempt generation.
         let mut updated = BTreeMap::new();
         updated.insert(
             "web".to_owned(),
@@ -1545,7 +1566,13 @@ mod tests {
         );
         assert!(!live.is_acme_attempt_authorized(grant_2, sid, gen_2));
         assert_eq!(
-            live.install_validated_acme_cert(grant_2, sid, gen_2, make_cert("app.example.test")),
+            live.install_validated_acme_cert(
+                grant_2,
+                sid,
+                gen_2,
+                make_cert("app.example.test"),
+                true,
+            ),
             InstallOutcome::Fenced
         );
         let (grant_3, gen_3) = {
@@ -1559,12 +1586,61 @@ mod tests {
         assert_ne!(gen_2, gen_3);
         assert!(live.is_acme_attempt_authorized(grant_3, sid, gen_3));
 
-        // 5. Switching Service from Terminate to Passthrough via SIGHUP immediately fences grant_3.
+        // 5. Disconnect -> admit new session without snapshot -> SIGHUP backend change must NOT
+        // un-pause ACME until the new session confirms the assignment via `publish_for_session`.
+        drop(session);
+        assert!(!live.is_acme_attempt_authorized(grant_3, sid, gen_3));
+        let session_2 = live.admit_hosting_session();
+        let sid_2 = session_2.session_id();
+        let mut updated_2 = BTreeMap::new();
+        updated_2.insert(
+            "web".to_owned(),
+            ManagedServiceRuntime {
+                backend_address: "127.0.0.1:9091".to_owned(),
+                tls_mode: EndpointTlsMode::Terminate,
+                certificate: None,
+            },
+        );
+        live.replace(
+            ServicesSnapshot::new(Vec::new(), TerminationTlsConfigs::default()),
+            &updated_2,
+        );
+        {
+            let state = live.0.read().unwrap();
+            let grant = state.grants.values().next().unwrap();
+            let ActiveGrantMode::Acme { slot, .. } = &grant.mode else {
+                panic!("expected Acme grant");
+            };
+            assert!(
+                !slot.0.is_running_for_session(sid_2),
+                "SIGHUP backend change must not start ACME before the new session publishes"
+            );
+            assert!(!live.is_acme_attempt_authorized(
+                grant.grant_id,
+                sid_2,
+                slot.0.current_attempt_generation()
+            ));
+        }
+
+        // Confirming on session 2 resumes ACME cleanly.
+        live.publish_for_session(policy.clone(), Some(sid_2));
+        let (grant_4, gen_4) = {
+            let state = live.0.read().unwrap();
+            let grant = state.grants.values().next().unwrap();
+            let ActiveGrantMode::Acme { slot, .. } = &grant.mode else {
+                panic!("expected Acme grant");
+            };
+            assert!(slot.0.is_running_for_session(sid_2));
+            (grant.grant_id, slot.0.current_attempt_generation())
+        };
+        assert!(live.is_acme_attempt_authorized(grant_4, sid_2, gen_4));
+
+        // 6. Switching Service from Terminate to Passthrough via SIGHUP immediately fences grant_4.
         let mut passthrough = BTreeMap::new();
         passthrough.insert(
             "web".to_owned(),
             ManagedServiceRuntime {
-                backend_address: "127.0.0.1:9090".to_owned(),
+                backend_address: "127.0.0.1:9091".to_owned(),
                 tls_mode: EndpointTlsMode::Passthrough,
                 certificate: None,
             },
@@ -1573,13 +1649,19 @@ mod tests {
             ServicesSnapshot::new(Vec::new(), TerminationTlsConfigs::default()),
             &passthrough,
         );
-        assert!(!live.is_acme_attempt_authorized(grant_3, sid, gen_3));
+        assert!(!live.is_acme_attempt_authorized(grant_4, sid_2, gen_4));
         assert_eq!(
-            live.install_validated_acme_cert(grant_3, sid, gen_3, make_cert("app.example.test")),
+            live.install_validated_acme_cert(
+                grant_4,
+                sid_2,
+                gen_4,
+                make_cert("app.example.test"),
+                true,
+            ),
             InstallOutcome::Fenced
         );
 
-        drop(session);
+        drop(session_2);
         live.stop_assigned_acme().await;
     }
 }

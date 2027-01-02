@@ -135,7 +135,9 @@ struct State {
     cert_policy: Mutex<CertPolicy>,
     cert_policies_by_host: Mutex<HashMap<String, CertPolicy>>,
     blocked_hosts: Mutex<std::collections::HashSet<String>>,
-    finalize_barrier: Mutex<Option<FinalizeBarrier>>,
+    finalize_barrier: Mutex<Option<(Option<String>, FinalizeBarrier)>>,
+    challenge_barrier: Mutex<Option<(Option<String>, FinalizeBarrier)>>,
+    cert_downloads_by_host: Mutex<HashMap<String, usize>>,
     accounts: Mutex<Vec<Value>>,
     target: SocketAddr,
 }
@@ -179,6 +181,8 @@ impl FakeCa {
             cert_policies_by_host: Mutex::new(HashMap::new()),
             blocked_hosts: Mutex::new(std::collections::HashSet::new()),
             finalize_barrier: Mutex::new(None),
+            challenge_barrier: Mutex::new(None),
+            cert_downloads_by_host: Mutex::new(HashMap::new()),
             accounts: Mutex::new(Vec::new()),
             target,
         });
@@ -248,6 +252,15 @@ impl FakeCa {
             }
         }
     }
+    pub fn cert_downloads_for(&self, hostname: &str) -> usize {
+        self.state
+            .cert_downloads_by_host
+            .lock()
+            .unwrap()
+            .get(hostname)
+            .copied()
+            .unwrap_or(0)
+    }
     /// Pause the next `/finalize` request after receiving it, returning `(arrived_hostname_rx, release_tx)`.
     pub fn arm_finalize_barrier(
         &self,
@@ -257,7 +270,36 @@ impl FakeCa {
     ) {
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *self.state.finalize_barrier.lock().unwrap() = Some((arrived_tx, release_rx));
+        *self.state.finalize_barrier.lock().unwrap() = Some((None, (arrived_tx, release_rx)));
+        (arrived_rx, release_tx)
+    }
+    /// Pause the next `/finalize` request for `hostname`, returning `(arrived_hostname_rx, release_tx)`.
+    pub fn arm_finalize_barrier_for(
+        &self,
+        hostname: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.finalize_barrier.lock().unwrap() =
+            Some((Some(hostname.to_owned()), (arrived_tx, release_rx)));
+        (arrived_rx, release_tx)
+    }
+    /// Pause the next `/challenge/` request for `hostname` BEFORE validating, while `rustls_acme`
+    /// holds live `acme-tls/1` challenge data on its resolver.
+    pub fn arm_challenge_barrier_for(
+        &self,
+        hostname: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.challenge_barrier.lock().unwrap() =
+            Some((Some(hostname.to_owned()), (arrived_tx, release_rx)));
         (arrived_rx, release_tx)
     }
     /// Whether the first order stalls for 30 seconds (the default, for takeover tests).
@@ -363,6 +405,18 @@ async fn handle(
                 .unwrap()
                 .hostname
                 .clone();
+            let challenge_barrier = {
+                let mut slot = state.challenge_barrier.lock().unwrap();
+                match slot.as_ref() {
+                    Some((None, _)) => slot.take().map(|(_, b)| b),
+                    Some((Some(target), _)) if target == &hostname => slot.take().map(|(_, b)| b),
+                    _ => None,
+                }
+            };
+            if let Some((arrived_tx, release_rx)) = challenge_barrier {
+                let _ = arrived_tx.send(hostname.clone());
+                let _ = release_rx.await;
+            }
             let blocked = state.block_challenges.load(Ordering::SeqCst)
                 || state.blocked_hosts.lock().unwrap().contains(&hostname);
             let outcome = if blocked {
@@ -396,7 +450,14 @@ async fn handle(
                 .unwrap()
                 .hostname
                 .clone();
-            let barrier = state.finalize_barrier.lock().unwrap().take();
+            let barrier = {
+                let mut slot = state.finalize_barrier.lock().unwrap();
+                match slot.as_ref() {
+                    Some((None, _)) => slot.take().map(|(_, b)| b),
+                    Some((Some(target), _)) if target == &hostname => slot.take().map(|(_, b)| b),
+                    _ => None,
+                }
+            };
             if let Some((arrived_tx, release_rx)) = barrier {
                 let _ = arrived_tx.send(hostname.clone());
                 let _ = release_rx.await;
@@ -433,13 +494,16 @@ async fn handle(
                     format!("{}{}", certificate.pem(), state.ca.pem)
                 }
                 CertPolicy::InjectedPrivateKey => {
+                    // Place the injected private key AFTER the certificate chain so rustls-acme's
+                    // parser passes it through and GatedEndpointAcmeCache::store_cert rejects it
+                    // via `UnexpectedPrivateKeyCount(2)`.
                     let extra_key = KeyPair::generate().unwrap();
                     let certificate = csr.signed_by(&state.ca.issuer).unwrap();
                     format!(
                         "{}{}{}",
-                        extra_key.serialize_pem(),
                         certificate.pem(),
-                        state.ca.pem
+                        state.ca.pem,
+                        extra_key.serialize_pem(),
                     )
                 }
                 CertPolicy::ExtraSan(extra) => {
@@ -480,15 +544,18 @@ async fn handle(
                 .certificate = Some(issued_pem);
             order_json(&state, id)
         } else if path.starts_with("/certificate/") {
-            state
-                .orders
+            let (hostname, pem) = {
+                let orders = state.orders.lock().unwrap();
+                let order = orders.get(&id).unwrap();
+                (order.hostname.clone(), order.certificate.clone().unwrap())
+            };
+            *state
+                .cert_downloads_by_host
                 .lock()
                 .unwrap()
-                .get(&id)
-                .unwrap()
-                .certificate
-                .clone()
-                .unwrap()
+                .entry(hostname)
+                .or_insert(0) += 1;
+            pem
         } else {
             order_json(&state, id)
         }

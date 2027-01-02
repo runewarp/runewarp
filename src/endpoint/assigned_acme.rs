@@ -80,6 +80,10 @@ pub(crate) struct AssignedAcmeContext {
     pub(crate) issued_roots: Arc<RootCertStore>,
     pub(crate) clock: Arc<dyn CertificateClock>,
     pub(crate) initial_retry_delay: Duration,
+    /// Serializes disk persistence of assigned ACME certificates so a fenced attempt cannot
+    /// clobber a newer grant's cached material or write for a withdrawn name.
+    /// Lock ordering: `cache_write_lock` -> `LiveServices.0` -> `AssignedAcmeSlot.state`.
+    pub(crate) cache_write_lock: Arc<Mutex<()>>,
 }
 
 impl AssignedAcmeContext {
@@ -94,6 +98,7 @@ impl AssignedAcmeContext {
             issued_roots: Arc::new(issued_roots),
             clock: system_clock(),
             initial_retry_delay: DEFAULT_INITIAL_RETRY_DELAY,
+            cache_write_lock: Arc::new(Mutex::new(())),
         })
     }
 }
@@ -183,13 +188,13 @@ impl AssignedAcmeSlot {
         !state.revoked && state.active_session == Some(session_id)
     }
 
-    pub(crate) fn has_active_challenge(&self) -> bool {
+    /// Return the challenge cancellation receiver if temporary `acme-tls/1` challenge handling is
+    /// currently authorized and active under a single lock acquisition.
+    pub(crate) fn active_challenge_cancellation(&self) -> Option<watch::Receiver<()>> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        !state.revoked && state.active_session.is_some() && state.challenge.is_some()
-    }
-
-    pub(crate) fn challenge_cancelled_receiver(&self) -> Option<watch::Receiver<()>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.revoked || state.active_session.is_none() || state.challenge.is_none() {
+            return None;
+        }
         state.challenge_stop.as_ref().map(watch::Sender::subscribe)
     }
 
@@ -315,12 +320,15 @@ impl AssignedAcmeSlot {
 
     /// Atomically install a validated certificate if this slot's fence state still matches.
     /// Callers must hold `LiveServices`'s lock so grant & hosting-session authority cannot change
-    /// between the check and the swap.
+    /// between the check and the swap. Clears `last_error` when `clear_error` is true (a freshly
+    /// issued/renewed certificate) or when the installed fingerprint changes (first install or
+    /// replacement), preserving active renewal errors across same-cert cache reloads.
     pub(crate) fn install_validated_locked(
         &self,
         session_id: u64,
         attempt_generation: u64,
         cert: ValidatedAcmeCertificate,
+        clear_error: bool,
     ) -> InstallOutcome {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.revoked
@@ -335,7 +343,9 @@ impl AssignedAcmeSlot {
             .is_some_and(|prior| prior.fingerprint == cert.fingerprint);
         let replaced_prior = state.installed.is_some() && !same_fingerprint;
         state.installed = Some(cert);
-        state.last_error = None;
+        if clear_error || !same_fingerprint {
+            state.last_error = None;
+        }
         state.expired_logged_fingerprint = None;
         InstallOutcome::Installed {
             replaced_prior,
@@ -512,10 +522,11 @@ struct GatedEndpointAcmeCache {
     services: LiveServices,
     slot: Arc<AssignedAcmeSlot>,
     roots: Arc<RootCertStore>,
+    cache_write_lock: Arc<Mutex<()>>,
     session_id: u64,
     attempt_generation: u64,
     logged_start: Arc<AtomicBool>,
-    expected_local_spki: Option<Arc<[u8]>>,
+    cached_renewal_due: Arc<AtomicBool>,
 }
 
 impl GatedEndpointAcmeCache {
@@ -562,13 +573,7 @@ impl CertCache for GatedEndpointAcmeCache {
             return Ok(None);
         };
         let now = self.slot.clock.now();
-        match validate_assigned_acme_certificate(
-            &pem,
-            &self.slot.hostname,
-            &self.roots,
-            self.expected_local_spki.as_deref(),
-            now,
-        ) {
+        match validate_assigned_acme_certificate(&pem, &self.slot.hostname, &self.roots, now) {
             Ok(validated) => {
                 let remaining = validated
                     .remaining_at(now)
@@ -579,6 +584,7 @@ impl CertCache for GatedEndpointAcmeCache {
                     })
                     .unwrap_or_else(|| "0s".to_owned());
                 let renewal_due = validated.renewal_due_at(now);
+                self.cached_renewal_due.store(renewal_due, Ordering::SeqCst);
                 let expires_at = validated.expires_at;
                 let canonical = validated.canonical_pem.to_vec();
                 match self.services.install_validated_acme_cert(
@@ -586,6 +592,7 @@ impl CertCache for GatedEndpointAcmeCache {
                     self.session_id,
                     self.attempt_generation,
                     validated,
+                    false,
                 ) {
                     InstallOutcome::Fenced => {
                         self.log_fenced("authority-lost-before-cached-install");
@@ -664,7 +671,6 @@ impl CertCache for GatedEndpointAcmeCache {
             cert,
             &self.slot.hostname,
             &self.roots,
-            self.expected_local_spki.as_deref(),
             self.slot.clock.now(),
         ) {
             Ok(validated) => validated,
@@ -678,15 +684,40 @@ impl CertCache for GatedEndpointAcmeCache {
 
         let expires_at = validated.expires_at;
         let canonical = validated.canonical_pem.clone();
-        if let Err(error) = self
+        let services_for_write = self.services.clone();
+        let grant_id = self.slot.grant_id;
+        let session_id = self.session_id;
+        let attempt_generation = self.attempt_generation;
+        match self
             .inner
-            .store_cert(domains, directory_url, &canonical)
+            .store_cert_guarded(
+                domains,
+                directory_url,
+                &canonical,
+                Arc::clone(&self.cache_write_lock),
+                move || {
+                    services_for_write.is_acme_attempt_authorized(
+                        grant_id,
+                        session_id,
+                        attempt_generation,
+                    )
+                },
+            )
             .await
         {
-            let reason = format!("cert cache store: {error}");
-            self.slot
-                .record_error(self.attempt_generation, &reason, true);
-            return Err(error);
+            Ok(true) => {}
+            Ok(false) => {
+                self.log_fenced("authority-lost-before-cache-write");
+                return Err(io::Error::other(
+                    "ACME persistence fenced: hosting authority or Terminate demand no longer active",
+                ));
+            }
+            Err(error) => {
+                let reason = format!("cert cache store: {error}");
+                self.slot
+                    .record_error(self.attempt_generation, &reason, true);
+                return Err(error);
+            }
         }
 
         match self.services.install_validated_acme_cert(
@@ -694,6 +725,7 @@ impl CertCache for GatedEndpointAcmeCache {
             self.session_id,
             self.attempt_generation,
             validated,
+            true,
         ) {
             InstallOutcome::Fenced => {
                 self.log_fenced("authority-lost-at-atomic-install");
@@ -776,15 +808,17 @@ async fn run_assigned_acme_slot(
             slot.clear_challenge(attempt_generation);
             return;
         }
+        let cached_renewal_due = Arc::new(AtomicBool::new(false));
         let cache = GatedEndpointAcmeCache {
             inner: EndpointAcmeCache::new(ctx.acme.state_directory.clone()),
             services: services.clone(),
             slot: Arc::clone(&slot),
             roots: Arc::clone(&ctx.issued_roots),
+            cache_write_lock: Arc::clone(&ctx.cache_write_lock),
             session_id,
             attempt_generation,
             logged_start: Arc::clone(&logged_start),
-            expected_local_spki: None,
+            cached_renewal_due: Arc::clone(&cached_renewal_due),
         };
         let mut state = AcmeConfig::new_with_client_config(
             [slot.hostname.as_str()],
@@ -819,8 +853,15 @@ async fn run_assigned_acme_slot(
                 return;
             }
             match event {
-                Ok(EventOk::DeployedCachedCert | EventOk::CertCacheStore) => {
+                Ok(EventOk::CertCacheStore) => {
                     backoff = ctx.initial_retry_delay;
+                }
+                Ok(EventOk::DeployedCachedCert) => {
+                    // Only reset retry backoff when the cached cert is outside its renewal window;
+                    // reloading an already-renewal-due cert on retry must preserve exponential backoff.
+                    if !cached_renewal_due.load(Ordering::SeqCst) {
+                        backoff = ctx.initial_retry_delay;
+                    }
                 }
                 Ok(EventOk::DeployedNewCert | EventOk::AccountCacheStore) => {}
                 Err(error) => {
@@ -867,8 +908,6 @@ pub(crate) struct ValidatedAcmeCertificate {
     pub(crate) valid_from: SystemTime,
     pub(crate) expires_at: SystemTime,
     pub(crate) fingerprint: String,
-    #[cfg(test)]
-    pub(crate) public_key_spki: Arc<[u8]>,
 }
 
 impl fmt::Debug for ValidatedAcmeCertificate {
@@ -914,7 +953,6 @@ pub(crate) enum AcmeCertificateValidationError {
     PrivateKeyMustComeFirst,
     MissingCertificateChain,
     MismatchedPrivateKey,
-    UnexpectedLocalPrivateKey,
     InvalidX509(String),
     InvalidSan(String),
     InvalidValidity(String),
@@ -941,9 +979,6 @@ impl fmt::Display for AcmeCertificateValidationError {
             Self::MismatchedPrivateKey => {
                 f.write_str("ACME certificate public key does not match the local private key")
             }
-            Self::UnexpectedLocalPrivateKey => {
-                f.write_str("ACME certificate does not match the expected local private key")
-            }
             Self::InvalidX509(reason) => write!(f, "ACME leaf X.509 parsing failed: {reason}"),
             Self::InvalidSan(reason) => write!(f, "ACME leaf SAN check failed: {reason}"),
             Self::InvalidValidity(reason) => write!(f, "ACME leaf validity check failed: {reason}"),
@@ -964,7 +999,10 @@ impl fmt::Display for AcmeCertificateValidationError {
 impl std::error::Error for AcmeCertificateValidationError {}
 
 /// Validate an assigned Endpoint ACME certificate PEM bundle before persisting or installing it:
-/// 1. Expected local private key (single private key first, matches leaf SPKI and optional expected SPKI)
+/// 1. Expected local private key: `rustls-acme` generates the CSR private key locally and prepends
+///    it before the CA certificate chain, so requiring a single leading PKCS#8 ECDSA `PRIVATE KEY`
+///    block and verifying `CertifiedKey::keys_match()` binds the leaf to that local key and rejects
+///    injected extra private keys or key formats that `rustls-acme` cannot reload from cache.
 /// 2. Sole DNS SAN matching the exact assigned hostname
 /// 3. Current validity window (`not_before <= now < not_after`)
 /// 4. Non-CA server leaf (no `cA=true`, no `keyCertSign`/`cRLSign`, serverAuth EKU if EKU present)
@@ -973,7 +1011,6 @@ pub(crate) fn validate_assigned_acme_certificate(
     pem: &[u8],
     expected_hostname: &PublicHostname,
     roots: &Arc<RootCertStore>,
-    expected_local_spki: Option<&[u8]>,
     now: SystemTime,
 ) -> Result<ValidatedAcmeCertificate, AcmeCertificateValidationError> {
     if pem.len() > MAX_ACME_PEM_BYTES {
@@ -1009,9 +1046,14 @@ pub(crate) fn validate_assigned_acme_certificate(
             + end_marker.len();
         let block = &rest[begin_pos..block_total_end];
         match label {
-            "PRIVATE KEY" | "EC PRIVATE KEY" | "RSA PRIVATE KEY" => {
+            "PRIVATE KEY" => {
                 first_block_is_key.get_or_insert(true);
                 private_key_blocks.push(block);
+            }
+            "EC PRIVATE KEY" | "RSA PRIVATE KEY" => {
+                return Err(AcmeCertificateValidationError::InvalidPem(format!(
+                    "ACME private key must use PKCS#8 `PRIVATE KEY` format, not `{label}`"
+                )));
             }
             "CERTIFICATE" => {
                 first_block_is_key.get_or_insert(false);
@@ -1040,6 +1082,11 @@ pub(crate) fn validate_assigned_acme_certificate(
 
     let private_key = PrivateKeyDer::from_pem_slice(private_key_blocks[0].as_bytes())
         .map_err(|error| AcmeCertificateValidationError::InvalidPem(error.to_string()))?;
+    if !matches!(private_key, PrivateKeyDer::Pkcs8(_)) {
+        return Err(AcmeCertificateValidationError::InvalidPem(
+            "ACME private key must be PKCS#8 ECDSA".to_owned(),
+        ));
+    }
     let mut chain = Vec::with_capacity(cert_blocks.len());
     for block in &cert_blocks {
         let cert = CertificateDer::from_pem_slice(block.as_bytes())
@@ -1050,6 +1097,11 @@ pub(crate) fn validate_assigned_acme_certificate(
     let certified_key =
         CertifiedKey::from_der(chain.clone(), private_key, &crate::crypto::provider())
             .map_err(|_| AcmeCertificateValidationError::MismatchedPrivateKey)?;
+    if certified_key.key.algorithm() != rustls::SignatureAlgorithm::ECDSA {
+        return Err(AcmeCertificateValidationError::InvalidPem(
+            "ACME private key must be ECDSA".to_owned(),
+        ));
+    }
     certified_key
         .keys_match()
         .map_err(|_| AcmeCertificateValidationError::MismatchedPrivateKey)?;
@@ -1061,13 +1113,6 @@ pub(crate) fn validate_assigned_acme_certificate(
         return Err(AcmeCertificateValidationError::InvalidX509(
             "trailing bytes after leaf X.509 DER".to_owned(),
         ));
-    }
-
-    let leaf_spki = parsed.public_key().raw;
-    if let Some(expected_spki) = expected_local_spki
-        && leaf_spki != expected_spki
-    {
-        return Err(AcmeCertificateValidationError::UnexpectedLocalPrivateKey);
     }
 
     // Check sole DNS SAN matching exact assigned hostname.
@@ -1198,8 +1243,6 @@ pub(crate) fn validate_assigned_acme_certificate(
         valid_from,
         expires_at,
         fingerprint,
-        #[cfg(test)]
-        public_key_spki: leaf_spki.to_vec().into(),
     })
 }
 
@@ -1211,12 +1254,15 @@ mod tests {
 
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType,
+        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256, SanType,
     };
     use rustls::RootCertStore;
     use time::OffsetDateTime;
 
-    use super::{AcmeCertificateValidationError, validate_assigned_acme_certificate};
+    use super::{
+        AcmeCertificateValidationError, AssignedAcmeSlot, InstallOutcome, system_clock,
+        validate_assigned_acme_certificate,
+    };
     use crate::PublicHostname;
 
     struct TestCa {
@@ -1269,29 +1315,26 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_trusted_exact_leaf_matching_expected_local_key() {
+    fn accepts_valid_trusted_exact_leaf_matching_local_key() {
         let ca = TestCa::new();
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let chain = ca.sign_leaf(&key, valid_params(&["app.example.test"]));
         let pem = pem_bundle(&key, &chain);
-        let expected_spki = key.subject_public_key_info();
 
         let validated = validate_assigned_acme_certificate(
             &pem,
             &hostname("app.example.test"),
             &ca.roots,
-            Some(&expected_spki),
             SystemTime::now(),
         )
         .expect("valid certificate should pass");
 
         assert!(validated.is_valid_at(SystemTime::now()));
         assert!(!validated.fingerprint.is_empty());
-        assert_eq!(validated.public_key_spki.as_ref(), expected_spki.as_slice());
     }
 
     #[test]
-    fn rejects_mismatched_key_unexpected_local_key_and_extra_private_key() {
+    fn rejects_mismatched_key_non_pkcs8_ecdsa_keys_and_extra_private_key() {
         let ca = TestCa::new();
         let csr_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let other_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
@@ -1303,40 +1346,23 @@ mod tests {
             &mismatched,
             &hostname("app.example.test"),
             &ca.roots,
-            None,
             SystemTime::now(),
         )
         .unwrap_err();
         assert_eq!(err, AcmeCertificateValidationError::MismatchedPrivateKey);
 
-        // Valid pair, but does not match the expected local private key SPKI.
-        let valid_other = pem_bundle(&other_key, &chain_for_other);
-        let err = validate_assigned_acme_certificate(
-            &valid_other,
-            &hostname("app.example.test"),
-            &ca.roots,
-            Some(&csr_key.subject_public_key_info()),
-            SystemTime::now(),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            AcmeCertificateValidationError::UnexpectedLocalPrivateKey
-        );
-
-        // Injected second private key inside downloaded CA response.
+        // Injected second private key after the certificate chain inside CA response.
         let injected = format!(
             "{}\n{}\n{}",
-            csr_key.serialize_pem(),
             other_key.serialize_pem(),
-            chain_for_other
+            chain_for_other,
+            csr_key.serialize_pem(),
         )
         .into_bytes();
         let err = validate_assigned_acme_certificate(
             &injected,
             &hostname("app.example.test"),
             &ca.roots,
-            None,
             SystemTime::now(),
         )
         .unwrap_err();
@@ -1344,6 +1370,39 @@ mod tests {
             err,
             AcmeCertificateValidationError::UnexpectedPrivateKeyCount(2)
         );
+
+        // Non-ECDSA PKCS#8 RSA key (rustls-acme requires PKCS#8 ECDSA and would fail CachedCertParse).
+        let rsa_key = KeyPair::generate_for(&PKCS_RSA_SHA256).unwrap();
+        let rsa_chain = ca.sign_leaf(&rsa_key, valid_params(&["app.example.test"]));
+        let rsa_pem = pem_bundle(&rsa_key, &rsa_chain);
+        assert!(matches!(
+            validate_assigned_acme_certificate(
+                &rsa_pem,
+                &hostname("app.example.test"),
+                &ca.roots,
+                SystemTime::now(),
+            ),
+            Err(AcmeCertificateValidationError::InvalidPem(_))
+        ));
+
+        // SEC1 `EC PRIVATE KEY` PEM header is rejected so cached certs cannot trap rustls-acme.
+        let sec1_pem = format!(
+            "{}\n{}",
+            other_key
+                .serialize_pem()
+                .replace("PRIVATE KEY", "EC PRIVATE KEY"),
+            chain_for_other
+        )
+        .into_bytes();
+        assert!(matches!(
+            validate_assigned_acme_certificate(
+                &sec1_pem,
+                &hostname("app.example.test"),
+                &ca.roots,
+                SystemTime::now(),
+            ),
+            Err(AcmeCertificateValidationError::InvalidPem(_))
+        ));
     }
 
     #[test]
@@ -1364,7 +1423,6 @@ mod tests {
                 &multi,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidSan(_))
@@ -1377,7 +1435,6 @@ mod tests {
                 &wildcard,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidSan(_))
@@ -1393,7 +1450,6 @@ mod tests {
                 &wrong,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidSan(_))
@@ -1410,7 +1466,6 @@ mod tests {
                 &ip_bundle,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidSan(_))
@@ -1431,7 +1486,6 @@ mod tests {
                 &expired_pem,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidValidity(_))
@@ -1446,7 +1500,6 @@ mod tests {
                 &future_pem,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::InvalidValidity(_))
@@ -1463,7 +1516,6 @@ mod tests {
                 &good,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 far_future,
             ),
             Err(AcmeCertificateValidationError::InvalidValidity(_))
@@ -1484,7 +1536,6 @@ mod tests {
                 &ca_leaf_pem,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             )
             .unwrap_err(),
@@ -1500,7 +1551,6 @@ mod tests {
                 &key_cert_sign_pem,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             )
             .unwrap_err(),
@@ -1516,7 +1566,6 @@ mod tests {
                 &client_only_pem,
                 &hostname("app.example.test"),
                 &ca.roots,
-                None,
                 SystemTime::now(),
             )
             .unwrap_err(),
@@ -1539,7 +1588,6 @@ mod tests {
                 &untrusted_pem,
                 &hostname("app.example.test"),
                 &trusted_ca.roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::UntrustedChain(_))
@@ -1552,10 +1600,87 @@ mod tests {
                 &untrusted_pem,
                 &hostname("app.example.test"),
                 &prod_roots,
-                None,
                 SystemTime::now(),
             ),
             Err(AcmeCertificateValidationError::UntrustedChain(_))
         ));
+    }
+
+    #[test]
+    fn reloading_same_cached_cert_preserves_last_error_until_replaced() {
+        let ca = TestCa::new();
+        let key1 = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert1 = validate_assigned_acme_certificate(
+            &pem_bundle(
+                &key1,
+                &ca.sign_leaf(&key1, valid_params(&["app.example.test"])),
+            ),
+            &hostname("app.example.test"),
+            &ca.roots,
+            SystemTime::now(),
+        )
+        .unwrap();
+        let key2 = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert2 = validate_assigned_acme_certificate(
+            &pem_bundle(
+                &key2,
+                &ca.sign_leaf(&key2, valid_params(&["app.example.test"])),
+            ),
+            &hostname("app.example.test"),
+            &ca.roots,
+            SystemTime::now(),
+        )
+        .unwrap();
+
+        let handles = AssignedAcmeSlot::create(
+            hostname("app.example.test"),
+            "web".to_owned(),
+            1,
+            system_clock(),
+        );
+        {
+            let mut state = handles.slot.state.lock().unwrap();
+            state.active_session = Some(1);
+            state.attempt_generation = 1;
+        }
+        assert_eq!(
+            handles
+                .slot
+                .install_validated_locked(1, 1, cert1.clone(), false),
+            InstallOutcome::Installed {
+                replaced_prior: false,
+                same_fingerprint: false,
+            }
+        );
+        handles
+            .slot
+            .record_error(1, "renewal challenge blocked", false);
+        assert_eq!(
+            handles.slot.status().last_error.as_deref(),
+            Some("renewal challenge blocked")
+        );
+
+        // Reloading the same cached cert on retry keeps last_error visible.
+        assert_eq!(
+            handles.slot.install_validated_locked(1, 1, cert1, false),
+            InstallOutcome::Installed {
+                replaced_prior: false,
+                same_fingerprint: true,
+            }
+        );
+        assert_eq!(
+            handles.slot.status().last_error.as_deref(),
+            Some("renewal challenge blocked")
+        );
+
+        // Installing a new replacement cert clears last_error.
+        assert_eq!(
+            handles.slot.install_validated_locked(1, 1, cert2, true),
+            InstallOutcome::Installed {
+                replaced_prior: true,
+                same_fingerprint: false,
+            }
+        );
+        assert_eq!(handles.slot.status().last_error, None);
     }
 }

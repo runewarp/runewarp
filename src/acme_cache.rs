@@ -57,6 +57,41 @@ impl EndpointAcmeCache {
         .await
         .map_err(io::Error::other)?
     }
+
+    /// Persist a certificate only if `is_authorized()` still holds inside `write_lock` immediately
+    /// before touching disk. Returns `Ok(true)` if written, `Ok(false)` if fenced.
+    pub(crate) async fn store_cert_guarded<F>(
+        &self,
+        domains: &[String],
+        directory_url: &str,
+        cert: &[u8],
+        write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+        is_authorized: F,
+    ) -> io::Result<bool>
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let directory = self.directory.clone();
+        let file_name = cert_file_name(domains, directory_url);
+        let contents = cert.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _guard = write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !is_authorized() {
+                return Ok(false);
+            }
+            create_directory(&directory, PRIVATE_DIRECTORY_MODE)?;
+            replace_file_atomically_with_mode(
+                &directory.join(file_name),
+                &contents,
+                PRIVATE_FILE_MODE,
+            )?;
+            Ok(true)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
 }
 
 /// The `DirCache` account file name for `contacts` at `directory_url`.

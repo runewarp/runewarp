@@ -687,22 +687,47 @@ async fn invalid_ca_replacements_are_rejected_and_preserve_last_valid_material()
     let fake_ca = FakeCa::new(authority, relay.visitor_addr).await;
     fake_ca.stall_first_order(false);
 
-    // First certificate is valid for 60s and already inside the renewal window (not_before = -180s),
+    // First certificates are valid for 60s and already inside the renewal window (not_before = -180s),
     // so renewal runs immediately while v1 remains valid for the entire test.
     fake_ca.set_cert_policy(CertPolicy::ValidityOffset {
         not_before_secs: -180,
         not_after_secs: 60,
     });
 
+    let cases: [(&str, CertPolicy); 8] = [
+        ("wrong-key.example.test", CertPolicy::WrongKey),
+        ("injected-key.example.test", CertPolicy::InjectedPrivateKey),
+        (
+            "extra-san.example.test",
+            CertPolicy::ExtraSan("extra.example.test".to_owned()),
+        ),
+        (
+            "wildcard-san.example.test",
+            CertPolicy::WildcardSan("*.example.test".to_owned()),
+        ),
+        (
+            "expired-repl.example.test",
+            CertPolicy::ValidityOffset {
+                not_before_secs: -3600,
+                not_after_secs: -60,
+            },
+        ),
+        ("ca-leaf.example.test", CertPolicy::CaLeaf),
+        ("client-eku.example.test", CertPolicy::ClientOnlyEku),
+        ("untrusted.example.test", CertPolicy::UntrustedIssuer),
+    ];
+
     let web_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let material = generate_control_mtls_material("assigned-acme-validation");
+    let assignments: Vec<_> = cases
+        .iter()
+        .map(|(host, _)| json!({"hostname": host, "service": "web", "certificate_source": "acme"}))
+        .collect();
     let input = json!({
         "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
         "routing": {
             "policy": "assignment_only",
-            "assignments": [
-                {"hostname": "checked.example.test", "service": "web", "certificate_source": "acme"}
-            ]
+            "assignments": assignments
         }
     });
     let control = FakeControl::start(&material, &[(&identity_key.to_pem(), input)]).await;
@@ -739,69 +764,57 @@ visitor-tls = "terminate"
     )
     .unwrap();
 
-    // Pause the second order so we can switch policies deterministically after v1 is confirmed!
     let endpoint = RunningEndpoint::start(&config_path).await;
     await_converged(&control, "rev-1").await;
 
-    let (_v1, _b1, v1_der) = wait_for_tls_visit(
-        relay.visitor_addr,
-        "checked.example.test",
-        &ca_pem,
-        &web_backend,
-    )
-    .await;
+    // Confirm valid v1 cert is active on every hostname.
+    let mut v1_ders = std::collections::HashMap::new();
+    for (host, _) in &cases {
+        let (_v1, _b1, der) =
+            wait_for_tls_visit(relay.visitor_addr, host, &ca_pem, &web_backend).await;
+        v1_ders.insert((*host).to_owned(), der);
+    }
 
-    // Test every invalid replacement class through the real ACME protocol path; each must be
-    // rejected while preserving v1!
-    for bad_policy in [
-        CertPolicy::WrongKey,
-        CertPolicy::InjectedPrivateKey,
-        CertPolicy::ExtraSan("extra.example.test".to_owned()),
-        CertPolicy::WildcardSan("*.example.test".to_owned()),
-        CertPolicy::ValidityOffset {
-            not_before_secs: -3600,
-            not_after_secs: -60,
-        },
-        CertPolicy::CaLeaf,
-        CertPolicy::ClientOnlyEku,
-        CertPolicy::UntrustedIssuer,
-    ] {
-        let before_orders = fake_ca.orders();
-        fake_ca.set_cert_policy(bad_policy.clone());
-        timeout(STEP, async {
-            while fake_ca.orders() <= before_orders {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+    // Switch each hostname to its own invalid replacement policy and record download baseline.
+    let mut download_baselines = std::collections::HashMap::new();
+    for (host, bad_policy) in &cases {
+        fake_ca.set_host_cert_policy(host, Some(bad_policy.clone()));
+        download_baselines.insert((*host).to_owned(), fake_ca.cert_downloads_for(host));
+    }
+
+    // Wait deterministically until every hostname has downloaded a replacement under its bad policy.
+    timeout(STEP, async {
+        loop {
+            if cases
+                .iter()
+                .all(|(host, _)| fake_ca.cert_downloads_for(host) > download_baselines[*host])
+            {
+                return;
             }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("expected renewal attempt under {bad_policy:?}"));
-        // Give store_cert validation a moment to reject the bad cert.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (_v, _b, served_der) = wait_for_tls_visit(
-            relay.visitor_addr,
-            "checked.example.test",
-            &ca_pem,
-            &web_backend,
-        )
-        .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("every invalid-replacement hostname should attempt renewal and download bad cert");
+
+    // Verify every single invalid replacement class was rejected and preserved its exact v1 cert.
+    for (host, bad_policy) in &cases {
+        let (_v, _b, served_der) =
+            wait_for_tls_visit(relay.visitor_addr, host, &ca_pem, &web_backend).await;
         assert_eq!(
-            served_der, v1_der,
-            "invalid replacement {bad_policy:?} must be rejected and preserve last valid cert v1"
+            served_der, v1_ders[*host],
+            "invalid replacement {bad_policy:?} on {host} must be rejected and preserve v1"
         );
     }
 
-    // Now return a valid normal 90-day certificate -> atomic replacement swaps in v2!
-    fake_ca.set_cert_policy(CertPolicy::Normal);
+    // Restore valid normal 90-day issuance on one hostname -> atomic replacement swaps in v2!
+    let target = "wrong-key.example.test";
+    fake_ca.set_host_cert_policy(target, Some(CertPolicy::Normal));
     let v2_der = timeout(STEP, async {
         loop {
-            if let Ok((_v, _b, der)) = try_tls_visit(
-                relay.visitor_addr,
-                "checked.example.test",
-                &ca_pem,
-                &web_backend,
-            )
-            .await
-                && der != v1_der
+            if let Ok((_v, _b, der)) =
+                try_tls_visit(relay.visitor_addr, target, &ca_pem, &web_backend).await
+                && der != v1_ders[target]
             {
                 return der;
             }
@@ -810,9 +823,220 @@ visitor-tls = "terminate"
     })
     .await
     .expect("valid replacement must atomically replace v1");
-    assert_ne!(v2_der, v1_der);
+    assert_ne!(v2_der, v1_ders[target]);
 
     endpoint.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_failure_on_renewal_due_cached_cert_preserves_backoff_and_last_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity_key = IdentityKey::generate().unwrap();
+    let identity = identity_key.endpoint_identity();
+    let key_path = dir.path().join("identity.key");
+    fs::write(&key_path, identity_key.to_pem()).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let relay = start_relay(&identity, &["*.example.test"]).await;
+    let authority = Authority::new();
+    let ca_pem = authority.pem.clone();
+    fs::write(dir.path().join("acme-ca.pem"), &ca_pem).unwrap();
+    let fake_ca = FakeCa::new(authority, relay.visitor_addr).await;
+    fake_ca.stall_first_order(false);
+    // Valid for 60s and immediately renewal-due (not_before = -180s).
+    fake_ca.set_cert_policy(CertPolicy::ValidityOffset {
+        not_before_secs: -180,
+        not_after_secs: 60,
+    });
+
+    let web_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let material = generate_control_mtls_material("assigned-acme-backoff");
+    let relay_addr = format!("localhost:{}", relay.tunnel_addr.port());
+    let empty_input = json!({
+        "relays": [relay_addr],
+        "routing": {
+            "policy": "assignment_only",
+            "assignments": []
+        }
+    });
+    let granted_input = json!({
+        "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+        "routing": {
+            "policy": "assignment_only",
+            "assignments": [
+                {"hostname": "backoff.example.test", "service": "web", "certificate_source": "acme"}
+            ]
+        }
+    });
+    let control = FakeControl::start(&material, &[(&identity_key.to_pem(), empty_input)]).await;
+    fs::write(
+        dir.path().join("relay-control-ca.pem"),
+        format!("{}{}", relay.cert_pem, material.ca_cert_pem),
+    )
+    .unwrap();
+    write_private_dir(&dir.path().join("acme-state"));
+
+    let config_path = dir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"control = "localhost:{}"
+ca-file = "relay-control-ca.pem"
+identity-key = "identity.key"
+
+[acme]
+directory = "{}"
+directory-ca-file = "acme-ca.pem"
+state-dir = "acme-state"
+
+[[service]]
+name = "web"
+managed-hostnames = true
+backend = "tcp://{}"
+visitor-tls = "terminate"
+"#,
+            control.port,
+            fake_ca.directory,
+            web_backend.local_addr().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let settings = load_endpoint_config(&config_path).unwrap();
+    let instance = runewarp::EndpointInstancePrep::prepare(&settings)
+        .await
+        .unwrap();
+    let settings_arc = Arc::new(settings.clone());
+    let inst_for_factory = Arc::clone(&instance);
+    let factory: runewarp::AddressWorkerFactory = Arc::new(move |relay_address, control| {
+        let dial = Arc::new(runewarp::EndpointTunnelAttempt::new(
+            Arc::clone(&settings_arc),
+            Arc::clone(&inst_for_factory),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        ));
+        Box::pin(async move {
+            runewarp::run_address_worker(
+                relay_address,
+                control,
+                dial,
+                Arc::new(runewarp::SilentAddressWorkerHooks),
+                runewarp::FixedBackoff(Duration::from_millis(50)),
+            )
+            .await
+        })
+    });
+    let (mut controller, adapter) = runewarp::AddressController::for_managed(factory);
+    let mut adapter = adapter.with_instance(&instance);
+    let shutdown = controller.shutdown_handle();
+    let ctrl_task = tokio::spawn(async move { controller.run().await });
+
+    let control_cfg = settings.control.as_ref().unwrap();
+    let mut session = runewarp::ManagedSession::new(
+        control_cfg.address.clone(),
+        runewarp::ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+        runewarp::SessionMaterial {
+            control_hostname: control_cfg.address.hostname().as_str().to_owned(),
+            trust: control_cfg.trust.clone(),
+            identity: runewarp::ControlRoleIdentityMaterial::endpoint(
+                settings.identity_key.clone(),
+            ),
+        },
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let sess_task = tokio::spawn(async move {
+        let _ = session
+            .run(&mut adapter, |_| async {}, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    await_converged(&control, "rev-1").await;
+    control.update_input(&identity, "rev-2", granted_input);
+    await_revision(&control, "rev-2").await;
+
+    // Wait for v1 to install, then block renewals on this host.
+    let _ = wait_for_tls_visit(
+        relay.visitor_addr,
+        "backoff.example.test",
+        &ca_pem,
+        &web_backend,
+    )
+    .await;
+    fake_ca.set_host_blocked("backoff.example.test", true);
+
+    // Wait until the Endpoint observes and records the first renewal failure error, then snapshot
+    // the active valid certificate DER (which must remain preserved across all failed retries).
+    let first_failure_orders = timeout(STEP, async {
+        loop {
+            if let Some(status) = instance
+                .certificate_statuses()
+                .into_iter()
+                .find(|s| s.public_hostname.to_string() == "backoff.example.test")
+                && status.last_error.is_some()
+            {
+                return fake_ca.orders();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first renewal failure should be recorded in local certificate diagnostics");
+    let (_v_before, _b_before, preserved_der) = wait_for_tls_visit(
+        relay.visitor_addr,
+        "backoff.example.test",
+        &ca_pem,
+        &web_backend,
+    )
+    .await;
+
+    // Verify last_error stays set across same-cert cache reloads and backoff grows (1s + 2s >= 2.5s).
+    let t0 = std::time::Instant::now();
+    timeout(STEP, async {
+        loop {
+            if fake_ca.orders() >= first_failure_orders + 2 {
+                return;
+            }
+            let status = instance
+                .certificate_statuses()
+                .into_iter()
+                .find(|s| s.public_hostname.to_string() == "backoff.example.test")
+                .expect("backoff.example.test status must exist");
+            assert!(
+                status.ready,
+                "valid cert must remain ready during renewal failure"
+            );
+            assert!(
+                status.last_error.is_some(),
+                "last_error must remain populated across same-cert cache reloads during renewal failure"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("two consecutive renewal retries should occur");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2500),
+        "exponential backoff (1s then 2s) must not reset to 1s on DeployedCachedCert; elapsed={elapsed:?}"
+    );
+
+    // Last valid cert still serves uninterrupted.
+    let (_v2, _b2, still_valid) = wait_for_tls_visit(
+        relay.visitor_addr,
+        "backoff.example.test",
+        &ca_pem,
+        &web_backend,
+    )
+    .await;
+    assert_eq!(still_valid, preserved_der);
+
+    let _ = stop_tx.send(());
+    shutdown.request();
+    let _ = timeout(STEP, sess_task).await;
+    let _ = timeout(STEP, ctrl_task).await;
+    instance.stop_acme().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -896,10 +1120,14 @@ visitor-tls = "terminate"
     )
     .await;
 
-    // 2. Hosting session disconnect: pause `pending.example.test` mid-finalize, disconnect Control,
-    // verify challenge handling stops immediately, release finalize -> fenced (never installs!),
-    // while `steady.example.test` keeps serving ordinary TLS!
-    let (arrived_rx, release_tx) = fake_ca.arm_finalize_barrier();
+    // 2. Live TLS-ALPN-01 challenge removal + mid-finalize fencing on hosting session disconnect:
+    // 2a. Pause `chal-disc.example.test` inside `/challenge/` while live challenge_data is active,
+    // observe `acme-tls/1` succeeding BEFORE disconnect, then disconnect Control -> challenge stops
+    // immediately while already-installed `steady.example.test` keeps serving ordinary TLS!
+    let (chal_disc_arrived, chal_disc_release) =
+        fake_ca.arm_challenge_barrier_for("chal-disc.example.test");
+    let (fin_disc_arrived, fin_disc_release) =
+        fake_ca.arm_finalize_barrier_for("pending.example.test");
     control.update_input(
         &identity,
         "rev-2",
@@ -909,16 +1137,26 @@ visitor-tls = "terminate"
                 "policy": "assignment_only",
                 "assignments": [
                     {"hostname": "steady.example.test", "service": "web", "certificate_source": "acme"},
+                    {"hostname": "chal-disc.example.test", "service": "web", "certificate_source": "acme"},
                     {"hostname": "pending.example.test", "service": "web", "certificate_source": "acme"}
                 ]
             }
         }),
     );
-    let arrived_host = timeout(STEP, arrived_rx)
-        .await
-        .expect("pending.example.test should reach /finalize")
-        .unwrap();
-    assert_eq!(arrived_host, "pending.example.test");
+    assert_eq!(
+        timeout(STEP, chal_disc_arrived).await.unwrap().unwrap(),
+        "chal-disc.example.test"
+    );
+    assert_eq!(
+        timeout(STEP, fin_disc_arrived).await.unwrap().unwrap(),
+        "pending.example.test"
+    );
+    assert!(
+        observe_acme_challenge_for(relay.visitor_addr, "chal-disc.example.test")
+            .await
+            .is_ok(),
+        "live TLS-ALPN-01 challenge must be active before hosting session disconnect"
+    );
 
     // Drop hosting session and keep Control refusing reconnects.
     control.set_reject_connects(true);
@@ -934,20 +1172,15 @@ visitor-tls = "terminate"
 
     // Temporary TLS-ALPN-01 challenge handling must be removed immediately on disconnect.
     assert!(
-        observe_acme_challenge_for(relay.visitor_addr, "pending.example.test")
+        observe_acme_challenge_for(relay.visitor_addr, "chal-disc.example.test")
             .await
             .is_err(),
-        "TLS-ALPN-01 challenge handling must stop immediately on hosting session disconnect"
+        "live TLS-ALPN-01 challenge handling must stop immediately on hosting session disconnect"
     );
-    assert!(
-        observe_acme_challenge_for(relay.visitor_addr, "steady.example.test")
-            .await
-            .is_err(),
-        "TLS-ALPN-01 challenge handling must be absent on disconnect"
-    );
+    let _ = chal_disc_release.send(());
 
     // Release the paused finalize response -> must be fenced and never install!
-    let _ = release_tx.send(());
+    let _ = fin_disc_release.send(());
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_tls_fails(relay.visitor_addr, "pending.example.test", &ca_pem).await;
 
@@ -971,10 +1204,11 @@ visitor-tls = "terminate"
     )
     .await;
 
-    // 3. Withdrawal + identical regrant fencing:
-    // Pause `regrant.example.test` at finalize -> withdraw -> release old finalize (must be fenced!)
-    // -> regrant identical `(regrant.example.test, web, acme)` -> issues cleanly on new grant!
-    let (regrant_arrived, regrant_release) = fake_ca.arm_finalize_barrier();
+    // 3. Withdrawal (live challenge removal + mid-finalize fencing) + identical regrant fencing:
+    let (chal_wd_arrived, chal_wd_release) =
+        fake_ca.arm_challenge_barrier_for("chal-withdraw.example.test");
+    let (regrant_arrived, regrant_release) =
+        fake_ca.arm_finalize_barrier_for("regrant.example.test");
     control.update_input(
         &identity,
         "rev-3",
@@ -984,17 +1218,28 @@ visitor-tls = "terminate"
                 "policy": "assignment_only",
                 "assignments": [
                     {"hostname": "steady.example.test", "service": "web", "certificate_source": "acme"},
+                    {"hostname": "chal-withdraw.example.test", "service": "web", "certificate_source": "acme"},
                     {"hostname": "regrant.example.test", "service": "web", "certificate_source": "acme"}
                 ]
             }
         }),
     );
     assert_eq!(
+        timeout(STEP, chal_wd_arrived).await.unwrap().unwrap(),
+        "chal-withdraw.example.test"
+    );
+    assert_eq!(
         timeout(STEP, regrant_arrived).await.unwrap().unwrap(),
         "regrant.example.test"
     );
+    assert!(
+        observe_acme_challenge_for(relay.visitor_addr, "chal-withdraw.example.test")
+            .await
+            .is_ok(),
+        "live TLS-ALPN-01 challenge must be active before hostname withdrawal"
+    );
 
-    // Withdraw `regrant.example.test`.
+    // Withdraw `chal-withdraw.example.test` and `regrant.example.test`.
     control.update_input(
         &identity,
         "rev-4",
@@ -1010,11 +1255,12 @@ visitor-tls = "terminate"
     );
     await_revision(&control, "rev-4").await;
     assert!(
-        observe_acme_challenge_for(relay.visitor_addr, "regrant.example.test")
+        observe_acme_challenge_for(relay.visitor_addr, "chal-withdraw.example.test")
             .await
             .is_err(),
-        "challenge handling must stop immediately on hostname withdrawal"
+        "live challenge handling must stop immediately on hostname withdrawal"
     );
+    let _ = chal_wd_release.send(());
     let _ = regrant_release.send(());
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_tls_fails(relay.visitor_addr, "regrant.example.test", &ca_pem).await;
@@ -1042,7 +1288,10 @@ visitor-tls = "terminate"
     )
     .await;
 
-    // 4. Target change (`regrant.example.test` moved from `web` to `web2`): routes to `web2` cleanly.
+    // 4. In-flight target-change fencing: pause fresh uncached `move-fence.example.test` on `web`
+    // at `/finalize`, move it to `web2`, release old finalize (fenced), and verify fresh grant
+    // issues and routes cleanly to `web2` (never `web`).
+    let (move_arrived, move_release) = fake_ca.arm_finalize_barrier_for("move-fence.example.test");
     control.update_input(
         &identity,
         "rev-6",
@@ -1052,12 +1301,40 @@ visitor-tls = "terminate"
                 "policy": "assignment_only",
                 "assignments": [
                     {"hostname": "steady.example.test", "service": "web", "certificate_source": "acme"},
-                    {"hostname": "regrant.example.test", "service": "web2", "certificate_source": "acme"}
+                    {"hostname": "regrant.example.test", "service": "web2", "certificate_source": "acme"},
+                    {"hostname": "move-fence.example.test", "service": "web", "certificate_source": "acme"}
                 ]
             }
         }),
     );
-    await_revision(&control, "rev-6").await;
+    assert_eq!(
+        timeout(STEP, move_arrived).await.unwrap().unwrap(),
+        "move-fence.example.test"
+    );
+    control.update_input(
+        &identity,
+        "rev-7",
+        json!({
+            "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+            "routing": {
+                "policy": "assignment_only",
+                "assignments": [
+                    {"hostname": "steady.example.test", "service": "web", "certificate_source": "acme"},
+                    {"hostname": "regrant.example.test", "service": "web2", "certificate_source": "acme"},
+                    {"hostname": "move-fence.example.test", "service": "web2", "certificate_source": "acme"}
+                ]
+            }
+        }),
+    );
+    await_revision(&control, "rev-7").await;
+    let _ = move_release.send(());
+    let (_mv, _mb, _) = wait_for_tls_visit(
+        relay.visitor_addr,
+        "move-fence.example.test",
+        &ca_pem,
+        &web2_backend,
+    )
+    .await;
     let (_rv2, _rb2, _) = wait_for_tls_visit(
         relay.visitor_addr,
         "regrant.example.test",
@@ -1066,9 +1343,38 @@ visitor-tls = "terminate"
     )
     .await;
 
-    // 5. Service opt-out via SIGHUP: remove `web` (keep `web2`) -> active `steady.example.test`
-    // stream closes immediately, challenge handling stops, while `regrant.example.test` on `web2`
+    // 5. Service removal via SIGHUP: hold a LIVE challenge on `web` (`chal-remove.example.test`),
+    // observe it succeeding, remove `web` (keep `web2`) -> active `steady.example.test` stream
+    // closes immediately, live challenge stops immediately, while `regrant.example.test` on `web2`
     // continues uninterrupted!
+    let (chal_rm_arrived, chal_rm_release) =
+        fake_ca.arm_challenge_barrier_for("chal-remove.example.test");
+    control.update_input(
+        &identity,
+        "rev-8",
+        json!({
+            "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+            "routing": {
+                "policy": "assignment_only",
+                "assignments": [
+                    {"hostname": "steady.example.test", "service": "web", "certificate_source": "acme"},
+                    {"hostname": "chal-remove.example.test", "service": "web", "certificate_source": "acme"},
+                    {"hostname": "regrant.example.test", "service": "web2", "certificate_source": "acme"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(
+        timeout(STEP, chal_rm_arrived).await.unwrap().unwrap(),
+        "chal-remove.example.test"
+    );
+    assert!(
+        observe_acme_challenge_for(relay.visitor_addr, "chal-remove.example.test")
+            .await
+            .is_ok(),
+        "live TLS-ALPN-01 challenge must be active before Service removal"
+    );
+
     let (_steady_v, mut steady_b, _) = wait_for_tls_visit(
         relay.visitor_addr,
         "steady.example.test",
@@ -1104,11 +1410,13 @@ visitor-tls = "terminate"
     );
     assert_tls_fails(relay.visitor_addr, "steady.example.test", &ca_pem).await;
     assert!(
-        observe_acme_challenge_for(relay.visitor_addr, "steady.example.test")
+        observe_acme_challenge_for(relay.visitor_addr, "chal-remove.example.test")
             .await
             .is_err(),
-        "challenge handling must stop immediately on Service removal"
+        "live challenge handling must stop immediately on Service removal"
     );
+    let _ = chal_rm_release.send(());
+
     // Unaffected `regrant.example.test` on `web2` keeps working!
     let (_regrant_v, mut regrant_b, _) = wait_for_tls_visit(
         relay.visitor_addr,
@@ -1119,7 +1427,36 @@ visitor-tls = "terminate"
     .await;
 
     // 6. Service opt-out via SIGHUP switching `web2` from Terminate -> Passthrough:
-    // active terminated stream closes immediately and TLS-ALPN-01 challenge handling stops.
+    // hold a LIVE challenge on `web2` (`chal-optout.example.test`), observe it succeeding,
+    // switch `web2` to passthrough -> active terminated stream closes immediately and live
+    // TLS-ALPN-01 challenge handling stops immediately.
+    let (chal_opt_arrived, chal_opt_release) =
+        fake_ca.arm_challenge_barrier_for("chal-optout.example.test");
+    control.update_input(
+        &identity,
+        "rev-9",
+        json!({
+            "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+            "routing": {
+                "policy": "assignment_only",
+                "assignments": [
+                    {"hostname": "regrant.example.test", "service": "web2", "certificate_source": "acme"},
+                    {"hostname": "chal-optout.example.test", "service": "web2", "certificate_source": "acme"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(
+        timeout(STEP, chal_opt_arrived).await.unwrap().unwrap(),
+        "chal-optout.example.test"
+    );
+    assert!(
+        observe_acme_challenge_for(relay.visitor_addr, "chal-optout.example.test")
+            .await
+            .is_ok(),
+        "live TLS-ALPN-01 challenge must be active before Terminate -> Passthrough opt-out"
+    );
+
     fs::write(
         &config_path,
         format!(
@@ -1146,13 +1483,141 @@ backend = "tcp://{}"
         "{err}"
     );
     assert!(
-        observe_acme_challenge_for(relay.visitor_addr, "regrant.example.test")
+        observe_acme_challenge_for(relay.visitor_addr, "chal-optout.example.test")
             .await
             .is_err(),
-        "challenge handling must stop immediately on Terminate -> Passthrough opt-out"
+        "live challenge handling must stop immediately on Terminate -> Passthrough opt-out"
     );
+    let _ = chal_opt_release.send(());
 
     endpoint.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_acme_attempt_is_fenced_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity_key = IdentityKey::generate().unwrap();
+    let identity = identity_key.endpoint_identity();
+    let key_path = dir.path().join("identity.key");
+    fs::write(&key_path, identity_key.to_pem()).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let relay = start_relay(&identity, &["*.example.test"]).await;
+    let authority = Authority::new();
+    let ca_pem = authority.pem.clone();
+    fs::write(dir.path().join("acme-ca.pem"), &ca_pem).unwrap();
+    let fake_ca = FakeCa::new(authority, relay.visitor_addr).await;
+    fake_ca.stall_first_order(false);
+
+    let web_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let material = generate_control_mtls_material("assigned-acme-restart-fence");
+    let relay_addr = format!("localhost:{}", relay.tunnel_addr.port());
+    let empty_input = json!({
+        "relays": [relay_addr],
+        "routing": {
+            "policy": "assignment_only",
+            "assignments": []
+        }
+    });
+    let granted_input = json!({
+        "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+        "routing": {
+            "policy": "assignment_only",
+            "assignments": [
+                {"hostname": "restart-fence.example.test", "service": "web", "certificate_source": "acme"}
+            ]
+        }
+    });
+    let control =
+        FakeControl::start(&material, &[(&identity_key.to_pem(), empty_input.clone())]).await;
+    fs::write(
+        dir.path().join("relay-control-ca.pem"),
+        format!("{}{}", relay.cert_pem, material.ca_cert_pem),
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("acme-state");
+    write_private_dir(&cache_dir);
+
+    let config_path = dir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        format!(
+            r#"control = "localhost:{}"
+ca-file = "relay-control-ca.pem"
+identity-key = "identity.key"
+
+[acme]
+directory = "{}"
+directory-ca-file = "acme-ca.pem"
+state-dir = "acme-state"
+
+[[service]]
+name = "web"
+managed-hostnames = true
+backend = "tcp://{}"
+visitor-tls = "terminate"
+"#,
+            control.port,
+            fake_ca.directory,
+            web_backend.local_addr().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Pause `restart-fence.example.test` at `/finalize` on process 1.
+    let endpoint_1 = RunningEndpoint::start(&config_path).await;
+    await_converged(&control, "rev-1").await;
+    let (arrived_rx, release_tx) = fake_ca.arm_finalize_barrier_for("restart-fence.example.test");
+    control.update_input(&identity, "rev-2", granted_input.clone());
+    assert_eq!(
+        timeout(STEP, arrived_rx).await.unwrap().unwrap(),
+        "restart-fence.example.test"
+    );
+
+    // Stop process 1 while `/finalize` is in flight, withdraw the name on Control, and release
+    // the stale `/finalize` response.
+    endpoint_1.stop().await;
+    control.update_input(&identity, "rev-3", empty_input);
+    let _ = release_tx.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The fenced attempt must NOT have persisted a cached certificate file to `acme-state`.
+    let cached_certs: Vec<_> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            name.starts_with("cached_cert_").then_some(name)
+        })
+        .collect();
+    assert!(
+        cached_certs.is_empty(),
+        "fenced pre-restart ACME attempt must not persist cached_cert files: {cached_certs:?}"
+    );
+
+    // Restart as process 2 with the name withdrawn -> stays refused.
+    timeout(STEP, async {
+        while control.has_live_hosting_session(&identity) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("old hosting session should clear before restart");
+
+    let endpoint_2 = RunningEndpoint::start(&config_path).await;
+    await_converged(&control, "rev-3").await;
+    assert_tls_fails(relay.visitor_addr, "restart-fence.example.test", &ca_pem).await;
+
+    // Regranting on process 2 issues cleanly and serves traffic.
+    control.update_input(&identity, "rev-4", granted_input);
+    let (_v, _b, _) = wait_for_tls_visit(
+        relay.visitor_addr,
+        "restart-fence.example.test",
+        &ca_pem,
+        &web_backend,
+    )
+    .await;
+
+    endpoint_2.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

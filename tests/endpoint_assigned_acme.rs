@@ -687,12 +687,13 @@ async fn invalid_ca_replacements_are_rejected_and_preserve_last_valid_material()
     let fake_ca = FakeCa::new(authority, relay.visitor_addr).await;
     fake_ca.stall_first_order(false);
 
-    // First certificates are valid for 60s and already inside the renewal window (not_before = -180s),
-    // so renewal runs immediately while v1 remains valid for the entire test.
-    fake_ca.set_cert_policy(CertPolicy::ValidityOffset {
+    // First certificate per host is valid for 60s and immediately renewal-due; the second and all
+    // subsequent orders for each host deterministically return that host's invalid replacement
+    // policy right from `/finalize/` (no valid renewal race before switching policies).
+    let v1_policy = CertPolicy::ValidityOffset {
         not_before_secs: -180,
         not_after_secs: 60,
-    });
+    };
 
     let cases: [(&str, CertPolicy); 8] = [
         ("wrong-key.example.test", CertPolicy::WrongKey),
@@ -716,21 +717,31 @@ async fn invalid_ca_replacements_are_rejected_and_preserve_last_valid_material()
         ("client-eku.example.test", CertPolicy::ClientOnlyEku),
         ("untrusted.example.test", CertPolicy::UntrustedIssuer),
     ];
+    for (host, bad_policy) in &cases {
+        fake_ca.set_host_cert_policy_sequence(host, vec![v1_policy.clone(), bad_policy.clone()]);
+    }
 
     let web_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let material = generate_control_mtls_material("assigned-acme-validation");
+    let empty_input = json!({
+        "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
+        "routing": {
+            "policy": "assignment_only",
+            "assignments": []
+        }
+    });
     let assignments: Vec<_> = cases
         .iter()
         .map(|(host, _)| json!({"hostname": host, "service": "web", "certificate_source": "acme"}))
         .collect();
-    let input = json!({
+    let granted_input = json!({
         "relays": [format!("localhost:{}", relay.tunnel_addr.port())],
         "routing": {
             "policy": "assignment_only",
             "assignments": assignments
         }
     });
-    let control = FakeControl::start(&material, &[(&identity_key.to_pem(), input)]).await;
+    let control = FakeControl::start(&material, &[(&identity_key.to_pem(), empty_input)]).await;
     fs::write(
         dir.path().join("relay-control-ca.pem"),
         format!("{}{}", relay.cert_pem, material.ca_cert_pem),
@@ -764,10 +775,64 @@ visitor-tls = "terminate"
     )
     .unwrap();
 
-    let endpoint = RunningEndpoint::start(&config_path).await;
-    await_converged(&control, "rev-1").await;
+    // Drive through EndpointInstancePrep so we can synchronize deterministically on
+    // `certificate_statuses()` reporting each rejected replacement error after store_cert runs.
+    let settings = load_endpoint_config(&config_path).unwrap();
+    let instance = runewarp::EndpointInstancePrep::prepare(&settings)
+        .await
+        .unwrap();
+    let settings_arc = Arc::new(settings.clone());
+    let inst_for_factory = Arc::clone(&instance);
+    let factory: runewarp::AddressWorkerFactory = Arc::new(move |relay_address, control| {
+        let dial = Arc::new(runewarp::EndpointTunnelAttempt::new(
+            Arc::clone(&settings_arc),
+            Arc::clone(&inst_for_factory),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        ));
+        Box::pin(async move {
+            runewarp::run_address_worker(
+                relay_address,
+                control,
+                dial,
+                Arc::new(runewarp::SilentAddressWorkerHooks),
+                runewarp::FixedBackoff(Duration::from_millis(50)),
+            )
+            .await
+        })
+    });
+    let (mut controller, adapter) = runewarp::AddressController::for_managed(factory);
+    let mut adapter = adapter.with_instance(&instance);
+    let shutdown = controller.shutdown_handle();
+    let ctrl_task = tokio::spawn(async move { controller.run().await });
 
-    // Confirm valid v1 cert is active on every hostname.
+    let control_cfg = settings.control.as_ref().unwrap();
+    let mut session = runewarp::ManagedSession::new(
+        control_cfg.address.clone(),
+        runewarp::ManagedSessionRole::Endpoint(runewarp::EndpointSessionRole::Hosting),
+        runewarp::SessionMaterial {
+            control_hostname: control_cfg.address.hostname().as_str().to_owned(),
+            trust: control_cfg.trust.clone(),
+            identity: runewarp::ControlRoleIdentityMaterial::endpoint(
+                settings.identity_key.clone(),
+            ),
+        },
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let sess_task = tokio::spawn(async move {
+        let _ = session
+            .run(&mut adapter, |_| async {}, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    await_converged(&control, "rev-1").await;
+    control.update_input(&identity, "rev-2", granted_input);
+    await_revision(&control, "rev-2").await;
+
+    // Confirm valid v1 cert is active on every hostname (only one valid cert can ever be issued
+    // per host because the policy queue switches to the bad policy immediately after order 1).
     let mut v1_ders = std::collections::HashMap::new();
     for (host, _) in &cases {
         let (_v1, _b1, der) =
@@ -775,29 +840,28 @@ visitor-tls = "terminate"
         v1_ders.insert((*host).to_owned(), der);
     }
 
-    // Switch each hostname to its own invalid replacement policy and record download baseline.
-    let mut download_baselines = std::collections::HashMap::new();
-    for (host, bad_policy) in &cases {
-        fake_ca.set_host_cert_policy(host, Some(bad_policy.clone()));
-        download_baselines.insert((*host).to_owned(), fake_ca.cert_downloads_for(host));
-    }
-
-    // Wait deterministically until every hostname has downloaded a replacement under its bad policy.
+    // Wait deterministically until EVERY hostname has downloaded its bad replacement AND
+    // `GatedEndpointAcmeCache::store_cert` has finished rejecting it (recording `last_error`)
+    // while keeping v1 ready!
     timeout(STEP, async {
         loop {
-            if cases
-                .iter()
-                .all(|(host, _)| fake_ca.cert_downloads_for(host) > download_baselines[*host])
-            {
+            let statuses = instance.certificate_statuses();
+            let all_rejected = cases.iter().all(|(host, _)| {
+                fake_ca.cert_downloads_for(host) >= 2
+                    && statuses.iter().any(|s| {
+                        s.public_hostname.to_string() == *host && s.ready && s.last_error.is_some()
+                    })
+            });
+            if all_rejected {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("every invalid-replacement hostname should attempt renewal and download bad cert");
+    .expect("every invalid-replacement hostname should reject its bad replacement in store_cert");
 
-    // Verify every single invalid replacement class was rejected and preserved its exact v1 cert.
+    // Verify every single invalid replacement class preserved its exact v1 cert over real SNI.
     for (host, bad_policy) in &cases {
         let (_v, _b, served_der) =
             wait_for_tls_visit(relay.visitor_addr, host, &ca_pem, &web_backend).await;
@@ -807,7 +871,8 @@ visitor-tls = "terminate"
         );
     }
 
-    // Restore valid normal 90-day issuance on one hostname -> atomic replacement swaps in v2!
+    // Restore valid normal 90-day issuance on one hostname -> atomic replacement swaps in v2
+    // and clears `last_error`!
     let target = "wrong-key.example.test";
     fake_ca.set_host_cert_policy(target, Some(CertPolicy::Normal));
     let v2_der = timeout(STEP, async {
@@ -824,8 +889,19 @@ visitor-tls = "terminate"
     .await
     .expect("valid replacement must atomically replace v1");
     assert_ne!(v2_der, v1_ders[target]);
+    let target_status = instance
+        .certificate_statuses()
+        .into_iter()
+        .find(|s| s.public_hostname.to_string() == target)
+        .expect("target status should exist");
+    assert!(target_status.ready);
+    assert_eq!(target_status.last_error, None);
 
-    endpoint.stop().await;
+    let _ = stop_tx.send(());
+    shutdown.request();
+    let _ = timeout(STEP, sess_task).await;
+    let _ = timeout(STEP, ctrl_task).await;
+    instance.stop_acme().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -991,12 +1067,19 @@ visitor-tls = "terminate"
     )
     .await;
 
-    // Verify last_error stays set across same-cert cache reloads and backoff grows (1s + 2s >= 2.5s).
-    let t0 = std::time::Instant::now();
-    timeout(STEP, async {
+    // Measure the exact interval between retry order N+1 and retry order N+2 while asserting
+    // `last_error` never clears across same-cert cache reloads. Each blocked order spends 1s in
+    // `rustls-acme::authorize` before failing, so retry N+1 -> retry N+2 is ~2.0s if backoff resets
+    // to 1s on `DeployedCachedCert` vs ~3.0s (1s auth poll + 2s doubled backoff) with the fix.
+    let mut retry1_started: Option<std::time::Instant> = None;
+    let retry2_started = timeout(STEP, async {
         loop {
-            if fake_ca.orders() >= first_failure_orders + 2 {
-                return;
+            let orders = fake_ca.orders();
+            if retry1_started.is_none() && orders > first_failure_orders {
+                retry1_started = Some(std::time::Instant::now());
+            }
+            if orders >= first_failure_orders + 2 {
+                return std::time::Instant::now();
             }
             let status = instance
                 .certificate_statuses()
@@ -1011,15 +1094,15 @@ visitor-tls = "terminate"
                 status.last_error.is_some(),
                 "last_error must remain populated across same-cert cache reloads during renewal failure"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .expect("two consecutive renewal retries should occur");
-    let elapsed = t0.elapsed();
+    let retry_gap = retry2_started.duration_since(retry1_started.expect("retry 1 started"));
     assert!(
-        elapsed >= Duration::from_millis(2500),
-        "exponential backoff (1s then 2s) must not reset to 1s on DeployedCachedCert; elapsed={elapsed:?}"
+        retry_gap >= Duration::from_millis(2500),
+        "exponential backoff (1s authorize poll + 2s doubled sleep = ~3s) must not reset to 1s (~2s); retry_gap={retry_gap:?}"
     );
 
     // Last valid cert still serves uninterrupted.

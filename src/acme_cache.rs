@@ -297,4 +297,71 @@ mod tests {
             "certificate state is not a regular file"
         );
     }
+
+    #[tokio::test]
+    async fn store_cert_guarded_skips_write_when_unauthorized_and_persists_privately_when_authorized()
+     {
+        let tempdir = tempfile::tempdir().unwrap();
+        let state_dir = tempdir.path().join("guarded-state");
+        let cache = EndpointAcmeCache::new(state_dir.clone());
+        let domains = vec!["app.example.test".to_owned()];
+        let write_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+
+        // 1. Unauthorized attempt creates neither the directory nor any cached certificate file.
+        let wrote = cache
+            .store_cert_guarded(
+                &domains,
+                DIRECTORY_URL,
+                b"stale",
+                write_lock.clone(),
+                || false,
+            )
+            .await
+            .unwrap();
+        assert!(!wrote);
+        assert!(
+            !state_dir.exists(),
+            "unauthorized guarded store must not touch disk"
+        );
+
+        // 2. Authorized attempt writes the certificate atomically with private mode 0600.
+        let wrote = cache
+            .store_cert_guarded(&domains, DIRECTORY_URL, b"v1", write_lock.clone(), || true)
+            .await
+            .unwrap();
+        assert!(wrote);
+        assert_eq!(
+            cache.load_cert(&domains, DIRECTORY_URL).await.unwrap(),
+            Some(b"v1".to_vec())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let written = names(&state_dir);
+            assert_eq!(written.len(), 1, "{written:?}");
+            let path = state_dir.join(written.first().unwrap());
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // 3. Subsequent unauthorized attempt must NOT overwrite the existing cached certificate.
+        let wrote = cache
+            .store_cert_guarded(
+                &domains,
+                DIRECTORY_URL,
+                b"stale-overwrite",
+                write_lock,
+                || false,
+            )
+            .await
+            .unwrap();
+        assert!(!wrote);
+        assert_eq!(
+            cache.load_cert(&domains, DIRECTORY_URL).await.unwrap(),
+            Some(b"v1".to_vec()),
+            "fenced write must preserve existing cached material"
+        );
+    }
 }

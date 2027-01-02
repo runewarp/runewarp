@@ -134,6 +134,7 @@ struct State {
     stall_first_order: AtomicBool,
     cert_policy: Mutex<CertPolicy>,
     cert_policies_by_host: Mutex<HashMap<String, CertPolicy>>,
+    cert_policy_queues_by_host: Mutex<HashMap<String, std::collections::VecDeque<CertPolicy>>>,
     blocked_hosts: Mutex<std::collections::HashSet<String>>,
     finalize_barrier: Mutex<Option<(Option<String>, FinalizeBarrier)>>,
     challenge_barrier: Mutex<Option<(Option<String>, FinalizeBarrier)>>,
@@ -179,6 +180,7 @@ impl FakeCa {
             stall_first_order: AtomicBool::new(true),
             cert_policy: Mutex::new(CertPolicy::Normal),
             cert_policies_by_host: Mutex::new(HashMap::new()),
+            cert_policy_queues_by_host: Mutex::new(HashMap::new()),
             blocked_hosts: Mutex::new(std::collections::HashSet::new()),
             finalize_barrier: Mutex::new(None),
             challenge_barrier: Mutex::new(None),
@@ -242,6 +244,11 @@ impl FakeCa {
         *self.state.cert_policy.lock().unwrap() = policy;
     }
     pub fn set_host_cert_policy(&self, hostname: &str, policy: Option<CertPolicy>) {
+        self.state
+            .cert_policy_queues_by_host
+            .lock()
+            .unwrap()
+            .remove(hostname);
         let mut map = self.state.cert_policies_by_host.lock().unwrap();
         match policy {
             Some(policy) => {
@@ -250,6 +257,16 @@ impl FakeCa {
             None => {
                 map.remove(hostname);
             }
+        }
+    }
+    /// Configure an ordered sequence of policies for `hostname`: each `/finalize/` pops the front
+    /// entry until only the last policy remains (which then sticks for subsequent orders).
+    pub fn set_host_cert_policy_sequence(&self, hostname: &str, policies: Vec<CertPolicy>) {
+        let mut queues = self.state.cert_policy_queues_by_host.lock().unwrap();
+        if policies.is_empty() {
+            queues.remove(hostname);
+        } else {
+            queues.insert(hostname.to_owned(), policies.into());
         }
     }
     pub fn cert_downloads_for(&self, hostname: &str) -> usize {
@@ -462,13 +479,27 @@ async fn handle(
                 let _ = arrived_tx.send(hostname.clone());
                 let _ = release_rx.await;
             }
-            let policy = state
-                .cert_policies_by_host
-                .lock()
-                .unwrap()
-                .get(&hostname)
-                .cloned()
-                .unwrap_or_else(|| state.cert_policy.lock().unwrap().clone());
+            let policy = {
+                let mut queues = state.cert_policy_queues_by_host.lock().unwrap();
+                if let Some(queue) = queues.get_mut(&hostname) {
+                    if queue.len() > 1 {
+                        queue.pop_front()
+                    } else {
+                        queue.front().cloned()
+                    }
+                } else {
+                    None
+                }
+            }
+            .or_else(|| {
+                state
+                    .cert_policies_by_host
+                    .lock()
+                    .unwrap()
+                    .get(&hostname)
+                    .cloned()
+            })
+            .unwrap_or_else(|| state.cert_policy.lock().unwrap().clone());
             let csr = CertificateSigningRequestDer::from(decode(payload["csr"].as_str().unwrap()));
             let mut csr = CertificateSigningRequestParams::from_der(&csr).unwrap();
             let now = time::OffsetDateTime::now_utc();

@@ -4,6 +4,7 @@
 mod api;
 mod client;
 mod device;
+mod domains;
 mod endpoints;
 mod enrollment;
 mod gateways;
@@ -20,6 +21,16 @@ pub use api::{
     classify_auth_error, parse_account_response, parse_account_response_checked,
     parse_sessions_response, parse_sessions_response_checked, sanitize_display_text,
     validate_session_id,
+};
+pub use domains::{
+    AddDomainResult, DEFAULT_DEDICATED_TXT_NAMESPACE, DOMAINS_PATH, DomainAddOutcome,
+    DomainAliasDestination, DomainApiError, DomainAttachmentState, DomainCertificateState,
+    DomainEnforcement, DomainOwner, DomainProofState, DomainRoutingState, DomainTxtRecord,
+    MAX_DOMAIN_ID_LEN, MAX_DOMAIN_RECOVERY_ATTEMPTS, ManagedDomain, ReleaseDomainResult,
+    ReleaseDomainSpec, classify_domain_error, parse_add_domain_response_checked,
+    parse_domain_response_checked, parse_domains_list_response_checked,
+    parse_release_domain_response_checked, parse_verify_domain_response_checked,
+    validate_domain_id,
 };
 pub use endpoints::{
     ENDPOINTS_PATH, EndpointApiError, EndpointConnectionState, EndpointConnectionStatus,

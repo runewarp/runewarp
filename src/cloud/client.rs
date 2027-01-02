@@ -43,6 +43,13 @@ use super::enrollment::{
     parse_finalize_response_with_callers, parse_poll_response, parse_start_response,
     poll_enrollment_status_with,
 };
+use super::gateways::{
+    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayCreateSpec,
+    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, classify_gateway_error,
+    encode_create_gateway_request_body, encode_rename_gateway_request_body,
+    parse_create_gateway_response_checked, parse_gateway_response_checked,
+    parse_gateways_list_response_checked, retry_gateway_mutation_with, validate_gateway_id,
+};
 use super::grants::{
     CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantTargetSpec,
     HEADER_IDEMPOTENCY_KEY, MAX_GRANT_RECOVERY_ATTEMPTS, RevokeGrantResult, classify_grant_error,
@@ -468,6 +475,191 @@ impl ManagementClient {
             | StatusCode::CONFLICT
             | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::EndpointApi(
                 classify_endpoint_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/gateways` with bearer auth to list persistent public ingress Gateways.
+    pub async fn list_gateways(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+    ) -> Result<Vec<ManagedGateway>, ManagementClientError> {
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, GATEWAYS_PATH, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => parse_gateways_list_response_checked(body.as_slice(), Some(token))
+                .map_err(ManagementClientError::GatewayApi),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(
+                ManagementClientError::GatewayApi(classify_gateway_error(status, body.as_slice())),
+            ),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Queries `GET /v1/gateways/<id>` with bearer auth to inspect one persistent public ingress
+    /// Gateway by immutable ID.
+    pub async fn get_gateway(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        gateway_id: &str,
+    ) -> Result<ManagedGateway, ManagementClientError> {
+        let valid_id =
+            validate_gateway_id(gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => {
+                parse_gateway_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                    .map_err(ManagementClientError::GatewayApi)
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(
+                ManagementClientError::GatewayApi(classify_gateway_error(status, body.as_slice())),
+            ),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Sends one `POST /v1/gateways` request bound to `request_id` (`Idempotency-Key`) and the
+    /// explicitly selected enrolled Endpoint's ID, version, and full `rw1...` identity.
+    async fn create_gateway_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &GatewayCreateSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<CreateGatewayResult, ManagementClientError> {
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_create_gateway_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                GATEWAYS_PATH,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED => {
+                parse_create_gateway_response_checked(
+                    body.as_slice(),
+                    valid_request_id,
+                    spec,
+                    Some(token),
+                )
+                .map_err(ManagementClientError::GatewayApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Creates (or idempotently reuses) a persistent public ingress Gateway, retrying uncertain
+    /// replies (transport error, timeout, or 5xx) while preserving the exact original `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_gateway_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &GatewayCreateSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<CreateGatewayResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.create_gateway_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    /// Sends `PATCH /v1/gateways/<id>` with bearer auth to rename a Gateway by immutable ID with
+    /// optimistic concurrency (`expected_version`), preserving its stable public address.
+    pub async fn rename_gateway(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        gateway_id: &str,
+        name: &str,
+        expected_version: u64,
+    ) -> Result<ManagedGateway, ManagementClientError> {
+        let valid_id =
+            validate_gateway_id(gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_name = super::enrollment::validate_installation_name(name)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidName))?;
+        let req_body = encode_rename_gateway_request_body(&valid_name, expected_version)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_id}");
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::PATCH,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &[],
+                None,
+            )
+            .await?;
+        match status {
+            StatusCode::OK => {
+                let gateway =
+                    parse_gateway_response_checked(body.as_slice(), Some(valid_id), Some(token))
+                        .map_err(ManagementClientError::GatewayApi)?;
+                if gateway.name != valid_name {
+                    return Err(ManagementClientError::GatewayApi(
+                        GatewayApiError::InvalidGatewayResponse(
+                            "returned Gateway name does not match requested name",
+                        ),
+                    ));
+                }
+                Ok(gateway)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
             )),
             _ => Err(ManagementClientError::UnexpectedStatus { status }),
         }
@@ -1379,6 +1571,7 @@ pub enum ManagementClientError {
     TokenPoll(TokenPollError),
     Api(ManagementApiError),
     EndpointApi(EndpointApiError),
+    GatewayApi(GatewayApiError),
     GrantApi(GrantApiError),
 }
 
@@ -1422,6 +1615,7 @@ impl fmt::Display for ManagementClientError {
             Self::TokenPoll(error) => write!(formatter, "{error}"),
             Self::Api(error) => write!(formatter, "{error}"),
             Self::EndpointApi(error) => write!(formatter, "{error}"),
+            Self::GatewayApi(error) => write!(formatter, "{error}"),
             Self::GrantApi(error) => write!(formatter, "{error}"),
         }
     }
@@ -1437,6 +1631,7 @@ impl std::error::Error for ManagementClientError {
             Self::TokenPoll(error) => Some(error),
             Self::Api(error) => Some(error),
             Self::EndpointApi(error) => Some(error),
+            Self::GatewayApi(error) => Some(error),
             Self::GrantApi(error) => Some(error),
             Self::Trust(_)
             | Self::ServerName(_)

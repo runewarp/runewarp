@@ -6,6 +6,7 @@ mod client;
 mod device;
 mod endpoints;
 mod enrollment;
+mod gateways;
 mod grants;
 mod installation;
 mod metadata;
@@ -52,6 +53,12 @@ pub use enrollment::{
     check_challenge_handle_not_reflected, classify_enrollment_error, parse_caller_selection,
     parse_challenge_response, parse_finalize_response, parse_finalize_response_with_callers,
     parse_poll_response, parse_start_response, validate_installation_name,
+};
+pub use gateways::{
+    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec,
+    GatewayEndpointRef, GatewayState, MAX_GATEWAY_ID_LEN, MAX_GATEWAY_RECOVERY_ATTEMPTS,
+    ManagedGateway, classify_gateway_error, parse_create_gateway_response_checked,
+    parse_gateway_response_checked, parse_gateways_list_response_checked, validate_gateway_id,
 };
 pub use grants::{
     CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantCreateOutcome,

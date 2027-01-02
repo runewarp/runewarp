@@ -1390,7 +1390,7 @@ mod cli_domain_fixture_tests {
         assert!(err.contains("dom_replacement_99"));
         assert!(err.contains("dom_rel"));
 
-        // 4. Stale version in release response is rejected
+        // 4. Stale version in release response is rejected directly (not masked as UncertainReply)
         server.state.lock().expect("lock").override_mode = OverrideMode::ReleaseReturnsStaleVersion;
         let mut child_stale_resp = PtyChild::spawn(
             &env,
@@ -1406,7 +1406,8 @@ mod cli_domain_fixture_tests {
         let (st, out, err) = child_stale_resp.wait_exit(Duration::from_secs(10))?;
         assert!(!st.success());
         assert!(out.is_empty());
-        assert!(err.contains("uncertain reply") || err.contains("older than expected_version"));
+        assert!(err.contains("refusing stale Domain response"));
+        assert!(err.contains("older than expected_version"));
 
         // 5. Concurrent version drift during confirmation is rejected at pre-commit recheck
         {
@@ -1488,6 +1489,66 @@ mod cli_domain_fixture_tests {
                 Some("req_rel_ok_1".to_owned())
             ]
         );
+
+        // 7. Manual retry with original pre-release --expected-version 4 and --request-id req_rel_ok_1
+        //    after the server already committed the release (version is now 5, proof_state=released)
+        //    replays POST /release and recovers cleanly instead of failing with VersionConflict.
+        server.state.lock().expect("lock").requests.clear();
+        let child_manual_retry = PtyChild::spawn(
+            &env,
+            &server,
+            &origin_arg,
+            &[
+                "domain",
+                "release",
+                "dom_rel",
+                "--expected-version",
+                "4",
+                "--request-id",
+                "req_rel_ok_1",
+                "--json",
+            ],
+            None,
+        )?;
+        let (st, out, err) = child_manual_retry.wait_exit(Duration::from_secs(10))?;
+        assert!(st.success(), "stderr: {err}");
+        let recovered: Value = serde_json::from_str(&out)?;
+        assert_eq!(recovered["request_id"], "req_rel_ok_1");
+        assert_eq!(recovered["domain"]["version"], 5);
+        assert_eq!(recovered["domain"]["proof_state"], "released");
+        let replayed_posts = server
+            .state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/v1/domains/dom_rel/release")
+            .count();
+        assert_eq!(
+            replayed_posts, 1,
+            "manual retry must replay POST /release for server-side idempotency validation"
+        );
+
+        // 8. An unrelated --request-id against an already-released claim must NOT blindly succeed on GET.
+        let child_bad_retry = PtyChild::spawn(
+            &env,
+            &server,
+            &origin_arg,
+            &[
+                "domain",
+                "release",
+                "dom_rel",
+                "--expected-version",
+                "4",
+                "--request-id",
+                "req_unrelated_999",
+            ],
+            None,
+        )?;
+        let (st, out, err) = child_bad_retry.wait_exit(Duration::from_secs(10))?;
+        assert!(!st.success());
+        assert!(out.is_empty());
+        assert!(err.contains("stale expected version") || err.contains("request ID"));
         Ok(())
     }
 

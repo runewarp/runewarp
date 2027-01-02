@@ -5107,37 +5107,80 @@ async fn run_domain_release(
         })?,
     };
 
+    if domain.proof_state == DomainProofState::Released {
+        if !supplied_request_id {
+            return Err(DomainApiError::AlreadyReleased.into());
+        }
+        if let Some(expected_version) = args.expected_version
+            && domain.version < expected_version
+        {
+            return Err(DomainApiError::StaleResponse(
+                "domain claim version is older than expected_version",
+            )
+            .into());
+        }
+        let replay_expected_version = args.expected_version.unwrap_or(domain.version);
+        let replay_retry_cmd = format_domain_release_retry_command(
+            &domain.id,
+            Some(replay_expected_version),
+            Some(&request_id),
+            &origin,
+            explicit_cloud,
+        );
+        let spec = ReleaseDomainSpec {
+            domain_id: &domain.id,
+            expected_version: replay_expected_version,
+            canonical_domain: &domain.canonical_domain,
+            canonical_owner_account_id: &domain.canonical_owner.account_id,
+        };
+        let released = client
+            .release_domain_with_recovery(
+                &origin,
+                &session.access_token,
+                &request_id,
+                &spec,
+                poll_options,
+                &mut cancel,
+            )
+            .await
+            .map_err(|error| {
+                map_domain_client_error(
+                    error,
+                    &format!(
+                        "confirming release of Domain claim `{}` ({})",
+                        domain.id, domain.canonical_domain
+                    ),
+                    &replay_retry_cmd,
+                    &origin,
+                    explicit_cloud,
+                )
+            })?;
+        if args.json {
+            write_json_stdout(&DomainReleaseJson {
+                origin: session.origin,
+                request_id: released.request_id,
+                enforcement: released.enforcement,
+                domain: released.domain,
+            })?;
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Domain claim {} ({}, version {}) is already released (enforcement: {}, request ID: {}).",
+            released.domain.canonical_domain,
+            released.domain.id,
+            released.domain.version,
+            released.enforcement.as_str(),
+            released.request_id
+        )?;
+        return Ok(());
+    }
+
     if let Some(expected_version) = args.expected_version
         && domain.version != expected_version
     {
         return Err(DomainApiError::VersionConflict.into());
-    }
-
-    if domain.proof_state == DomainProofState::Released {
-        if supplied_request_id {
-            let enforcement = domain.enforcement.unwrap_or(DomainEnforcement::Enforced);
-            if args.json {
-                write_json_stdout(&DomainReleaseJson {
-                    origin: session.origin,
-                    request_id,
-                    enforcement,
-                    domain,
-                })?;
-                return Ok(());
-            }
-            let mut stdout = io::stdout().lock();
-            writeln!(
-                stdout,
-                "Domain claim {} ({}, version {}) is already released (enforcement: {}, request ID: {}).",
-                domain.canonical_domain,
-                domain.id,
-                domain.version,
-                enforcement.as_str(),
-                request_id
-            )?;
-            return Ok(());
-        }
-        return Err(DomainApiError::AlreadyReleased.into());
     }
 
     if domain.has_pending_enforcement() {

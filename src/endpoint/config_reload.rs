@@ -194,6 +194,22 @@ impl EndpointConfigReloader {
             return Some(self.reject(&error.to_string()));
         }
         let acme_hostnames_added = acme_added.len();
+        let prepare_managed_acme_dir = candidate.config.acme.is_some()
+            && crate::startup::has_managed_terminating_service(&candidate.config)
+            && !crate::startup::has_managed_terminating_service(&self.running);
+        if prepare_managed_acme_dir && acme_added.is_empty() {
+            let blocking_config = candidate.config.clone();
+            let dir_result = tokio::task::spawn_blocking(move || {
+                crate::startup::prepare_endpoint_acme_state_dir(&blocking_config)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| format!("ACME preparation task failed: {error}"));
+            match dir_result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) | Err(error) => return Some(self.reject(&error)),
+            }
+        }
         let prepared = match self.prepare_acme(&candidate.config, acme_added).await {
             Ok(prepared) => prepared,
             Err(error) => return Some(self.reject(&error)),

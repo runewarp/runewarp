@@ -60,4 +60,11 @@ pub trait RoleAdapter: Send {
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
         None
     }
+
+    /// Called when an authenticated Managed downlink is admitted, before snapshots are read.
+    /// Dropping the returned guard notifies the role immediately when the connection ends or is
+    /// cancelled, so automatic work gated on live session authority stops without delay.
+    fn on_connection_admitted(&mut self) -> Option<Box<dyn Send>> {
+        None
+    }
 }

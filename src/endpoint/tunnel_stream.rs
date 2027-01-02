@@ -187,6 +187,7 @@ impl TunnelConnectionStreamHandler {
                 tls_config,
                 acme_challenge,
                 withdrawn,
+                challenge_cancelled,
             } => {
                 return self
                     .handle_terminate(
@@ -197,6 +198,7 @@ impl TunnelConnectionStreamHandler {
                         tls_config,
                         acme_challenge,
                         withdrawn,
+                        challenge_cancelled,
                         addresses,
                         visitor,
                         trace,
@@ -288,6 +290,7 @@ impl TunnelConnectionStreamHandler {
         tls_config: Option<Arc<rustls::ServerConfig>>,
         acme_challenge: Option<Arc<rustls::ServerConfig>>,
         mut withdrawn: Option<tokio::sync::watch::Receiver<()>>,
+        challenge_cancelled: Option<tokio::sync::watch::Receiver<()>>,
         addresses: crate::VisitorTcpAddresses,
         visitor: EndpointVisitor,
         trace: TracedStage,
@@ -302,6 +305,8 @@ impl TunnelConnectionStreamHandler {
                 public_hostname,
                 buffered_bytes: parsed_client_hello.into_buffered_bytes(),
                 challenge_tls_config,
+                withdrawn,
+                challenge_cancelled,
                 _visitor: visitor,
             }));
         }
@@ -393,15 +398,21 @@ impl TunnelConnectionStreamHandler {
         public_hostname: &str,
         buffered_bytes: Vec<u8>,
         challenge_tls_config: &Arc<rustls::ServerConfig>,
+        mut withdrawn: Option<tokio::sync::watch::Receiver<()>>,
+        mut challenge_cancelled: Option<tokio::sync::watch::Receiver<()>>,
     ) -> io::Result<()> {
         let acceptor = TlsAcceptor::from(challenge_tls_config.clone());
         let tunnel_stream = ReplayedTunnelStream::new(stream, buffered_bytes);
-        match tokio::time::timeout(
-            self.stream_limits.acme_challenge_handshake_timeout,
-            acceptor.accept(tunnel_stream),
-        )
-        .await
-        {
+        let accepted = tokio::select! {
+            biased;
+            _ = withdrawal(&mut withdrawn) => return Ok(()),
+            _ = withdrawal(&mut challenge_cancelled) => return Ok(()),
+            result = tokio::time::timeout(
+                self.stream_limits.acme_challenge_handshake_timeout,
+                acceptor.accept(tunnel_stream),
+            ) => result,
+        };
+        match accepted {
             Ok(Ok(mut tls_stream)) => {
                 runtime_log::acme(
                     AcmeRole::Endpoint { public_hostname },
@@ -409,14 +420,18 @@ impl TunnelConnectionStreamHandler {
                 );
                 // Complete FIN before drop resets the write half, but never turn a successful
                 // challenge into a failure because the validator resets or lingers during close.
-                let _ = tokio::time::timeout(
-                    self.stream_limits.acme_challenge_handshake_timeout,
-                    async {
-                        tls_stream.shutdown().await?;
-                        tokio::io::copy(&mut tls_stream, &mut tokio::io::sink()).await
-                    },
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = withdrawal(&mut withdrawn) => {}
+                    _ = withdrawal(&mut challenge_cancelled) => {}
+                    _ = tokio::time::timeout(
+                        self.stream_limits.acme_challenge_handshake_timeout,
+                        async {
+                            tls_stream.shutdown().await?;
+                            tokio::io::copy(&mut tls_stream, &mut tokio::io::sink()).await
+                        },
+                    ) => {}
+                }
                 Ok(())
             }
             Ok(Err(error)) => {
@@ -461,6 +476,8 @@ enum AfterEndpointVisitorSpan<'a> {
         public_hostname: PublicHostname,
         buffered_bytes: Vec<u8>,
         challenge_tls_config: Arc<rustls::ServerConfig>,
+        withdrawn: Option<tokio::sync::watch::Receiver<()>>,
+        challenge_cancelled: Option<tokio::sync::watch::Receiver<()>>,
         _visitor: EndpointVisitor,
     },
     /// No Service matches. The stream is owed only the alert the Relay sends for a name no
@@ -517,6 +534,8 @@ impl AfterEndpointVisitorSpan<'_> {
                 public_hostname,
                 buffered_bytes,
                 challenge_tls_config,
+                withdrawn,
+                challenge_cancelled,
                 _visitor,
             } => {
                 handler
@@ -525,6 +544,8 @@ impl AfterEndpointVisitorSpan<'_> {
                         public_hostname.as_str(),
                         buffered_bytes,
                         &challenge_tls_config,
+                        withdrawn,
+                        challenge_cancelled,
                     )
                     .await
             }

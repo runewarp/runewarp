@@ -113,6 +113,15 @@ pub enum AcmeEvent<'a> {
     ManagerStopped,
     /// A config reload removed the hostname, and its renewal task has ended.
     Removed,
+    /// Hosting authority was lost (session disconnected); temporary challenge handling and ACME
+    /// polling stopped without altering existing valid routes.
+    Paused {
+        reason: &'a str,
+    },
+    /// A stale or unauthorized ACME attempt was fenced before persisting or installing.
+    Fenced {
+        reason: &'a str,
+    },
     NonStandardVisitorBind {
         bind_address: SocketAddr,
     },
@@ -1409,6 +1418,80 @@ pub fn acme(role: AcmeRole<'_>, event: AcmeEvent<'_>) {
     emit(level, &message);
 }
 
+fn format_certificate_expiry(expires_at: std::time::SystemTime) -> String {
+    time::OffsetDateTime::from(expires_at)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+/// Reports local certificate readiness (source and expiry) separately from routing and without
+/// claiming external reachability.
+pub fn endpoint_certificate_ready(
+    public_hostname: &str,
+    source: &str,
+    expires_at: Option<std::time::SystemTime>,
+) {
+    let expiry = expires_at
+        .map(format_certificate_expiry)
+        .unwrap_or_else(|| "unknown".to_owned());
+    emit(
+        EventLevel::Info,
+        &event_line(
+            "endpoint certificate ready",
+            [
+                ("public-hostname", Cow::Borrowed(public_hostname)),
+                ("source", Cow::Borrowed(source)),
+                ("expires-at", Cow::Owned(expiry)),
+            ],
+        ),
+    );
+}
+
+/// Reports that a local certificate expired and is no longer served until replaced.
+pub fn endpoint_certificate_expired(
+    public_hostname: &str,
+    source: &str,
+    expires_at: std::time::SystemTime,
+) {
+    let expiry = format_certificate_expiry(expires_at);
+    emit(
+        EventLevel::Warn,
+        &event_line(
+            "endpoint certificate expired",
+            [
+                ("public-hostname", Cow::Borrowed(public_hostname)),
+                ("source", Cow::Borrowed(source)),
+                ("expires-at", Cow::Owned(expiry)),
+            ],
+        ),
+    );
+}
+
+/// Reports a local certificate error separately from routing and without claiming external
+/// reachability.
+pub fn endpoint_certificate_error(
+    public_hostname: &str,
+    source: &str,
+    expires_at: Option<std::time::SystemTime>,
+    error: &str,
+) {
+    let expiry = expires_at
+        .map(format_certificate_expiry)
+        .unwrap_or_else(|| "none".to_owned());
+    emit(
+        EventLevel::Warn,
+        &event_line_with_summary(
+            "endpoint certificate error",
+            [
+                ("public-hostname", Cow::Borrowed(public_hostname)),
+                ("source", Cow::Borrowed(source)),
+                ("expires-at", Cow::Owned(expiry)),
+            ],
+            error,
+        ),
+    );
+}
+
 /// An error and its `source()` chain on one line, `outer: inner: root`. A source whose text
 /// the line already holds is skipped, since many errors print their source themselves.
 pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
@@ -1894,6 +1977,26 @@ fn acme_event(role: AcmeRole<'_>, event: AcmeEvent<'_>) -> (EventLevel, String) 
             event_line(
                 &format!("{event_name_prefix} removed"),
                 [(hostname_field, hostname_value)],
+            ),
+        ),
+        AcmeEvent::Paused { reason } => (
+            EventLevel::Info,
+            event_line(
+                &format!("{event_name_prefix} paused"),
+                [
+                    (hostname_field, hostname_value),
+                    ("reason", Cow::Borrowed(reason)),
+                ],
+            ),
+        ),
+        AcmeEvent::Fenced { reason } => (
+            EventLevel::Warn,
+            event_line(
+                &format!("{event_name_prefix} fenced"),
+                [
+                    (hostname_field, hostname_value),
+                    ("reason", Cow::Borrowed(reason)),
+                ],
             ),
         ),
         AcmeEvent::NonStandardVisitorBind { bind_address } => (

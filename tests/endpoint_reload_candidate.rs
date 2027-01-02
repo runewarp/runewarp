@@ -906,6 +906,23 @@ fn managed_hostnames_accept_supplied_termination_files_and_reject_mismatched_key
 }
 
 #[test]
+fn managed_hostnames_accept_terminate_without_files_only_when_acme_is_configured() {
+    let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n[acme]\nstate-dir = \"acme\"\n";
+    let passthrough = "[[service]]\nname = \"web\"\nmanaged-hostnames = true\nbackend = \"tcp://127.0.0.1:8080\"\n";
+    let deployment = Deployment::start(
+        &format!("{root}{passthrough}"),
+        EndpointRuntimeArgs::default(),
+    );
+    let terminate_acme = format!("{root}{passthrough}visitor-tls = \"terminate\"\n");
+    let candidate = deployment.reload(&terminate_acme).unwrap();
+    let service = &candidate.config.managed_services["web"];
+    assert_eq!(service.backend_address, "127.0.0.1:8080");
+    assert_eq!(service.tls_mode, runewarp::EndpointTlsMode::Terminate);
+    assert!(service.certificate.is_none());
+    assert!(runewarp::load_endpoint_config(&deployment.path("config.toml")).is_ok());
+}
+
+#[test]
 fn managed_hostname_overrides_stay_frozen_on_reload() {
     let root = "control = \"control.example.test\"\nidentity-key = \"identity.key\"\n";
     let item = "tcp://private.test:443,name=web,managed-hostnames=true";

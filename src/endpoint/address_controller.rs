@@ -604,8 +604,8 @@ impl AddressController {
                             }
                             // Commit policy before any new address worker can accept a Visitor.
                             // No await or fallible operation separates these updates from the ACK.
-                            if let Some((slot, policy)) = routing {
-                                slot.publish(policy);
+                            if let Some((slot, policy, session_id)) = routing {
+                                slot.publish_for_session(policy, session_id);
                             }
                             if let Some(forwarding) = forwarding {
                                 forwarding.apply_managed(addresses.clone());

@@ -22,7 +22,7 @@ use crate::{EndpointRouting, RelayAddress};
 /// One assignment apply dispatched to the Address-controller owner.
 #[derive(Debug)]
 pub(crate) struct EndpointAssignmentApply {
-    pub(crate) routing: Option<(LiveServices, EndpointRouting)>,
+    pub(crate) routing: Option<(LiveServices, EndpointRouting, Option<u64>)>,
     pub(crate) forwarding: Option<Arc<Forwarding>>,
     pub(crate) addresses: Vec<RelayAddress>,
     pub(crate) done: oneshot::Sender<Result<(), ApplyError>>,
@@ -32,6 +32,7 @@ pub(crate) struct EndpointAssignmentApply {
 #[derive(Debug)]
 pub struct EndpointAssignmentAdapter {
     routing: Option<LiveServices>,
+    current_session_id: Option<u64>,
     apply_tx: mpsc::UnboundedSender<EndpointAssignmentApply>,
     /// Applies each revision's Relay addresses and reports what every assigned address joined.
     forwarding: Option<Arc<Forwarding>>,
@@ -42,6 +43,7 @@ impl EndpointAssignmentAdapter {
         Self {
             apply_tx,
             routing: None,
+            current_session_id: None,
             forwarding: None,
         }
     }
@@ -75,10 +77,14 @@ impl RoleAdapter for EndpointAssignmentAdapter {
 
     async fn apply(&mut self, input: Self::Input) -> Result<(), ApplyError> {
         let (done_tx, done_rx) = oneshot::channel();
+        let session_id = self.current_session_id;
         self.apply_tx
             .send(EndpointAssignmentApply {
                 addresses: input.relays,
-                routing: self.routing.clone().map(|slot| (slot, input.routing)),
+                routing: self
+                    .routing
+                    .clone()
+                    .map(|slot| (slot, input.routing, session_id)),
                 forwarding: self.forwarding.clone(),
                 done: done_tx,
             })
@@ -91,6 +97,12 @@ impl RoleAdapter for EndpointAssignmentAdapter {
     fn role_state(&self) -> Option<Arc<dyn RoleState>> {
         let forwarding = self.forwarding.as_ref()?;
         Some(forwarding.relays.clone())
+    }
+
+    fn on_connection_admitted(&mut self) -> Option<Box<dyn Send>> {
+        let guard = self.routing.as_ref()?.admit_hosting_session();
+        self.current_session_id = Some(guard.session_id());
+        Some(Box::new(guard))
     }
 }
 

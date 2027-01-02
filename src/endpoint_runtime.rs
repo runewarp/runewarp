@@ -83,6 +83,12 @@ impl EndpointRuntime {
             .collect()
     }
 
+    /// Local certificate diagnostics for assigned Terminate-mode hostnames, separate from
+    /// routing and without claiming external reachability.
+    pub fn certificate_statuses(&self) -> Vec<crate::LocalCertificateStatus> {
+        self.instance.certificate_statuses()
+    }
+
     /// Run until `shutdown_signal` resolves with the shutdown mode.
     pub async fn run<F>(self, shutdown_signal: F) -> Result<(), Box<dyn Error>>
     where

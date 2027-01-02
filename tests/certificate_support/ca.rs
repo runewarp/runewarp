@@ -89,22 +89,53 @@ impl Drop for Ingress {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum CertPolicy {
+    #[default]
+    Normal,
+    ValidityOffset {
+        not_before_secs: i64,
+        not_after_secs: i64,
+    },
+    WrongKey,
+    InjectedPrivateKey,
+    ExtraSan(String),
+    WildcardSan(String),
+    CaLeaf,
+    ClientOnlyEku,
+    UntrustedIssuer,
+}
+
+type FinalizeBarrier = (
+    tokio::sync::oneshot::Sender<String>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 #[derive(Default)]
 struct Order {
     /// The DNS identifier the order asked for, which its challenge is sent to as SNI.
     hostname: String,
     authorized: bool,
+    invalid: bool,
     certificate: Option<String>,
 }
 struct State {
     base: String,
     ca: Authority,
+    untrusted_ca: Authority,
     orders: Mutex<HashMap<usize, Order>>,
+    order_hostnames: Mutex<Vec<String>>,
     count: AtomicUsize,
     requests: AtomicUsize,
     challenges: AtomicUsize,
+    challenge_failures: AtomicUsize,
     fail_orders: AtomicBool,
+    block_challenges: AtomicBool,
     stall_first_order: AtomicBool,
+    cert_policy: Mutex<CertPolicy>,
+    cert_policies_by_host: Mutex<HashMap<String, CertPolicy>>,
+    blocked_hosts: Mutex<std::collections::HashSet<String>>,
+    finalize_barrier: Mutex<Option<FinalizeBarrier>>,
     accounts: Mutex<Vec<Value>>,
     target: SocketAddr,
 }
@@ -134,12 +165,20 @@ impl FakeCa {
         let state = Arc::new(State {
             base: base.clone(),
             ca,
+            untrusted_ca: Authority::new(),
             orders: Mutex::new(HashMap::new()),
+            order_hostnames: Mutex::new(Vec::new()),
             count: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             challenges: AtomicUsize::new(0),
+            challenge_failures: AtomicUsize::new(0),
             fail_orders: AtomicBool::new(false),
+            block_challenges: AtomicBool::new(false),
             stall_first_order: AtomicBool::new(true),
+            cert_policy: Mutex::new(CertPolicy::Normal),
+            cert_policies_by_host: Mutex::new(HashMap::new()),
+            blocked_hosts: Mutex::new(std::collections::HashSet::new()),
+            finalize_barrier: Mutex::new(None),
             accounts: Mutex::new(Vec::new()),
             target,
         });
@@ -172,11 +211,54 @@ impl FakeCa {
     pub fn challenges(&self) -> usize {
         self.state.challenges.load(Ordering::SeqCst)
     }
+    pub fn challenge_failures(&self) -> usize {
+        self.state.challenge_failures.load(Ordering::SeqCst)
+    }
+    pub fn order_hostnames(&self) -> Vec<String> {
+        self.state.order_hostnames.lock().unwrap().clone()
+    }
     pub fn requests(&self) -> usize {
         self.state.requests.load(Ordering::SeqCst)
     }
     pub fn fail_orders(&self, fail: bool) {
         self.state.fail_orders.store(fail, Ordering::SeqCst);
+    }
+    pub fn block_challenges(&self, block: bool) {
+        self.state.block_challenges.store(block, Ordering::SeqCst);
+    }
+    pub fn set_host_blocked(&self, hostname: &str, blocked: bool) {
+        let mut set = self.state.blocked_hosts.lock().unwrap();
+        if blocked {
+            set.insert(hostname.to_owned());
+        } else {
+            set.remove(hostname);
+        }
+    }
+    pub fn set_cert_policy(&self, policy: CertPolicy) {
+        *self.state.cert_policy.lock().unwrap() = policy;
+    }
+    pub fn set_host_cert_policy(&self, hostname: &str, policy: Option<CertPolicy>) {
+        let mut map = self.state.cert_policies_by_host.lock().unwrap();
+        match policy {
+            Some(policy) => {
+                map.insert(hostname.to_owned(), policy);
+            }
+            None => {
+                map.remove(hostname);
+            }
+        }
+    }
+    /// Pause the next `/finalize` request after receiving it, returning `(arrived_hostname_rx, release_tx)`.
+    pub fn arm_finalize_barrier(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.finalize_barrier.lock().unwrap() = Some((arrived_tx, release_rx));
+        (arrived_rx, release_tx)
     }
     /// Whether the first order stalls for 30 seconds (the default, for takeover tests).
     pub fn stall_first_order(&self, stall: bool) {
@@ -185,6 +267,11 @@ impl FakeCa {
     /// Decoded `newAccount` request payloads, oldest first.
     pub fn account_payloads(&self) -> Vec<Value> {
         self.state.accounts.lock().unwrap().clone()
+    }
+    /// Sign a leaf certificate with this fixture's CA issuer (for seeding cache fixtures).
+    pub fn sign_leaf(&self, key: &KeyPair, params: CertificateParams) -> String {
+        let cert = params.signed_by(key, &self.state.ca.issuer).unwrap();
+        format!("{}{}", cert.pem(), self.state.ca.pem)
     }
 }
 impl Drop for FakeCa {
@@ -226,6 +313,7 @@ async fn handle(
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        state.order_hostnames.lock().unwrap().push(hostname.clone());
         state.orders.lock().unwrap().insert(
             id,
             Order {
@@ -253,12 +341,19 @@ async fn handle(
     } else {
         let id: usize = path.rsplit('/').next().unwrap().parse().unwrap();
         if path.starts_with("/auth/") {
-            let (authorized, hostname) = {
+            let (authorized, invalid, hostname) = {
                 let orders = state.orders.lock().unwrap();
                 let order = orders.get(&id).unwrap();
-                (order.authorized, order.hostname.clone())
+                (order.authorized, order.invalid, order.hostname.clone())
             };
-            json!({"status":if authorized {"valid"} else {"pending"},"identifier":{"type":"dns","value":hostname},"challenges":[{"type":"tls-alpn-01","url":format!("{}/challenge/{id}",state.base),"token":format!("local-token-{id}"),"status":"pending"}]}).to_string()
+            let status = if invalid {
+                "invalid"
+            } else if authorized {
+                "valid"
+            } else {
+                "pending"
+            };
+            json!({"status":status,"identifier":{"type":"dns","value":hostname},"challenges":[{"type":"tls-alpn-01","url":format!("{}/challenge/{id}",state.base),"token":format!("local-token-{id}"),"status":status}]}).to_string()
         } else if path.starts_with("/challenge/") {
             let hostname = state
                 .orders
@@ -268,31 +363,121 @@ async fn handle(
                 .unwrap()
                 .hostname
                 .clone();
-            observe_acme_challenge_for(state.target, &hostname)
-                .await
-                .unwrap();
-            state.challenges.fetch_add(1, Ordering::SeqCst);
-            state
-                .orders
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .unwrap()
-                .authorized = true;
+            let blocked = state.block_challenges.load(Ordering::SeqCst)
+                || state.blocked_hosts.lock().unwrap().contains(&hostname);
+            let outcome = if blocked {
+                Err(io::Error::other("controlled challenge validation blocked"))
+            } else {
+                observe_acme_challenge_for(state.target, &hostname).await
+            };
+            match outcome {
+                Ok(()) => {
+                    state.challenges.fetch_add(1, Ordering::SeqCst);
+                    state
+                        .orders
+                        .lock()
+                        .unwrap()
+                        .get_mut(&id)
+                        .unwrap()
+                        .authorized = true;
+                }
+                Err(_) => {
+                    state.challenge_failures.fetch_add(1, Ordering::SeqCst);
+                    state.orders.lock().unwrap().get_mut(&id).unwrap().invalid = true;
+                }
+            }
             json!({}).to_string()
         } else if path.starts_with("/finalize/") {
+            let hostname = state
+                .orders
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .hostname
+                .clone();
+            let barrier = state.finalize_barrier.lock().unwrap().take();
+            if let Some((arrived_tx, release_rx)) = barrier {
+                let _ = arrived_tx.send(hostname.clone());
+                let _ = release_rx.await;
+            }
+            let policy = state
+                .cert_policies_by_host
+                .lock()
+                .unwrap()
+                .get(&hostname)
+                .cloned()
+                .unwrap_or_else(|| state.cert_policy.lock().unwrap().clone());
             let csr = CertificateSigningRequestDer::from(decode(payload["csr"].as_str().unwrap()));
             let mut csr = CertificateSigningRequestParams::from_der(&csr).unwrap();
-            csr.params.not_before = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
-            csr.params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(90);
-            let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+            let now = time::OffsetDateTime::now_utc();
+            csr.params.not_before = now - time::Duration::minutes(1);
+            csr.params.not_after = now + time::Duration::days(90);
+            let issued_pem = match policy {
+                CertPolicy::Normal => {
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::ValidityOffset {
+                    not_before_secs,
+                    not_after_secs,
+                } => {
+                    csr.params.not_before = now + time::Duration::seconds(not_before_secs);
+                    csr.params.not_after = now + time::Duration::seconds(not_after_secs);
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::WrongKey => {
+                    let wrong_key = KeyPair::generate().unwrap();
+                    let certificate = csr.params.signed_by(&wrong_key, &state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::InjectedPrivateKey => {
+                    let extra_key = KeyPair::generate().unwrap();
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!(
+                        "{}{}{}",
+                        extra_key.serialize_pem(),
+                        certificate.pem(),
+                        state.ca.pem
+                    )
+                }
+                CertPolicy::ExtraSan(extra) => {
+                    csr.params
+                        .subject_alt_names
+                        .push(rcgen::SanType::DnsName(extra.try_into().unwrap()));
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::WildcardSan(wild) => {
+                    csr.params.subject_alt_names =
+                        vec![rcgen::SanType::DnsName(wild.try_into().unwrap())];
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::CaLeaf => {
+                    csr.params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::ClientOnlyEku => {
+                    csr.params.extended_key_usages =
+                        vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+                    let certificate = csr.signed_by(&state.ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.ca.pem)
+                }
+                CertPolicy::UntrustedIssuer => {
+                    let certificate = csr.signed_by(&state.untrusted_ca.issuer).unwrap();
+                    format!("{}{}", certificate.pem(), state.untrusted_ca.pem)
+                }
+            };
             state
                 .orders
                 .lock()
                 .unwrap()
                 .get_mut(&id)
                 .unwrap()
-                .certificate = Some(format!("{}{}", certificate.pem(), state.ca.pem));
+                .certificate = Some(issued_pem);
             order_json(&state, id)
         } else if path.starts_with("/certificate/") {
             state
@@ -319,7 +504,9 @@ async fn handle(
 fn order_json(state: &State, id: usize) -> String {
     let orders = state.orders.lock().unwrap();
     let order = orders.get(&id).unwrap();
-    let status = if order.certificate.is_some() {
+    let status = if order.invalid {
+        "invalid"
+    } else if order.certificate.is_some() {
         "valid"
     } else if order.authorized {
         "ready"

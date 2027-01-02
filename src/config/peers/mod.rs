@@ -515,17 +515,28 @@ fn check_service_name(
     }
 }
 
+pub(super) struct PeerValidationOptions {
+    pub(super) managed: bool,
+    pub(super) acme_present: bool,
+    pub(super) check_service_tls_material: bool,
+    pub(super) error_detail: ConfigErrorDetail,
+}
+
 /// Validates everything peers add. Returns the Services left for Visitors, by their TCP backend,
 /// for the ordinary checks.
 pub(super) fn validate(
     prepared: PreparedPeers,
     services: Vec<PreparedEndpointServiceConfig>,
-    managed: bool,
-    check_service_tls_material: bool,
+    options: PeerValidationOptions,
     managed_services: &mut BTreeMap<String, super::ManagedServiceConfig>,
-    error_detail: ConfigErrorDetail,
     messages: &mut Vec<String>,
 ) -> (Vec<PreparedEndpointServiceConfig>, EndpointPeers) {
+    let PeerValidationOptions {
+        managed,
+        acme_present,
+        check_service_tls_material,
+        error_detail,
+    } = options;
     let PreparedPeers {
         command,
         pins,
@@ -579,6 +590,7 @@ pub(super) fn validate(
             service,
             &known,
             managed,
+            acme_present,
             check_service_tls_material,
             managed_services,
             error_detail,
@@ -662,10 +674,12 @@ fn unpinned<'a>(target: &'a TargetName, known: &HashSet<String>) -> Option<&'a s
 }
 
 /// Validates the half of a Service that peers see. Returns the half for Visitors, if it has one.
+#[allow(clippy::too_many_arguments)]
 fn validate_service(
     service: PreparedEndpointServiceConfig,
     known: &HashSet<String>,
     managed: bool,
+    acme_present: bool,
     check_service_tls_material: bool,
     managed_services: &mut BTreeMap<String, super::ManagedServiceConfig>,
     error_detail: ConfigErrorDetail,
@@ -818,13 +832,15 @@ fn validate_service(
                     }
                 }
                 (None, None) if tls_mode == Some(super::EndpointTlsMode::Terminate) => {
-                    messages.push(format!(
-                        "{} = \"terminate\" with {key} requires {} and {}",
-                        fields.field("visitor-tls"),
-                        fields.sibling("cert-file"),
-                        fields.sibling("key-file")
-                    ));
-                    cert_valid = false;
+                    if !acme_present {
+                        messages.push(format!(
+                            "{} = \"terminate\" with {key} requires {} and {}, or [acme] / --acme",
+                            fields.field("visitor-tls"),
+                            fields.sibling("cert-file"),
+                            fields.sibling("key-file")
+                        ));
+                        cert_valid = false;
+                    }
                 }
                 (None, None) => {}
             }

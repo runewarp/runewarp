@@ -1,6 +1,7 @@
 mod acme_hostnames;
 mod address_controller;
 mod address_worker;
+mod assigned_acme;
 mod assignment_convergence;
 mod config_reload;
 pub(crate) mod connect;
@@ -35,6 +36,8 @@ pub(crate) use address_worker::{
     connected_session_until, production_address_worker_factory, wait_for_retry_delay,
     wait_for_shutdown,
 };
+pub(crate) use assigned_acme::AssignedAcmeContext;
+pub use assigned_acme::{LocalCertificateSource, LocalCertificateStatus};
 pub use assignment_convergence::EndpointAssignmentConvergence;
 pub(crate) use config_reload::EndpointConfigReloader;
 pub use managed_adapter::EndpointAssignmentAdapter;

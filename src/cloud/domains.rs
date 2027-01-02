@@ -333,6 +333,7 @@ pub enum DomainApiError {
         expected_id: String,
         actual_id: String,
     },
+    StaleResponse(&'static str),
     RequestIdConflict,
     UncertainReply {
         request_id: String,
@@ -399,6 +400,10 @@ impl fmt::Display for DomainApiError {
             } => write!(
                 formatter,
                 "refusing stale or replacement Domain claim `{actual_id}` (request is bound to immutable claim ID `{expected_id}`)"
+            ),
+            Self::StaleResponse(reason) => write!(
+                formatter,
+                "refusing stale Domain response from management server: {reason}"
             ),
             Self::RequestIdConflict => formatter.write_str(
                 "request ID was already used for a different Domain request; omit --request-id or supply a fresh request ID",
@@ -1145,9 +1150,14 @@ pub fn parse_release_domain_response_checked(
             "released domain does not match requested canonical_domain",
         ));
     }
-    if domain.version < spec.expected_version {
+    if domain.canonical_owner.account_id != spec.canonical_owner_account_id {
         return Err(DomainApiError::InvalidDomainResponse(
-            "stale release response version is older than expected_version",
+            "released domain owner does not match requested canonical_owner",
+        ));
+    }
+    if domain.version < spec.expected_version {
+        return Err(DomainApiError::StaleResponse(
+            "release response version is older than expected_version",
         ));
     }
 
@@ -1159,6 +1169,24 @@ pub fn parse_release_domain_response_checked(
             None => DomainEnforcement::Enforced,
         },
     };
+
+    match enforcement {
+        DomainEnforcement::Enforced => {
+            if domain.proof_state != DomainProofState::Released {
+                return Err(DomainApiError::StaleResponse(
+                    "enforced release response did not report proof_state=released",
+                ));
+            }
+        }
+        DomainEnforcement::Pending => {
+            if domain.proof_state != DomainProofState::Released && !domain.has_pending_enforcement()
+            {
+                return Err(DomainApiError::StaleResponse(
+                    "pending release response did not report released or pending enforcement",
+                ));
+            }
+        }
+    }
 
     Ok(ReleaseDomainResult {
         request_id: request_id.to_owned(),
@@ -1354,6 +1382,7 @@ where
                 error @ ManagementClientError::DomainApi(
                     DomainApiError::RequestIdConflict
                     | DomainApiError::DomainReplaced { .. }
+                    | DomainApiError::StaleResponse(_)
                     | DomainApiError::ReflectedSecret
                     | DomainApiError::RecentVerificationRequired
                     | DomainApiError::PendingEnforcement
@@ -1666,8 +1695,47 @@ mod tests {
                 None
             )
             .unwrap_err(),
+            DomainApiError::StaleResponse(
+                "release response version is older than expected_version"
+            )
+        );
+
+        // Stale pre-release 200 OK (still verified, not released)
+        let mut unreleased = sample_domain_json();
+        unreleased["version"] = json!(3);
+        unreleased["proof_state"] = json!("verified");
+        let unreleased_body = serde_json::to_vec(&unreleased).unwrap();
+        assert_eq!(
+            parse_release_domain_response_checked(
+                &unreleased_body,
+                StatusCode::OK,
+                "req_r1",
+                &spec,
+                None
+            )
+            .unwrap_err(),
+            DomainApiError::StaleResponse(
+                "enforced release response did not report proof_state=released"
+            )
+        );
+
+        // Mismatched canonical_owner
+        let mut wrong_owner = sample_domain_json();
+        wrong_owner["version"] = json!(4);
+        wrong_owner["proof_state"] = json!("released");
+        wrong_owner["canonical_owner"]["account_id"] = json!("acct_other");
+        let wrong_owner_body = serde_json::to_vec(&wrong_owner).unwrap();
+        assert_eq!(
+            parse_release_domain_response_checked(
+                &wrong_owner_body,
+                StatusCode::OK,
+                "req_r1",
+                &spec,
+                None
+            )
+            .unwrap_err(),
             DomainApiError::InvalidDomainResponse(
-                "stale release response version is older than expected_version"
+                "released domain owner does not match requested canonical_owner"
             )
         );
 

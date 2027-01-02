@@ -6,7 +6,9 @@ use tokio::sync::watch;
 use super::TerminationTlsConfigs;
 use crate::hostname::PublicHostnameMap;
 use crate::tls_material::{LeafTlsMaterial, TlsMaterialError};
-use crate::{EndpointTlsMode, PublicHostname, PublicHostnamePattern, ServiceConfig};
+use crate::{
+    EndpointTlsMode, ManagedServiceConfig, PublicHostname, PublicHostnamePattern, ServiceConfig,
+};
 
 macro_rules! wildcard_acme_reason {
     () => {
@@ -114,13 +116,25 @@ pub(super) enum VisitorServices {
     Waiting,
 }
 
+enum AssignedTlsMode {
+    Passthrough,
+    Terminate(Arc<rustls::ServerConfig>),
+}
+
 pub(super) struct AssignedService {
     backend: String,
+    mode: AssignedTlsMode,
     withdrawn: watch::Receiver<()>,
 }
 
 pub(super) enum VisitorRoute<'a> {
-    Terminate(&'a ServiceConfig, &'a TerminationTlsConfigs),
+    Terminate {
+        backend: std::borrow::Cow<'a, str>,
+        proxy: bool,
+        tls_config: Option<Arc<rustls::ServerConfig>>,
+        acme_challenge: Option<Arc<rustls::ServerConfig>>,
+        withdrawn: Option<watch::Receiver<()>>,
+    },
     Passthrough {
         backend: std::borrow::Cow<'a, str>,
         proxy: bool,
@@ -128,29 +142,80 @@ pub(super) enum VisitorRoute<'a> {
     },
 }
 
+/// Runtime state of a `managed-hostnames = true` Service: its local TCP target, TLS mode, and
+/// loaded supplied certificate (when in Terminate mode).
+#[derive(Clone)]
+pub(crate) struct ManagedServiceRuntime {
+    pub(crate) backend_address: String,
+    pub(crate) tls_mode: EndpointTlsMode,
+    pub(crate) certificate: Option<LeafTlsMaterial>,
+}
+
+pub(crate) fn managed_service_runtimes(
+    managed: &BTreeMap<String, ManagedServiceConfig>,
+    certificates: &BTreeMap<String, LeafTlsMaterial>,
+) -> BTreeMap<String, ManagedServiceRuntime> {
+    managed
+        .iter()
+        .map(|(name, config)| {
+            (
+                name.clone(),
+                ManagedServiceRuntime {
+                    backend_address: config.backend_address.clone(),
+                    tls_mode: config.tls_mode.clone(),
+                    certificate: certificates.get(name).cloned(),
+                },
+            )
+        })
+        .collect()
+}
+
+struct ActiveGrant {
+    withdrawn: watch::Sender<()>,
+    /// Last valid supplied certificate and its built TLS config when serving in Terminate mode.
+    /// `None` when the Service is in Passthrough mode.
+    terminated_cert: Option<(LeafTlsMaterial, Arc<rustls::ServerConfig>)>,
+}
+
 struct State {
     // Only this map owns senders. Dropping a grant permanently closes its receivers,
     // even if the same name is immediately reassigned.
-    grants: HashMap<(PublicHostnamePattern, String), watch::Sender<()>>,
+    grants: HashMap<(PublicHostnamePattern, String), ActiveGrant>,
 
     local: Arc<ServicesSnapshot>,
-    managed: BTreeMap<String, String>,
+    managed: BTreeMap<String, ManagedServiceRuntime>,
     visitors: VisitorServices,
 }
 
 impl State {
     fn resolve_grants(&mut self) {
         let mut routes = PublicHostnameMap::default();
-        for ((pattern, name), sender) in &self.grants {
+        for ((pattern, name), grant) in &self.grants {
+            let service = &self.managed[name];
+            let mode = match &grant.terminated_cert {
+                Some((_, tls_config)) => AssignedTlsMode::Terminate(Arc::clone(tls_config)),
+                None => AssignedTlsMode::Passthrough,
+            };
             let _ = routes.insert(
                 pattern.clone(),
                 AssignedService {
-                    backend: self.managed[name].clone(),
-                    withdrawn: sender.subscribe(),
+                    backend: service.backend_address.clone(),
+                    mode,
+                    withdrawn: grant.withdrawn.subscribe(),
                 },
             );
         }
         self.visitors = VisitorServices::Assigned(Arc::new(routes));
+    }
+}
+
+fn terminated_cert_entry(
+    existing: Option<(LeafTlsMaterial, Arc<rustls::ServerConfig>)>,
+    cert: &LeafTlsMaterial,
+) -> (LeafTlsMaterial, Arc<rustls::ServerConfig>) {
+    match existing {
+        Some((before, tls_config)) if before.same_chain(cert) => (before, tls_config),
+        _ => (cert.clone(), cert.server_config()),
     }
 }
 
@@ -171,7 +236,7 @@ impl LiveServices {
 
     pub(crate) fn with_routing(
         snapshot: ServicesSnapshot,
-        managed: &BTreeMap<String, String>,
+        managed: &BTreeMap<String, ManagedServiceRuntime>,
         local_allowed: bool,
     ) -> Self {
         let local = Arc::new(snapshot);
@@ -196,20 +261,47 @@ impl LiveServices {
                 state.visitors = VisitorServices::Local(state.local.clone());
             }
             crate::EndpointRouting::AssignmentOnly(rows) => {
+                let State {
+                    grants: prior_grants,
+                    managed,
+                    ..
+                } = &mut *state;
                 let mut grants = HashMap::new();
                 for row in rows {
-                    // The backend supplies TLS. No assigned termination source is available.
-                    if row.certificate_source != crate::CertificateSource::Supplied
-                        || !state.managed.contains_key(&row.service)
-                    {
+                    if row.certificate_source != crate::CertificateSource::Supplied {
                         continue;
                     }
+                    let Some(service) = managed.get(&row.service) else {
+                        continue;
+                    };
                     let key = (row.hostname, row.service);
-                    let sender = state
-                        .grants
-                        .remove(&key)
+                    let prior = prior_grants.remove(&key);
+                    let terminated_cert = match service.tls_mode {
+                        EndpointTlsMode::Passthrough => None,
+                        EndpointTlsMode::Terminate => {
+                            let Some(cert) = service
+                                .certificate
+                                .as_ref()
+                                .filter(|cert| cert.covers_pattern(&key.0))
+                            else {
+                                continue;
+                            };
+                            Some(terminated_cert_entry(
+                                prior.as_ref().and_then(|g| g.terminated_cert.clone()),
+                                cert,
+                            ))
+                        }
+                    };
+                    let withdrawn = prior
+                        .map(|grant| grant.withdrawn)
                         .unwrap_or_else(|| watch::Sender::new(()));
-                    grants.insert(key, sender);
+                    grants.insert(
+                        key,
+                        ActiveGrant {
+                            withdrawn,
+                            terminated_cert,
+                        },
+                    );
                 }
                 state.grants = grants;
                 state.resolve_grants();
@@ -234,12 +326,21 @@ impl LiveServices {
             VisitorServices::Assigned(routes) => {
                 let assigned = routes.get(name.as_str())?;
                 assigned.withdrawn.has_changed().ok()?;
-                let route = VisitorRoute::Passthrough {
-                    backend: assigned.backend.clone().into(),
-                    proxy: false,
-                    withdrawn: Some(assigned.withdrawn.clone()),
+                let route = match &assigned.mode {
+                    AssignedTlsMode::Passthrough => VisitorRoute::Passthrough {
+                        backend: assigned.backend.clone().into(),
+                        proxy: false,
+                        withdrawn: Some(assigned.withdrawn.clone()),
+                    },
+                    AssignedTlsMode::Terminate(tls_config) => VisitorRoute::Terminate {
+                        backend: assigned.backend.clone().into(),
+                        proxy: false,
+                        tls_config: Some(Arc::clone(tls_config)),
+                        acme_challenge: None,
+                        withdrawn: Some(assigned.withdrawn.clone()),
+                    },
                 };
-                // A long-lived proxy only needs its own target and cancellation signal.
+                // A long-lived proxy only needs its own target, TLS config and cancellation signal.
                 *accepted = VisitorServices::Waiting;
                 Some(route)
             }
@@ -248,7 +349,16 @@ impl LiveServices {
             {
                 let service = snapshot.select(name)?;
                 Some(match service.tls_mode {
-                    EndpointTlsMode::Terminate => VisitorRoute::Terminate(service, snapshot.tls()),
+                    EndpointTlsMode::Terminate => VisitorRoute::Terminate {
+                        backend: service.backend_address.as_str().into(),
+                        proxy: service.proxy_protocol.is_some(),
+                        tls_config: snapshot.tls().default_server_config(name.as_str()).cloned(),
+                        acme_challenge: snapshot
+                            .tls()
+                            .acme_challenge_server_config(name.as_str())
+                            .cloned(),
+                        withdrawn: None,
+                    },
                     EndpointTlsMode::Passthrough => VisitorRoute::Passthrough {
                         backend: service.backend_address.as_str().into(),
                         proxy: service.proxy_protocol.is_some(),
@@ -269,7 +379,44 @@ impl LiveServices {
             .clone()
     }
 
-    pub(crate) fn replace(&self, snapshot: ServicesSnapshot, managed: &BTreeMap<String, String>) {
+    /// Reject a reload when a kept Terminate-mode managed Service's replacement certificate
+    /// would no longer cover an active assigned hostname, so the last valid certificate survives.
+    pub(crate) fn check_managed_replacement(
+        &self,
+        managed: &BTreeMap<String, ManagedServiceRuntime>,
+    ) -> Result<(), String> {
+        let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(state.visitors, VisitorServices::Assigned(_)) {
+            return Ok(());
+        }
+        for ((pattern, name), grant) in &state.grants {
+            if grant.terminated_cert.is_none() {
+                continue;
+            }
+            let Some(service) = managed.get(name) else {
+                continue;
+            };
+            if service.tls_mode != EndpointTlsMode::Terminate {
+                continue;
+            }
+            let covered = service
+                .certificate
+                .as_ref()
+                .is_some_and(|cert| cert.covers_pattern(pattern));
+            if !covered {
+                return Err(format!(
+                    "supplied certificate does not cover assigned hostname `{pattern}`"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(
+        &self,
+        snapshot: ServicesSnapshot,
+        managed: &BTreeMap<String, ManagedServiceRuntime>,
+    ) {
         let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
         state.local = Arc::new(snapshot);
         state.managed = managed.clone();
@@ -279,9 +426,33 @@ impl LiveServices {
             }
             VisitorServices::Assigned(_) => {
                 // A reload may narrow a publication, never restore a removed grant.
-                state
-                    .grants
-                    .retain(|(_, name), _| managed.contains_key(name));
+                state.grants.retain(|(pattern, name), grant| {
+                    let Some(service) = managed.get(name) else {
+                        return false;
+                    };
+                    match service.tls_mode {
+                        EndpointTlsMode::Passthrough => {
+                            grant.terminated_cert = None;
+                            true
+                        }
+                        EndpointTlsMode::Terminate => {
+                            if let Some(cert) = service
+                                .certificate
+                                .as_ref()
+                                .filter(|cert| cert.covers_pattern(pattern))
+                            {
+                                let existing = grant.terminated_cert.take();
+                                grant.terminated_cert = Some(terminated_cert_entry(existing, cert));
+                                true
+                            } else {
+                                // Preserve the last valid certificate if a concurrent publish
+                                // raced the pre-check; drop a Passthrough->Terminate switch
+                                // whose certificate does not cover the pattern.
+                                grant.terminated_cert.is_some()
+                            }
+                        }
+                    }
+                });
                 state.resolve_grants();
             }
             VisitorServices::Waiting => {}
@@ -302,6 +473,18 @@ pub(crate) fn load_service_certificate(
         return Ok(None);
     };
     LeafTlsMaterial::load(&files.cert_file, &files.key_file, hostnames).map(Some)
+}
+
+/// Read a managed Terminate-mode Service's own `cert-file`/`key-file` without hostname SAN
+/// checks (SANs are matched against Control's assigned patterns). Blocking: it reads both files.
+pub(crate) fn load_managed_service_certificate(
+    service: &ManagedServiceConfig,
+) -> Result<Option<LeafTlsMaterial>, TlsMaterialError> {
+    let (EndpointTlsMode::Terminate, Some(files)) = (&service.tls_mode, &service.certificate)
+    else {
+        return Ok(None);
+    };
+    LeafTlsMaterial::load(&files.cert_file, &files.key_file, &[] as &[&str]).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

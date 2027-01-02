@@ -183,16 +183,18 @@ pub(crate) fn validate_ca_bundle(path: &Path) -> Result<RootCertStore, TlsMateri
     Ok(roots)
 }
 
-/// Validates that `cert_file` and `key_file` hold a matching leaf certificate and private key,
-/// and that the leaf's DNS SANs cover every hostname in `required_hostnames`.
-///
-/// Performs no chain, issuer, or CA verification so self-signed certificates and certificates
-/// issued by any private or public CA work alike.
-pub(crate) fn validate_leaf_tls_material(
+fn validate_leaf_tls_material_with_sans(
     cert_file: &Path,
     key_file: &Path,
     required_hostnames: &[impl fmt::Display],
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsMaterialError> {
+) -> Result<
+    (
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+        Vec<String>,
+    ),
+    TlsMaterialError,
+> {
     let cert_chain = load_certificate_chain(cert_file)?;
     let private_key = load_private_key(key_file)?;
     crate::crypto::server_config_builder()
@@ -249,6 +251,21 @@ pub(crate) fn validate_leaf_tls_material(
         }
     }
 
+    Ok((cert_chain, private_key, dns_sans))
+}
+
+/// Validates that `cert_file` and `key_file` hold a matching leaf certificate and private key,
+/// and that the leaf's DNS SANs cover every hostname in `required_hostnames`.
+///
+/// Performs no chain, issuer, or CA verification so self-signed certificates and certificates
+/// issued by any private or public CA work alike.
+pub(crate) fn validate_leaf_tls_material(
+    cert_file: &Path,
+    key_file: &Path,
+    required_hostnames: &[impl fmt::Display],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsMaterialError> {
+    let (cert_chain, private_key, _) =
+        validate_leaf_tls_material_with_sans(cert_file, key_file, required_hostnames)?;
     Ok((cert_chain, private_key))
 }
 
@@ -259,6 +276,7 @@ pub struct LeafTlsMaterial {
     key: Arc<CertifiedKey>,
     fingerprint: String,
     expires_at: Option<SystemTime>,
+    dns_sans: Arc<[String]>,
 }
 
 impl fmt::Debug for LeafTlsMaterial {
@@ -279,8 +297,8 @@ impl LeafTlsMaterial {
         key_file: &Path,
         required_hostnames: &[impl fmt::Display],
     ) -> Result<Self, TlsMaterialError> {
-        let (cert_chain, private_key) =
-            validate_leaf_tls_material(cert_file, key_file, required_hostnames)?;
+        let (cert_chain, private_key, dns_sans) =
+            validate_leaf_tls_material_with_sans(cert_file, key_file, required_hostnames)?;
         let fingerprint = Sha256::digest(cert_chain[0].as_ref())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -292,6 +310,7 @@ impl LeafTlsMaterial {
             key: Arc::new(key),
             fingerprint,
             expires_at,
+            dns_sans: dns_sans.into(),
         })
     }
 
@@ -307,6 +326,21 @@ impl LeafTlsMaterial {
     /// Whether `other` serves the same certificate chain.
     pub(crate) fn same_chain(&self, other: &Self) -> bool {
         self.key.cert == other.key.cert
+    }
+
+    /// Whether this leaf's DNS SANs cover `pattern`: exact names match an exact SAN or a
+    /// covering single-label wildcard SAN; wildcard patterns require the identical wildcard SAN.
+    pub(crate) fn covers_pattern(&self, pattern: &crate::PublicHostnamePattern) -> bool {
+        match pattern {
+            crate::PublicHostnamePattern::Exact(name) => self
+                .dns_sans
+                .iter()
+                .any(|san| dns_san_matches_hostname(san, name.as_str())),
+            crate::PublicHostnamePattern::Wildcard(parent) => self
+                .dns_sans
+                .iter()
+                .any(|san| san.strip_prefix("*.") == Some(parent.as_str())),
+        }
     }
 
     /// A TLS server config that always serves this certificate.
@@ -399,9 +433,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        TlsMaterialError, validate_ca_bundle, validate_leaf_tls_material,
+        LeafTlsMaterial, TlsMaterialError, validate_ca_bundle, validate_leaf_tls_material,
         validate_relay_tls_material,
     };
+    use crate::PublicHostnamePattern;
 
     fn write_self_signed(
         dir: &std::path::Path,
@@ -553,5 +588,34 @@ mod tests {
             validate_ca_bundle(&dir.path().join("missing.crt")),
             Err(TlsMaterialError::ReadFile { .. })
         ));
+    }
+
+    #[test]
+    fn leaf_material_covers_exact_and_identical_wildcard_patterns() {
+        let dir = tempdir().unwrap();
+        let (cert, key) = write_self_signed(
+            dir.path(),
+            "mixed",
+            &["App.Example.Test.", "*.preview.example.test"],
+        );
+        let material = LeafTlsMaterial::load(&cert, &key, &[] as &[&str]).unwrap();
+
+        let pattern = |s: &str| PublicHostnamePattern::try_from(s).unwrap();
+        assert!(material.covers_pattern(&pattern("app.example.test")));
+        assert!(material.covers_pattern(&pattern("one.preview.example.test")));
+        assert!(material.covers_pattern(&pattern("*.preview.example.test")));
+
+        assert!(!material.covers_pattern(&pattern("other.example.test")));
+        assert!(!material.covers_pattern(&pattern("preview.example.test")));
+        assert!(!material.covers_pattern(&pattern("a.b.preview.example.test")));
+        assert!(!material.covers_pattern(&pattern("*.example.test")));
+        assert!(!material.covers_pattern(&pattern("*.sub.preview.example.test")));
+
+        let (exact_only_cert, exact_only_key) =
+            write_self_signed(dir.path(), "exact", &["one.preview.example.test"]);
+        let exact_only =
+            LeafTlsMaterial::load(&exact_only_cert, &exact_only_key, &[] as &[&str]).unwrap();
+        assert!(exact_only.covers_pattern(&pattern("one.preview.example.test")));
+        assert!(!exact_only.covers_pattern(&pattern("*.preview.example.test")));
     }
 }

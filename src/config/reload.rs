@@ -346,6 +346,8 @@ pub struct EndpointReloadCandidate {
     /// One entry per `config.services` item, `Some` for each Terminate-mode Service with its own
     /// certificate files.
     pub(crate) certificates: Vec<Option<LeafTlsMaterial>>,
+    /// Supplied certificates for `managed-hostnames = true` Terminate-mode Services.
+    pub(crate) managed_certificates: std::collections::BTreeMap<String, LeafTlsMaterial>,
 }
 
 impl EndpointReloadCandidate {
@@ -427,9 +429,18 @@ impl EndpointConfigSource {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let mut managed_certificates = std::collections::BTreeMap::new();
+        for (name, service) in &candidate.managed_services {
+            if let Some(cert) = crate::endpoint::load_managed_service_certificate(service)
+                .map_err(|error| ConfigReloadRejection::tls_material("service", &error))?
+            {
+                managed_certificates.insert(name.clone(), cert);
+            }
+        }
         Ok(EndpointReloadCandidate {
             config: candidate,
             certificates,
+            managed_certificates,
         })
     }
 }

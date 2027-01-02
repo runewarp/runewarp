@@ -257,13 +257,16 @@ Both Endpoint session roles require `routing` as part of the [marker 2 cutover](
 - `certificate_source` is required. Use `supplied` for exact or wildcard names, `acme` for exact names, or `provider` for exact names with a required `provider_wildcard` matching that one-label child. Omit `provider_wildcard` otherwise. A certificate wildcard grants no sibling routes.
 - Core validates the whole Revision before applying it. It retains the previous input and sends no acknowledgment for a malformed replacement. An acknowledgment confirms input acceptance only.
 
-For example, add these Services to the Managed Endpoint configuration. Each backend must terminate TLS and present the certificate for its assigned names.
+For example, add these Services to the Managed Endpoint configuration. A passthrough Service leaves TLS to its Local backend; a Terminate-mode Service supplies its own `cert-file` and `key-file` covering its assigned names.
 
 ```toml
 [[service]]
 name = "web"
 managed-hostnames = true
-backend = "tcp://127.0.0.1:8443"
+backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
+cert-file = "/etc/runewarp/preview-wildcard.crt"
+key-file = "/etc/runewarp/preview-wildcard.key"
 
 [[service]]
 name = "api"
@@ -271,9 +274,9 @@ managed-hostnames = true
 backend = "tcp://127.0.0.1:9443"
 ```
 
-With the Relay grants in place, `a.preview.example.com` reaches port 8443 and `api.example.com` reaches 9443. Only `supplied` supports passthrough. The Endpoint refuses `app.example.com` and `api.other.example` because assigned provider and ACME termination are unavailable. It requests no certificates and never tries local rules, another certificate or another TLS mode. The Relay still handles HTTP redirects independently.
+With the Relay grants in place, `a.preview.example.com` terminates TLS on the Endpoint with `preview-wildcard.crt` (which must carry the identical `*.preview.example.com` SAN) and proxies plaintext to port 8080, while `api.example.com` passes TLS through to port 9443. For `supplied` assignments in Terminate mode, an exact assignment requires a matching DNS SAN and a wildcard assignment requires the identical wildcard SAN; incomplete or mismatched files are rejected without substituting ACME, provider, or another Service's certificate, and a rejected reload preserves the last valid certificate while unaffected names keep serving. The Endpoint refuses `app.example.com` and `api.other.example` because assigned provider and ACME termination are unavailable. It requests no certificates and never tries local rules, another certificate or another TLS mode. The Relay still handles HTTP redirects independently.
 
-Publish after the Service opts in. A missing or opted-out Service gets no route. Withdrawing a row, changing its Service or certificate source, or successfully removing or opting out the Service closes its assigned streams. Control loss alone leaves accepted routes in memory. Local removal works offline, and restoring consent needs a fresh snapshot even if the Revision repeats on reconnect. A rejected reload leaves routes intact and cannot prevent later withdrawal. Peer access still follows local `allow-peers`.
+Publish after the Service opts in. A missing or opted-out Service gets no route. Withdrawing a row, changing its Service or certificate source, or successfully removing or opting out the Service closes its assigned streams (both passthrough and terminated). Control loss alone leaves accepted routes in memory. Local removal works offline, and restoring consent needs a fresh snapshot even if the Revision repeats on reconnect. A rejected reload leaves routes and last valid certificates intact and cannot prevent later withdrawal. Peer access still follows local `allow-peers`. Automated fixture tests in `tests/peer_cli.rs`, `tests/endpoint_reload_candidate.rs`, `src/endpoint/config_reload.rs`, and `src/tls_material.rs` verify real SNI for mixed exact and wildcard names, rejection of incomplete or mismatched files, unaffected traffic, and last-valid preservation against local in-process Relay, Endpoint, and stand-in Control servers; live verification against a deployed Control server is separate from those fixture runs.
 
 ### Mirroring Static config
 

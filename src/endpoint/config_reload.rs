@@ -157,10 +157,23 @@ impl EndpointConfigReloader {
             .into_iter()
             .filter(|hostname| !acme_running.contains(hostname.as_str()))
             .collect();
+        let managed_certificates_replaced = self
+            .tls
+            .managed_certificates
+            .iter()
+            .filter(|(name, before)| {
+                candidate
+                    .managed_certificates
+                    .get(*name)
+                    .is_some_and(|after| !before.same_chain(after))
+            })
+            .count();
+        let managed_changed = self.running.managed_services != candidate.config.managed_services
+            || managed_certificates_replaced > 0;
         let peers_changed = self.running.peers.pins != candidate.config.peers.pins
             || self.running.peers.services != candidate.config.peers.services;
         if changes.is_empty()
-            && self.running.managed_services == candidate.config.managed_services
+            && !managed_changed
             && !peers_changed
             && relay_changes.is_empty()
             && acme_added.is_empty()
@@ -192,13 +205,23 @@ impl EndpointConfigReloader {
                 (prepared.configs, (hostname, prepared.runtime))
             })
             .unzip();
-        let tls = self
-            .tls
-            .replaced(candidate.certificates, &acme_removed, acme_configs);
+        let tls = self.tls.replaced(
+            candidate.certificates,
+            candidate.managed_certificates,
+            &acme_removed,
+            acme_configs,
+        );
         let configs = match tls.configs(&services) {
             Ok(configs) => configs,
             Err(error) => return Some(self.reject(&error)),
         };
+        let managed_runtimes = crate::endpoint::managed_service_runtimes(
+            &candidate.config.managed_services,
+            &tls.managed_certificates,
+        );
+        if let Err(error) = self.services.check_managed_replacement(&managed_runtimes) {
+            return Some(self.reject(&error));
+        }
         // Pins, peer Services and Relay addresses apply whole or not at all, and before anything
         // else, so a refusal leaves the running config. Nothing fails past this point.
         let local = LocalConfig::of(&candidate.config);
@@ -215,10 +238,8 @@ impl EndpointConfigReloader {
         if let Err(error) = reloaded {
             return Some(self.reject(&error.to_string()));
         }
-        self.services.replace(
-            ServicesSnapshot::new(services, configs),
-            &candidate.config.managed_services,
-        );
+        self.services
+            .replace(ServicesSnapshot::new(services, configs), &managed_runtimes);
         // Control may publish immediately when the inventory notification wakes reporting.
         self.forwarding
             .relays
@@ -231,7 +252,7 @@ impl EndpointConfigReloader {
             services_added: changes.added,
             services_removed: changes.removed,
             services_changed: changes.changed,
-            certificates_replaced: changes.certificates_replaced,
+            certificates_replaced: changes.certificates_replaced + managed_certificates_replaced,
             relays_added: relay_changes.added,
             relays_removed: relay_changes.removed,
             acme_hostnames_added,
@@ -1333,7 +1354,16 @@ identity-key = "identity.key"
         let mut direct_exact = base_config.clone();
         direct_exact.managed_services = exact_names
             .iter()
-            .map(|name| (name.clone(), "127.0.0.1:8443".to_owned()))
+            .map(|name| {
+                (
+                    name.clone(),
+                    crate::ManagedServiceConfig {
+                        backend_address: "127.0.0.1:8443".to_owned(),
+                        tls_mode: crate::EndpointTlsMode::Passthrough,
+                        certificate: None,
+                    },
+                )
+            })
             .collect();
         let exact_instance = EndpointInstancePrep::prepare(&direct_exact)
             .await
@@ -1348,7 +1378,16 @@ identity-key = "identity.key"
         let mut direct_oversized = base_config.clone();
         direct_oversized.managed_services = oversized_names
             .iter()
-            .map(|name| (name.clone(), "127.0.0.1:8443".to_owned()))
+            .map(|name| {
+                (
+                    name.clone(),
+                    crate::ManagedServiceConfig {
+                        backend_address: "127.0.0.1:8443".to_owned(),
+                        tls_mode: crate::EndpointTlsMode::Passthrough,
+                        certificate: None,
+                    },
+                )
+            })
             .collect();
         let prep_err = EndpointInstancePrep::prepare(&direct_oversized)
             .await
@@ -1480,5 +1519,171 @@ identity-key = "identity.key"
                 .is_err(),
             "rejected reload must not notify RoleState::changed"
         );
+    }
+
+    #[tokio::test]
+    async fn assigned_supplied_termination_validates_sans_rotates_and_preserves_last_valid_on_rejection()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        crate::init_identity_key(&dir.path().join("identity.key")).unwrap();
+        let write_san_cert = |stem: &str, sans: &[&str]| {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = rcgen::CertificateParams::new(
+                sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            params.is_ca = rcgen::IsCa::NoCa;
+            let cert = params.self_signed(&key).unwrap();
+            fs::write(dir.path().join(format!("{stem}.crt")), cert.pem()).unwrap();
+            fs::write(dir.path().join(format!("{stem}.key")), key.serialize_pem()).unwrap();
+        };
+        write_san_cert("web", &["app.example.test"]);
+        write_san_cert("wild", &["*.preview.example.test"]);
+        write_san_cert("badwild", &["one.bad.example.test"]);
+
+        let config = r#"
+control = "control.example.test"
+identity-key = "identity.key"
+[[service]]
+name = "web"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8080"
+visitor-tls = "terminate"
+cert-file = "web.crt"
+key-file = "web.key"
+[[service]]
+name = "wild"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8081"
+visitor-tls = "terminate"
+cert-file = "wild.crt"
+key-file = "wild.key"
+[[service]]
+name = "badwild"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8082"
+visitor-tls = "terminate"
+cert-file = "badwild.crt"
+key-file = "badwild.key"
+[[service]]
+name = "pass"
+managed-hostnames = true
+backend = "tcp://127.0.0.1:8443"
+"#;
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, config).unwrap();
+        let source =
+            EndpointConfigSource::from_cli(Some(config_path), EndpointRuntimeArgs::default())
+                .unwrap();
+        let running = source.resolve().unwrap();
+        let instance = EndpointInstancePrep::prepare(&running).await.unwrap();
+        let mut reloader = instance.config_reloader(source, running);
+        let shutdown = OrderlyShutdown::new(Duration::ZERO, Duration::ZERO);
+        let live = instance.live_services();
+
+        live.publish(crate::EndpointRouting::AssignmentOnly(vec![
+            crate::HostnameAssignment {
+                hostname: "app.example.test".parse().unwrap(),
+                service: "web".into(),
+                certificate_source: crate::CertificateSource::Supplied,
+            },
+            crate::HostnameAssignment {
+                hostname: "missing.example.test".parse().unwrap(),
+                service: "web".into(),
+                certificate_source: crate::CertificateSource::Supplied,
+            },
+            crate::HostnameAssignment {
+                hostname: "*.preview.example.test".parse().unwrap(),
+                service: "wild".into(),
+                certificate_source: crate::CertificateSource::Supplied,
+            },
+            crate::HostnameAssignment {
+                hostname: "*.bad.example.test".parse().unwrap(),
+                service: "badwild".into(),
+                certificate_source: crate::CertificateSource::Supplied,
+            },
+            crate::HostnameAssignment {
+                hostname: "pass.example.test".parse().unwrap(),
+                service: "pass".into(),
+                certificate_source: crate::CertificateSource::Supplied,
+            },
+            crate::HostnameAssignment {
+                hostname: "acme.example.test".parse().unwrap(),
+                service: "web".into(),
+                certificate_source: crate::CertificateSource::Acme,
+            },
+            crate::HostnameAssignment {
+                hostname: "prov.example.test".parse().unwrap(),
+                service: "web".into(),
+                certificate_source: crate::CertificateSource::Provider {
+                    wildcard: "*.example.test".parse().unwrap(),
+                },
+            },
+        ]));
+
+        let resolve_tls = |host: &str| {
+            let mut accepted = live.load_for_visitor();
+            match live.resolve(&mut accepted, &PublicHostname::try_from(host).unwrap()) {
+                Some(super::super::service::VisitorRoute::Terminate { tls_config, .. }) => {
+                    tls_config
+                }
+                _ => None,
+            }
+        };
+
+        let app_v1 = resolve_tls("app.example.test").expect("exact supplied must terminate");
+        let wild_v1 =
+            resolve_tls("one.preview.example.test").expect("wildcard supplied must terminate");
+        assert!(
+            matches!(
+                live.resolve(
+                    &mut live.load_for_visitor(),
+                    &PublicHostname::try_from("pass.example.test").unwrap()
+                ),
+                Some(super::super::service::VisitorRoute::Passthrough { .. })
+            ),
+            "passthrough managed service must stay passthrough"
+        );
+        for rejected in [
+            "missing.example.test",
+            "one.bad.example.test",
+            "acme.example.test",
+            "prov.example.test",
+        ] {
+            assert!(
+                live.resolve(
+                    &mut live.load_for_visitor(),
+                    &PublicHostname::try_from(rejected).unwrap()
+                )
+                .is_none(),
+                "{rejected} must not resolve"
+            );
+        }
+
+        // Valid in-place rotation replaces the TLS config for app.example.test.
+        write_san_cert("web", &["app.example.test"]);
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Applied)
+        );
+        let app_v2 = resolve_tls("app.example.test").expect("rotated exact must terminate");
+        assert!(!Arc::ptr_eq(&app_v1, &app_v2));
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Unchanged)
+        );
+
+        // SAN-mismatched replacement is rejected and preserves the last valid certificate (app_v2).
+        write_san_cert("web", &["wrong.example.test"]);
+        assert_eq!(
+            reloader.reload(&shutdown).await,
+            Some(ConfigReloadOutcome::Rejected)
+        );
+        let app_after_reject =
+            resolve_tls("app.example.test").expect("last valid cert must survive rejection");
+        assert!(Arc::ptr_eq(&app_v2, &app_after_reject));
+        let wild_after_reject =
+            resolve_tls("one.preview.example.test").expect("unaffected wildcard must survive");
+        assert!(Arc::ptr_eq(&wild_v1, &wild_after_reject));
     }
 }

@@ -531,7 +531,10 @@ impl EndpointInstancePrep {
             _forwards: forwards,
             services: LiveServices::with_routing(
                 ServicesSnapshot::new(services, configs),
-                &config.managed_services,
+                &crate::endpoint::managed_service_runtimes(
+                    &config.managed_services,
+                    &sources.managed_certificates,
+                ),
                 config.admission == crate::EndpointAdmission::Static,
             ),
             service_tls: sources,
@@ -624,6 +627,8 @@ struct LoadedTerminationTls {
 pub(crate) struct ServiceTlsSources {
     /// One entry per Service, `Some` for a Terminate-mode Service with its own files.
     pub(crate) certificates: Vec<Option<LeafTlsMaterial>>,
+    /// Supplied certificates for `managed-hostnames = true` Terminate-mode Services.
+    pub(crate) managed_certificates: BTreeMap<String, LeafTlsMaterial>,
     acme: BTreeMap<String, AcmeTlsConfigs>,
 }
 
@@ -633,11 +638,12 @@ impl ServiceTlsSources {
         self.acme.keys().cloned().collect()
     }
 
-    /// Sources for a new Service list: its `certificates`, without the ACME configs of
-    /// `removed` and with those of `added`.
+    /// Sources for a new Service list: its `certificates` and `managed_certificates`, without the
+    /// ACME configs of `removed` and with those of `added`.
     pub(crate) fn replaced(
         &self,
         certificates: Vec<Option<LeafTlsMaterial>>,
+        managed_certificates: BTreeMap<String, LeafTlsMaterial>,
         removed: &BTreeSet<String>,
         added: impl IntoIterator<Item = AcmeTlsConfigs>,
     ) -> Self {
@@ -648,7 +654,11 @@ impl ServiceTlsSources {
                 .into_iter()
                 .map(|configs| (configs.hostname.to_string(), configs)),
         );
-        Self { certificates, acme }
+        Self {
+            certificates,
+            managed_certificates,
+            acme,
+        }
     }
 
     /// Terminate-mode TLS configs for `services`, the list `certificates` was loaded for.
@@ -1467,6 +1477,7 @@ async fn load_termination_tls_configs(
 ) -> Result<LoadedTerminationTls, String> {
     let mut sources = ServiceTlsSources {
         certificates: load_service_certificates(settings)?,
+        managed_certificates: load_managed_service_certificates(settings)?,
         acme: BTreeMap::new(),
     };
     let mut acme_runtimes = BTreeMap::new();
@@ -1514,6 +1525,28 @@ fn load_service_certificates(
             Ok(certificate)
         })
         .collect()
+}
+
+/// Load the certificate files of every managed Terminate-mode Service that has them.
+fn load_managed_service_certificates(
+    settings: &EndpointConfig,
+) -> Result<BTreeMap<String, LeafTlsMaterial>, String> {
+    let mut loaded = BTreeMap::new();
+    for (name, service) in &settings.managed_services {
+        let certificate = crate::endpoint::load_managed_service_certificate(service)
+            .map_err(|error| error.to_string())?;
+        if let Some(certificate) = certificate {
+            if let Some(files) = service.certificate.as_ref() {
+                crate::private_permissions::warn_if_loose(
+                    "endpoint",
+                    crate::private_permissions::PrivatePath::TlsPrivateKey,
+                    &files.key_file,
+                );
+            }
+            loaded.insert(name.clone(), certificate);
+        }
+    }
+    Ok(loaded)
 }
 
 #[cfg(test)]

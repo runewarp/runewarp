@@ -12,31 +12,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use runewarp::cloud::{
-    AccountIdentity, CallerGrant, ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST,
-    DevicePollOptions, EndpointApiError, EndpointEnforcement, EndpointLifecycle, EnrollmentError,
-    GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError,
-    GrantCreateOutcome, GrantEnforcement, GrantLifecycle, GrantTargetSpec, ManagedEndpoint,
+    AccountIdentity, AssignmentEnforcement, AssignmentHostnameKind, CallerGrant,
+    ConditionalDeleteOutcome, DEFAULT_MANAGEMENT_HOST, DevicePollOptions, EndpointApiError,
+    EndpointEnforcement, EndpointLifecycle, EnrollmentError, GatewayApiError, GatewayAssignment,
+    GatewayCreateOutcome, GatewayCreateSpec, GatewayState, GrantApiError, GrantCreateOutcome,
+    GrantEnforcement, GrantLifecycle, GrantTargetSpec, InventoryFreshness, ManagedEndpoint,
     ManagedGateway, ManagementApiError, ManagementClient, ManagementClientConfig,
-    ManagementClientError, ManagementOrigin, ManagementSession, RUNEWARP_CLOUD_ENV, SessionStore,
-    StoredSession, WILDCARD_SERVICE_WARNING, generate_request_id, validate_endpoint_id,
-    validate_expected_version, validate_gateway_id, validate_grant_id, validate_installation_name,
-    validate_request_id, validate_session_id,
+    ManagementClientError, ManagementOrigin, ManagementSession, PublishAssignmentSpec,
+    RUNEWARP_CLOUD_ENV, SessionStore, StoredSession, WILDCARD_SERVICE_WARNING,
+    WithdrawAssignmentSpec, find_assignment_for_withdrawal, generate_request_id,
+    validate_assignment_id, validate_endpoint_id, validate_expected_version, validate_gateway_id,
+    validate_grant_id, validate_installation_name, validate_request_id, validate_service_name,
+    validate_session_id,
 };
 #[cfg(unix)]
 use runewarp::cloud::{
     EnrollmentCallerCandidate, EnrollmentOwner, InstallationBinding, InstallationStore,
     parse_caller_selection,
 };
-use runewarp::{ConfigEnvironment, ConfigRole, IdentityKey, resolve_endpoint_identity_key_path};
+use runewarp::{
+    ConfigEnvironment, ConfigRole, IdentityKey, PublicHostnamePattern,
+    resolve_endpoint_identity_key_path,
+};
 use serde::Serialize;
 
 use super::CommandResult;
 use crate::cli::{
     CloudAccountSubcommand, CloudArgs, CloudEndpointRenameArgs, CloudEndpointRetireArgs,
     CloudEndpointShowArgs, CloudEndpointSubcommand, CloudEnrollArgs, CloudGatewayCreateArgs,
-    CloudGatewayRenameArgs, CloudGatewayShowArgs, CloudGatewaySubcommand, CloudGrantCreateArgs,
-    CloudGrantListArgs, CloudGrantRevokeArgs, CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs,
-    CloudLogoutArgs, CloudSessionRevokeArgs, CloudSessionSubcommand, CloudSubcommand,
+    CloudGatewayPublishArgs, CloudGatewayRenameArgs, CloudGatewayShowArgs, CloudGatewaySubcommand,
+    CloudGatewayUnpublishArgs, CloudGrantCreateArgs, CloudGrantListArgs, CloudGrantRevokeArgs,
+    CloudGrantSubcommand, CloudJsonArgs, CloudLoginArgs, CloudLogoutArgs, CloudSessionRevokeArgs,
+    CloudSessionSubcommand, CloudSubcommand,
 };
 
 pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> CommandResult {
@@ -80,6 +87,12 @@ pub(super) async fn run(config_path: Option<PathBuf>, args: CloudArgs) -> Comman
             }
             CloudGatewaySubcommand::Rename(opts) => {
                 run_gateway_rename(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Publish(opts) => {
+                run_gateway_publish(origin, explicit_cloud, opts).await
+            }
+            CloudGatewaySubcommand::Unpublish(opts) => {
+                run_gateway_unpublish(origin, explicit_cloud, opts).await
             }
         },
         CloudSubcommand::Grant(grant) => match grant.command {
@@ -380,6 +393,13 @@ where
             Err(_) => Err(EnrollmentError::TerminalReadFailed),
         },
     }
+}
+
+#[cfg(unix)]
+fn write_stderr_prompt(text: &str) -> io::Result<()> {
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{text}")?;
+    stderr.flush()
 }
 
 #[cfg(unix)]
@@ -996,6 +1016,23 @@ struct GatewayCreateJson {
     outcome: GatewayCreateOutcome,
     published_services_count: usize,
     gateway: ManagedGateway,
+}
+
+#[derive(Serialize)]
+struct GatewayPublishJson {
+    origin: String,
+    request_id: String,
+    gateway: ManagedGateway,
+    assignment: GatewayAssignment,
+}
+
+#[derive(Serialize)]
+struct GatewayUnpublishJson {
+    origin: String,
+    request_id: String,
+    status: AssignmentEnforcement,
+    gateway: ManagedGateway,
+    assignment: GatewayAssignment,
 }
 
 fn validated_stored_session_id(session: &StoredSession) -> Option<String> {
@@ -2005,14 +2042,16 @@ fn map_gateway_client_error(
     let create_hint = format_gateway_create_hint(origin, explicit_cloud);
     match error {
         ManagementClientError::GatewayApi(GatewayApiError::RecentVerificationRequired)
-        | ManagementClientError::EndpointApi(EndpointApiError::RecentVerificationRequired) => {
+        | ManagementClientError::EndpointApi(EndpointApiError::RecentVerificationRequired)
+        | ManagementClientError::Api(ManagementApiError::RecentVerificationRequired) => {
             format!(
                 "{action} requires recent verification (expired proof); run `{login_hint}` and then explicitly retry `{retry_cmd}`"
             )
             .into()
         }
         ManagementClientError::GatewayApi(GatewayApiError::Unauthorized { status })
-        | ManagementClientError::EndpointApi(EndpointApiError::Unauthorized { status }) => format!(
+        | ManagementClientError::EndpointApi(EndpointApiError::Unauthorized { status })
+        | ManagementClientError::Api(ManagementApiError::Unauthorized { status }) => format!(
             "management session for {} is unauthorized or revoked (HTTP {status}); run `{login_hint}` to sign in again",
             origin.authority()
         )
@@ -2033,13 +2072,13 @@ fn map_gateway_client_error(
         .into(),
         ManagementClientError::GatewayApi(GatewayApiError::UncertainReply { request_id }) => {
             format!(
-                "{action} received an uncertain reply (request ID: {request_id}); the server may have already allocated the Gateway. Retry with the original request identity to reuse any existing allocation: `{retry_cmd}`"
+                "{action} received an uncertain reply (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
             )
             .into()
         }
         ManagementClientError::GatewayApi(GatewayApiError::CancelledUncertain { request_id }) => {
             format!(
-                "{action} was cancelled after dispatch (request ID: {request_id}); the server may have already allocated the Gateway. Retry with the original request identity to reuse any existing allocation: `{retry_cmd}`"
+                "{action} was cancelled after dispatch (request ID: {request_id}); the server may have already applied the change. Retry with the original request identity: `{retry_cmd}`"
             )
             .into()
         }
@@ -2398,6 +2437,905 @@ async fn run_gateway_rename(
         gateway.target_endpoint.endpoint_identity
     )?;
     Ok(())
+}
+
+fn format_gateway_publish_retry_command(
+    service: &str,
+    gateway_id: Option<&str>,
+    hostname: Option<&str>,
+    http_redirect: bool,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud gateway publish", origin, explicit_cloud);
+    if let Some(gw) = gateway_id {
+        cmd.push_str(&format!(" --gateway {gw}"));
+    }
+    if let Some(host) = hostname {
+        cmd.push_str(&format!(" --hostname {}", format_shell_quoted_arg(host)));
+    }
+    if !http_redirect {
+        cmd.push_str(" --http-redirect false");
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd.push_str(&format!(" {service}"));
+    cmd
+}
+
+fn format_gateway_unpublish_retry_command(
+    hostname: &str,
+    gateway_id: Option<&str>,
+    assignment_id: Option<&str>,
+    request_id: Option<&str>,
+    origin: &ManagementOrigin,
+    explicit_cloud: bool,
+) -> String {
+    let mut cmd = format_cloud_command("runewarp cloud gateway unpublish", origin, explicit_cloud);
+    if let Some(gw) = gateway_id {
+        cmd.push_str(&format!(" --gateway {gw}"));
+    }
+    if let Some(asgn) = assignment_id {
+        cmd.push_str(&format!(" --assignment-id {asgn}"));
+    }
+    if let Some(req_id) = request_id {
+        cmd.push_str(&format!(" --request-id {req_id}"));
+    }
+    cmd.push_str(&format!(" {}", format_shell_quoted_arg(hostname)));
+    cmd
+}
+
+fn format_signed_in_user_label(account: &AccountIdentity) -> String {
+    match (&account.user_name, &account.user_email) {
+        (Some(name), Some(email)) => format!("{name} <{email}> ({})", account.user_id),
+        (Some(name), None) => format!("{name} ({})", account.user_id),
+        (None, Some(email)) => format!("{email} ({})", account.user_id),
+        (None, None) => account.user_id.clone(),
+    }
+}
+
+fn format_account_owner_label(account: &AccountIdentity) -> String {
+    match &account.account_name {
+        Some(name) => format!("{name} ({})", account.account_id),
+        None => account.account_id.clone(),
+    }
+}
+
+#[cfg(unix)]
+async fn resolve_selected_gateway(
+    client: &ManagementClient,
+    origin: &ManagementOrigin,
+    token: &runewarp::cloud::AccessToken,
+    explicit_gateway_id: Option<&str>,
+    action: &str,
+    retry_cmd: &str,
+    explicit_cloud: bool,
+) -> Result<ManagedGateway, Box<dyn std::error::Error>> {
+    if let Some(gw_id) = explicit_gateway_id {
+        return client
+            .get_gateway(origin, token, gw_id)
+            .await
+            .map_err(|error| {
+                map_gateway_client_error(error, action, retry_cmd, origin, explicit_cloud, true)
+            });
+    }
+    let gateways = client.list_gateways(origin, token).await.map_err(|error| {
+        map_gateway_client_error(error, action, retry_cmd, origin, explicit_cloud, false)
+    })?;
+    match gateways.len() {
+        0 => {
+            let create_hint = format_gateway_create_hint(origin, explicit_cloud);
+            Err(format!(
+                "no Gateway targets exist for {}; create one explicitly with `{create_hint}`",
+                origin.authority()
+            )
+            .into())
+        }
+        1 => Ok(gateways.into_iter().next().expect("checked len == 1")),
+        _ => {
+            let choices = gateways
+                .iter()
+                .map(|gw| format!("{} ({})", gw.id, gw.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "multiple Gateways exist for {} ({choices}); pass `--gateway <ID>` to select one explicitly",
+                origin.authority()
+            )
+            .into())
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn run_gateway_publish(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayPublishArgs,
+) -> CommandResult {
+    validate_service_name(&args.service)?;
+    if let Some(ref gw_id) = args.gateway {
+        validate_gateway_id(gw_id)?;
+    }
+    let custom_hostname = match args.hostname {
+        Some(ref raw) => Some(
+            raw.parse::<PublicHostnamePattern>()
+                .map_err(|_| GatewayApiError::InvalidHostname)?,
+        ),
+        None => None,
+    };
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Hostname publication", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let custom_host_str = custom_hostname.as_ref().map(ToString::to_string);
+    let initial_retry_cmd = format_gateway_publish_retry_command(
+        &args.service,
+        args.gateway.as_deref(),
+        custom_host_str.as_deref(),
+        args.http_redirect,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = resolve_selected_gateway(
+            &client,
+            &origin,
+            &session.access_token,
+            args.gateway.as_deref(),
+            "resolving Gateway target",
+            &initial_retry_cmd,
+            explicit_cloud,
+        ) => result?,
+    };
+
+    let retry_cmd = format_gateway_publish_retry_command(
+        &args.service,
+        Some(&gateway.id),
+        custom_host_str.as_deref(),
+        args.http_redirect,
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let endpoint = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &gateway.target_endpoint.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("inspecting target Endpoint `{}`", gateway.target_endpoint.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    if endpoint.id != gateway.target_endpoint.id
+        || endpoint.endpoint_identity != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Gateway target Endpoint identity does not match live Endpoint record; inspect the Gateway before retrying"
+                .into(),
+        );
+    }
+    if endpoint.lifecycle == EndpointLifecycle::Retired {
+        return Err(GatewayApiError::EndpointRetired.into());
+    }
+    if endpoint.last_known_inventory.freshness != InventoryFreshness::Fresh {
+        return Err(GatewayApiError::StaleInventory.into());
+    }
+    if !endpoint
+        .last_known_inventory
+        .services
+        .iter()
+        .any(|s| s == &args.service)
+    {
+        return Err(GatewayApiError::ServiceNotOptedIn.into());
+    }
+
+    let (target_hostname, hostname_kind, hostname_kind_label) = match custom_hostname {
+        Some(pattern) => {
+            let label = if pattern.is_wildcard() {
+                "single-label wildcard"
+            } else {
+                "custom hostname"
+            };
+            (pattern, AssignmentHostnameKind::Custom, label)
+        }
+        None => {
+            let Some(ref public_addr) = gateway.public_address else {
+                return Err(format!(
+                    "Gateway `{}` has no allocated public address yet (state: {}); wait for provisioning to complete before publishing a provider hostname",
+                    gateway.id,
+                    gateway.state.display_label()
+                )
+                .into());
+            };
+            let provider_name = format!("{}.{}", args.service, public_addr);
+            let pattern: PublicHostnamePattern = provider_name
+                .parse()
+                .map_err(|_| GatewayApiError::InvalidHostname)?;
+            (
+                pattern,
+                AssignmentHostnameKind::Provider,
+                "provider hostname",
+            )
+        }
+    };
+
+    let redirect_label = if args.http_redirect {
+        "HTTP -> HTTPS redirect enabled"
+    } else {
+        "HTTP -> HTTPS redirect disabled"
+    };
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(prompt_block, "You are about to publish this hostname:");
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{})",
+                gateway.name, gateway.id, gateway.version, cell_ver
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{})",
+                gateway.name, gateway.id, gateway.version
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Target Endpoint:        {} ({}, v{})",
+            endpoint.name, endpoint.id, endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target fingerprint:     {} ({})",
+            endpoint.comparison_fingerprint, endpoint.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Service:                {} (opted-in inventory: fresh)",
+            args.service
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Address:                {} ({hostname_kind_label})",
+            target_hostname
+        );
+        let _ = writeln!(prompt_block, "  Redirect behavior:      {redirect_label}");
+        let _ = writeln!(
+            prompt_block,
+            "  Note:                   Publishing this address does not modify other assigned names or local configuration."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Hostname publication", e))?;
+
+    write_stderr_prompt(&format!(
+        "Confirm publishing {} -> {} on Gateway {} ({})? [y/N]: ",
+        target_hostname, args.service, gateway.name, gateway.id
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Hostname publication", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Hostname publication",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Pre-commit recheck: stop and require reconfirmation on stale versions, stale inventory,
+    // or target changes.
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    let rechecked_ep = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_endpoint(&origin, &session.access_token, &rechecked_gw.target_endpoint.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking target Endpoint `{}`", rechecked_gw.target_endpoint.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.public_address != gateway.public_address
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+        || rechecked_ep.id != endpoint.id
+        || rechecked_ep.version != endpoint.version
+        || rechecked_ep.endpoint_identity != endpoint.endpoint_identity
+        || rechecked_ep.lifecycle != EndpointLifecycle::Active
+    {
+        return Err(
+            "Hostname publication aborted: Gateway or target Endpoint changed while confirming (stale version or target change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+    if rechecked_ep.last_known_inventory.freshness != InventoryFreshness::Fresh {
+        return Err(GatewayApiError::StaleInventory.into());
+    }
+    if !rechecked_ep
+        .last_known_inventory
+        .services
+        .iter()
+        .any(|s| s == &args.service)
+    {
+        return Err(GatewayApiError::ServiceNotOptedIn.into());
+    }
+
+    let spec = PublishAssignmentSpec {
+        gateway_id: &rechecked_gw.id,
+        gateway_expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        target_endpoint_id: &rechecked_ep.id,
+        target_endpoint_expected_version: rechecked_ep.version,
+        target_endpoint_expected_identity: &rechecked_ep.endpoint_identity,
+        service: &args.service,
+        hostname: &target_hostname,
+        hostname_kind,
+        http_redirect: args.http_redirect,
+    };
+
+    let published = client
+        .publish_gateway_assignment_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("publishing hostname `{target_hostname}`"),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayPublishJson {
+            origin: session.origin,
+            request_id: published.request_id,
+            gateway: rechecked_gw,
+            assignment: published.assignment,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    writeln!(
+        stdout,
+        "Published {} -> {} on Gateway {} ({}) (assignment ID: {}, version {}, request ID: {}).",
+        published.assignment.hostname,
+        published.assignment.service,
+        rechecked_gw.name,
+        rechecked_gw.id,
+        published.assignment.id,
+        published.assignment.version,
+        published.request_id
+    )?;
+    writeln!(
+        stdout,
+        "  Target Endpoint:   {} ({}, {})",
+        rechecked_ep.name, rechecked_ep.id, rechecked_ep.endpoint_identity
+    )?;
+    writeln!(stdout, "  Redirect behavior: {redirect_label}")?;
+    match published.assignment.enforcement {
+        Some(AssignmentEnforcement::Pending) => {
+            writeln!(
+                stdout,
+                "  Enforcement:       pending (server is applying this assignment to live Relays)."
+            )?;
+        }
+        Some(AssignmentEnforcement::Enforced) => {
+            writeln!(stdout, "  Enforcement:       enforced.")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_publish(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewayPublishArgs,
+) -> CommandResult {
+    validate_service_name(&args.service)?;
+    if let Some(ref gw_id) = args.gateway {
+        validate_gateway_id(gw_id)?;
+    }
+    if let Some(ref raw) = args.hostname {
+        raw.parse::<PublicHostnamePattern>()
+            .map_err(|_| GatewayApiError::InvalidHostname)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Hostname publication",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_gateway_unpublish(
+    origin: ManagementOrigin,
+    explicit_cloud: bool,
+    args: CloudGatewayUnpublishArgs,
+) -> CommandResult {
+    let requested_hostname: PublicHostnamePattern = args
+        .hostname
+        .parse()
+        .map_err(|_| GatewayApiError::InvalidHostname)?;
+    if let Some(ref gw_id) = args.gateway {
+        validate_gateway_id(gw_id)?;
+    }
+    if let Some(ref asgn_id) = args.assignment_id {
+        validate_assignment_id(asgn_id)?;
+    }
+    let request_id = match args.request_id {
+        Some(ref id) => validate_request_id(id)
+            .map_err(|_| GatewayApiError::InvalidRequestId)?
+            .to_owned(),
+        None => generate_request_id(),
+    };
+
+    let store = SessionStore::open_default()?;
+    let login_hint = format_login_hint(&origin, explicit_cloud);
+    let Some(session) = store.load(&origin)? else {
+        return Err(format!(
+            "not signed in to {}; run `{login_hint}`",
+            origin.authority()
+        )
+        .into());
+    };
+
+    ensure_interactive_stdin().map_err(|e| map_grant_terminal_error("Hostname withdrawal", e))?;
+
+    let cancel = login_cancelled()?;
+    tokio::pin!(cancel);
+
+    let (config, poll_options) = build_client_settings()?;
+    let client = ManagementClient::new(config);
+    let normalized_host = requested_hostname.to_string();
+    let initial_retry_cmd = format_gateway_unpublish_retry_command(
+        &normalized_host,
+        args.gateway.as_deref(),
+        args.assignment_id.as_deref(),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let account = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_account(&origin, &session.access_token) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                "verifying signed-in account",
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let gateway = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = resolve_selected_gateway(
+            &client,
+            &origin,
+            &session.access_token,
+            args.gateway.as_deref(),
+            "resolving Gateway target",
+            &initial_retry_cmd,
+            explicit_cloud,
+        ) => result?,
+    };
+
+    let assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("listing assignments for Gateway `{}`", gateway.id),
+                &initial_retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    let target_assignment = find_assignment_for_withdrawal(
+        &assignments,
+        &requested_hostname,
+        args.assignment_id.as_deref(),
+    )?
+    .clone();
+
+    let retry_cmd = format_gateway_unpublish_retry_command(
+        &normalized_host,
+        Some(&gateway.id),
+        Some(&target_assignment.id),
+        Some(&request_id),
+        &origin,
+        explicit_cloud,
+    );
+
+    let redirect_label = if target_assignment.http_redirect {
+        "HTTP -> HTTPS redirect enabled"
+    } else {
+        "HTTP -> HTTPS redirect disabled"
+    };
+
+    let mut prompt_block = String::new();
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(prompt_block, "You are about to withdraw this hostname:");
+        let _ = writeln!(prompt_block, "  Origin:                 {}", session.origin);
+        let _ = writeln!(
+            prompt_block,
+            "  Signed-in identity:     {}",
+            format_signed_in_user_label(&account)
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Account owner:          {}",
+            format_account_owner_label(&account)
+        );
+        if let Some(cell_ver) = gateway.cell_edit_version {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{}, cell edit v{})",
+                gateway.name, gateway.id, gateway.version, cell_ver
+            );
+        } else {
+            let _ = writeln!(
+                prompt_block,
+                "  Gateway:                {} ({}, v{})",
+                gateway.name, gateway.id, gateway.version
+            );
+        }
+        let _ = writeln!(
+            prompt_block,
+            "  Target Endpoint:        {} ({}, v{})",
+            gateway.target_endpoint.name,
+            gateway.target_endpoint.id,
+            gateway.target_endpoint.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Target fingerprint:     {} ({})",
+            gateway.target_endpoint.comparison_fingerprint,
+            gateway.target_endpoint.endpoint_identity
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Assignment ID:          {} (v{})",
+            target_assignment.id, target_assignment.version
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Service:                {}",
+            target_assignment.service
+        );
+        let _ = writeln!(
+            prompt_block,
+            "  Address:                {}",
+            target_assignment.hostname
+        );
+        let _ = writeln!(prompt_block, "  Redirect behavior:      {redirect_label}");
+        let _ = writeln!(
+            prompt_block,
+            "  Note:                   Withdrawing this address preserves other assigned hostnames and private Peer access."
+        );
+    }
+    write_stderr_prompt(&prompt_block)?;
+
+    reject_pre_supplied_confirmation()
+        .map_err(|e| map_grant_terminal_error("Hostname withdrawal", e))?;
+
+    write_stderr_prompt(&format!(
+        "Confirm withdrawing {} (assignment {}) from Gateway {} ({})? [y/N]: ",
+        target_assignment.hostname, target_assignment.id, gateway.name, gateway.id
+    ))?;
+
+    let confirmed = match read_terminal_line(None, &mut cancel)
+        .await
+        .map_err(|e| map_grant_terminal_error("Hostname withdrawal", e))?
+    {
+        TerminalLineOutcome::Line(line) => {
+            let trimmed = line.trim();
+            trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        TerminalLineOutcome::Eof => false,
+    };
+    if !confirmed {
+        return Err(map_grant_terminal_error(
+            "Hostname withdrawal",
+            EnrollmentError::ConfirmationDeclined,
+        ));
+    }
+
+    // Pre-commit recheck: verify Gateway, target Endpoint, and exact immutable assignment ID/version.
+    let rechecked_gw = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.get_gateway(&origin, &session.access_token, &gateway.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking Gateway `{}`", gateway.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+    let rechecked_assignments = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(GatewayApiError::Cancelled.into()),
+        result = client.list_gateway_assignments(&origin, &session.access_token, &rechecked_gw.id) => result.map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!("rechecking assignments for Gateway `{}`", rechecked_gw.id),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?,
+    };
+
+    if rechecked_gw.id != gateway.id
+        || rechecked_gw.version != gateway.version
+        || rechecked_gw.cell_edit_version != gateway.cell_edit_version
+        || rechecked_gw.target_endpoint.id != gateway.target_endpoint.id
+        || rechecked_gw.target_endpoint.version != gateway.target_endpoint.version
+        || rechecked_gw.target_endpoint.endpoint_identity
+            != gateway.target_endpoint.endpoint_identity
+    {
+        return Err(
+            "Hostname withdrawal aborted: Gateway or target Endpoint changed while confirming (stale version or target change); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let rechecked_assignment = find_assignment_for_withdrawal(
+        &rechecked_assignments,
+        &requested_hostname,
+        Some(&target_assignment.id),
+    )?;
+    if rechecked_assignment.id != target_assignment.id
+        || rechecked_assignment.version != target_assignment.version
+        || rechecked_assignment.service != target_assignment.service
+        || rechecked_assignment.hostname != target_assignment.hostname
+    {
+        return Err(
+            "Hostname withdrawal aborted: assignment changed while confirming (stale version or replacement assignment); re-run to inspect and reconfirm"
+                .into(),
+        );
+    }
+
+    let spec = WithdrawAssignmentSpec {
+        gateway_id: &rechecked_gw.id,
+        gateway_expected_version: rechecked_gw.version,
+        cell_edit_version: rechecked_gw.cell_edit_version,
+        target_endpoint_id: &rechecked_gw.target_endpoint.id,
+        target_endpoint_expected_version: rechecked_gw.target_endpoint.version,
+        target_endpoint_expected_identity: &rechecked_gw.target_endpoint.endpoint_identity,
+        assignment_id: &rechecked_assignment.id,
+        assignment_expected_version: rechecked_assignment.version,
+        hostname: &rechecked_assignment.hostname,
+    };
+
+    let withdrawn = client
+        .withdraw_gateway_assignment_with_recovery(
+            &origin,
+            &session.access_token,
+            &request_id,
+            &spec,
+            poll_options,
+            &mut cancel,
+        )
+        .await
+        .map_err(|error| {
+            map_gateway_client_error(
+                error,
+                &format!(
+                    "withdrawing hostname `{}` (assignment `{}`)",
+                    rechecked_assignment.hostname, rechecked_assignment.id
+                ),
+                &retry_cmd,
+                &origin,
+                explicit_cloud,
+                false,
+            )
+        })?;
+
+    if args.json {
+        write_json_stdout(&GatewayUnpublishJson {
+            origin: session.origin,
+            request_id: withdrawn.request_id,
+            status: withdrawn.enforcement,
+            gateway: rechecked_gw,
+            assignment: withdrawn.assignment,
+        })?;
+        return Ok(());
+    }
+
+    let mut stdout = io::stdout().lock();
+    match withdrawn.enforcement {
+        AssignmentEnforcement::Pending => {
+            writeln!(
+                stdout,
+                "Withdrawal saved; enforcement is pending for {} (assignment ID: {}, version {}, request ID: {}).",
+                withdrawn.assignment.hostname,
+                withdrawn.assignment.id,
+                withdrawn.assignment.version,
+                withdrawn.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Status:          pending withdrawal (server is removing this hostname from live Relays and Endpoint)."
+            )?;
+        }
+        AssignmentEnforcement::Enforced => {
+            writeln!(
+                stdout,
+                "Withdrawal confirmed (enforced) for {} (assignment ID: {}, version {}, request ID: {}).",
+                withdrawn.assignment.hostname,
+                withdrawn.assignment.id,
+                withdrawn.assignment.version,
+                withdrawn.request_id
+            )?;
+            writeln!(
+                stdout,
+                "  Status:          confirmed completion (enforced)."
+            )?;
+        }
+    }
+    writeln!(
+        stdout,
+        "  Gateway:         {} ({})",
+        rechecked_gw.name, rechecked_gw.id
+    )?;
+    writeln!(
+        stdout,
+        "  Target Endpoint: {} ({}, {})",
+        rechecked_gw.target_endpoint.name,
+        rechecked_gw.target_endpoint.id,
+        rechecked_gw.target_endpoint.endpoint_identity
+    )?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_gateway_unpublish(
+    _origin: ManagementOrigin,
+    _explicit_cloud: bool,
+    args: CloudGatewayUnpublishArgs,
+) -> CommandResult {
+    args.hostname
+        .parse::<PublicHostnamePattern>()
+        .map_err(|_| GatewayApiError::InvalidHostname)?;
+    if let Some(ref gw_id) = args.gateway {
+        validate_gateway_id(gw_id)?;
+    }
+    if let Some(ref asgn_id) = args.assignment_id {
+        validate_assignment_id(asgn_id)?;
+    }
+    if let Some(ref id) = args.request_id {
+        validate_request_id(id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    }
+    Err(map_grant_terminal_error(
+        "Hostname withdrawal",
+        EnrollmentError::InteractiveTerminalRequired,
+    ))
 }
 
 fn format_grant_lifecycle_label(grant: &CallerGrant) -> &'static str {

@@ -12,13 +12,16 @@ use super::endpoints::{validate_endpoint_id, validate_expected_version};
 use super::enrollment::validate_installation_name;
 use super::grants::validate_request_id;
 use super::token::{AccessToken, DevicePollOptions, MAX_TRANSIENT_BACKOFF_SECS};
-use crate::EndpointIdentity;
+use crate::{EndpointIdentity, PublicHostnamePattern};
 
 /// Management API collection path for persistent public ingress Gateways.
 pub const GATEWAYS_PATH: &str = "/v1/gateways";
 
 /// Maximum accepted length for an immutable Gateway identifier.
 pub const MAX_GATEWAY_ID_LEN: usize = 256;
+
+/// Maximum accepted length for an immutable hostname assignment identifier.
+pub const MAX_ASSIGNMENT_ID_LEN: usize = 256;
 
 /// Maximum attempts when recovering a Gateway create after uncertain replies (transport error,
 /// timeout, or 5xx).
@@ -89,6 +92,8 @@ pub struct ManagedGateway {
     pub id: String,
     pub name: String,
     pub version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_edit_version: Option<u64>,
     pub state: GatewayState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_address: Option<String>,
@@ -123,6 +128,133 @@ pub struct GatewayCreateSpec<'a> {
     pub name: Option<&'a str>,
 }
 
+/// Whether an assignment uses the Gateway's provider hostname or a customer hostname/wildcard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentHostnameKind {
+    Provider,
+    Custom,
+}
+
+impl AssignmentHostnameKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Lifecycle state of one Gateway hostname assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentLifecycle {
+    Active,
+    Withdrawn,
+}
+
+impl AssignmentLifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+/// Server-side enforcement progress for a Gateway hostname assignment mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentEnforcement {
+    Enforced,
+    Pending,
+}
+
+impl AssignmentEnforcement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforced => "enforced",
+            Self::Pending => "pending",
+        }
+    }
+}
+
+fn serialize_hostname_pattern<S>(
+    pattern: &PublicHostnamePattern,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&pattern.to_string())
+}
+
+/// Verified hostname assignment record belonging to one Gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GatewayAssignment {
+    pub id: String,
+    pub gateway_id: String,
+    pub version: u64,
+    pub service: String,
+    #[serde(serialize_with = "serialize_hostname_pattern")]
+    pub hostname: PublicHostnamePattern,
+    pub hostname_kind: AssignmentHostnameKind,
+    pub http_redirect: bool,
+    pub lifecycle: AssignmentLifecycle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<AssignmentEnforcement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withdrawn_at: Option<String>,
+}
+
+/// Verified result of publishing one hostname assignment on a Gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublishAssignmentResult {
+    pub request_id: String,
+    pub assignment: GatewayAssignment,
+}
+
+/// Verified result of withdrawing one hostname assignment from a Gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WithdrawAssignmentResult {
+    pub request_id: String,
+    pub enforcement: AssignmentEnforcement,
+    pub assignment: GatewayAssignment,
+}
+
+/// Confirmed target and hostname tuple bound into a publish assignment request.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishAssignmentSpec<'a> {
+    pub gateway_id: &'a str,
+    pub gateway_expected_version: u64,
+    pub cell_edit_version: Option<u64>,
+    pub target_endpoint_id: &'a str,
+    pub target_endpoint_expected_version: u64,
+    pub target_endpoint_expected_identity: &'a EndpointIdentity,
+    pub service: &'a str,
+    pub hostname: &'a PublicHostnamePattern,
+    pub hostname_kind: AssignmentHostnameKind,
+    pub http_redirect: bool,
+}
+
+/// Confirmed target and immutable assignment tuple bound into a withdraw assignment request.
+#[derive(Clone, Copy, Debug)]
+pub struct WithdrawAssignmentSpec<'a> {
+    pub gateway_id: &'a str,
+    pub gateway_expected_version: u64,
+    pub cell_edit_version: Option<u64>,
+    pub target_endpoint_id: &'a str,
+    pub target_endpoint_expected_version: u64,
+    pub target_endpoint_expected_identity: &'a EndpointIdentity,
+    pub assignment_id: &'a str,
+    pub assignment_expected_version: u64,
+    pub hostname: &'a PublicHostnamePattern,
+}
+
 fn serialize_endpoint_identity<S>(
     identity: &EndpointIdentity,
     serializer: S,
@@ -139,23 +271,45 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatewayApiError {
     InvalidGatewayId,
+    InvalidAssignmentId,
     InvalidEndpointId,
+    InvalidServiceName,
+    InvalidHostname,
     InvalidExpectedVersion,
     InvalidName,
     InvalidRequestId,
     InvalidResponseJson,
     InvalidGatewayResponse(&'static str),
-    Unauthorized { status: StatusCode },
+    Unauthorized {
+        status: StatusCode,
+    },
     AccessDenied,
     RecentVerificationRequired,
     NotFound,
+    AssignmentNotFound,
     VersionConflict,
     NameConflict,
+    HostnameConflict,
+    ServiceNotOptedIn,
+    StaleInventory,
+    WildcardChildRefused {
+        wildcard: String,
+        assignment_id: String,
+    },
+    AssignmentReplaced {
+        expected_id: String,
+        actual_id: String,
+    },
+    SaveFailed,
     EndpointRetired,
     RequestIdConflict,
-    UncertainReply { request_id: String },
+    UncertainReply {
+        request_id: String,
+    },
     Cancelled,
-    CancelledUncertain { request_id: String },
+    CancelledUncertain {
+        request_id: String,
+    },
     ReflectedSecret,
 }
 
@@ -165,8 +319,17 @@ impl fmt::Display for GatewayApiError {
             Self::InvalidGatewayId => formatter.write_str(
                 "invalid Gateway ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
             ),
+            Self::InvalidAssignmentId => formatter.write_str(
+                "invalid assignment ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
+            ),
             Self::InvalidEndpointId => formatter.write_str(
                 "invalid Endpoint ID: must be a non-empty identifier using only ASCII letters, digits, `.`, `_`, or `-`, and must not be `.` or contain `..`",
+            ),
+            Self::InvalidServiceName => formatter.write_str(
+                "invalid Service name: must be 1 to 63 lowercase ASCII letters, digits, or interior hyphens",
+            ),
+            Self::InvalidHostname => formatter.write_str(
+                "invalid hostname: must be a fully qualified public hostname or single-label wildcard (`*.parent.example`)",
             ),
             Self::InvalidExpectedVersion => {
                 formatter.write_str("invalid expected version: must be a positive integer (>= 1)")
@@ -195,26 +358,55 @@ impl fmt::Display for GatewayApiError {
                 "this action requires recent verification (expired proof); run `runewarp cloud login` and explicitly retry the command",
             ),
             Self::NotFound => formatter.write_str("Gateway target not found"),
+            Self::AssignmentNotFound => {
+                formatter.write_str("hostname assignment not found on the selected Gateway")
+            }
             Self::VersionConflict => formatter.write_str(
-                "Gateway or Endpoint changed concurrently (stale expected version); re-read the resource and retry with its current version",
+                "Gateway, assignment, or Endpoint changed concurrently (stale expected version); re-read the resource and retry with its current version",
             ),
             Self::NameConflict => {
                 formatter.write_str("Gateway name conflicts with an existing Gateway")
             }
+            Self::HostnameConflict => formatter.write_str(
+                "hostname is already assigned or conflicts with an existing assignment",
+            ),
+            Self::ServiceNotOptedIn => formatter.write_str(
+                "Service is not opted in for managed hostnames on the target Endpoint; set `managed-hostnames = true` on that Service and reload",
+            ),
+            Self::StaleInventory => formatter.write_str(
+                "target Endpoint Service inventory is stale or unknown; ensure the Endpoint hosting session is connected and reporting fresh inventory before publishing",
+            ),
+            Self::WildcardChildRefused {
+                wildcard,
+                assignment_id,
+            } => write!(
+                formatter,
+                "cannot withdraw a child name covered by wildcard assignment `{wildcard}` (ID: `{assignment_id}`); withdraw the literal wildcard `{wildcard}` explicitly if you intend to remove it"
+            ),
+            Self::AssignmentReplaced {
+                expected_id,
+                actual_id,
+            } => write!(
+                formatter,
+                "refusing to replay withdrawal against replacement assignment `{actual_id}` (retry is bound to original assignment ID `{expected_id}`)"
+            ),
+            Self::SaveFailed => formatter.write_str(
+                "withdrawal failed to save on the management server; the assignment was not changed",
+            ),
             Self::EndpointRetired => {
-                formatter.write_str("cannot create a Gateway targeting a retired Endpoint")
+                formatter.write_str("cannot target a retired Endpoint")
             }
             Self::RequestIdConflict => formatter.write_str(
                 "request ID was already used for a different Gateway request; omit --request-id or supply a fresh request ID",
             ),
             Self::UncertainReply { request_id } => write!(
                 formatter,
-                "Gateway request received an uncertain reply and could not be verified (request ID: {request_id}); the server may have already allocated or updated the Gateway"
+                "Gateway request received an uncertain reply and could not be verified (request ID: {request_id}); the server may have already applied the change"
             ),
             Self::Cancelled => formatter.write_str("Gateway operation cancelled"),
             Self::CancelledUncertain { request_id } => write!(
                 formatter,
-                "Gateway operation cancelled after request was dispatched (request ID: {request_id}); the server may have already allocated or updated the Gateway"
+                "Gateway operation cancelled after request was dispatched (request ID: {request_id}); the server may have already applied the change"
             ),
             Self::ReflectedSecret => formatter.write_str(
                 "management server response unexpectedly reflected the active bearer token",
@@ -238,6 +430,148 @@ pub fn validate_gateway_id(id: &str) -> Result<&str, GatewayApiError> {
         return Err(GatewayApiError::InvalidGatewayId);
     }
     Ok(id)
+}
+
+/// Validates an immutable assignment identifier before interpolating it into
+/// `/v1/gateways/<gateway_id>/assignments/<id>`.
+pub fn validate_assignment_id(id: &str) -> Result<&str, GatewayApiError> {
+    if id.is_empty()
+        || id.len() > MAX_ASSIGNMENT_ID_LEN
+        || id == "."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(GatewayApiError::InvalidAssignmentId);
+    }
+    Ok(id)
+}
+
+/// Validates a Service name using Core's Service name grammar (1..=63 lowercase ASCII letters,
+/// digits, or interior hyphens).
+pub fn validate_service_name(name: &str) -> Result<&str, GatewayApiError> {
+    if !crate::endpoint::peer::valid_name(name) {
+        return Err(GatewayApiError::InvalidServiceName);
+    }
+    Ok(name)
+}
+
+/// Encodes a `POST /v1/gateways/<id>/assignments` publish request body bound to the original
+/// `request_id`, Gateway version, optional Cell edit version, and target Endpoint ID/version/identity.
+pub(crate) fn encode_publish_assignment_request_body(
+    request_id: &str,
+    spec: &PublishAssignmentSpec<'_>,
+) -> Result<SensitiveBytes, GatewayApiError> {
+    let valid_request_id =
+        validate_request_id(request_id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    validate_gateway_id(spec.gateway_id)?;
+    let gateway_expected_version = validate_expected_version(spec.gateway_expected_version)
+        .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    let cell_edit_version = match spec.cell_edit_version {
+        Some(ver) => Some(
+            validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?,
+        ),
+        None => None,
+    };
+    let target_endpoint_id = validate_endpoint_id(spec.target_endpoint_id)
+        .map_err(|_| GatewayApiError::InvalidEndpointId)?;
+    let target_endpoint_expected_version =
+        validate_expected_version(spec.target_endpoint_expected_version)
+            .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    let service = validate_service_name(spec.service)?;
+
+    #[derive(Serialize)]
+    struct PublishAssignmentRequest<'a> {
+        request_id: &'a str,
+        service: &'a str,
+        hostname: String,
+        hostname_kind: AssignmentHostnameKind,
+        http_redirect: bool,
+        gateway_expected_version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cell_edit_version: Option<u64>,
+        target_endpoint_id: &'a str,
+        target_endpoint_expected_version: u64,
+        target_endpoint_expected_identity: String,
+    }
+
+    let mut out = SensitiveBytes::empty();
+    serde_json::to_writer(
+        &mut out,
+        &PublishAssignmentRequest {
+            request_id: valid_request_id,
+            service,
+            hostname: spec.hostname.to_string(),
+            hostname_kind: spec.hostname_kind,
+            http_redirect: spec.http_redirect,
+            gateway_expected_version,
+            cell_edit_version,
+            target_endpoint_id,
+            target_endpoint_expected_version,
+            target_endpoint_expected_identity: spec.target_endpoint_expected_identity.to_string(),
+        },
+    )
+    .map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    Ok(out)
+}
+
+/// Encodes a `POST /v1/gateways/<id>/assignments/<assignment_id>/withdraw` request body bound to
+/// the original `request_id`, immutable assignment ID/version, Gateway version, optional Cell edit
+/// version, and target Endpoint ID/version/identity.
+pub(crate) fn encode_withdraw_assignment_request_body(
+    request_id: &str,
+    spec: &WithdrawAssignmentSpec<'_>,
+) -> Result<SensitiveBytes, GatewayApiError> {
+    let valid_request_id =
+        validate_request_id(request_id).map_err(|_| GatewayApiError::InvalidRequestId)?;
+    validate_gateway_id(spec.gateway_id)?;
+    validate_assignment_id(spec.assignment_id)?;
+    let expected_version = validate_expected_version(spec.assignment_expected_version)
+        .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    let gateway_expected_version = validate_expected_version(spec.gateway_expected_version)
+        .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+    let cell_edit_version = match spec.cell_edit_version {
+        Some(ver) => Some(
+            validate_expected_version(ver).map_err(|_| GatewayApiError::InvalidExpectedVersion)?,
+        ),
+        None => None,
+    };
+    let target_endpoint_id = validate_endpoint_id(spec.target_endpoint_id)
+        .map_err(|_| GatewayApiError::InvalidEndpointId)?;
+    let target_endpoint_expected_version =
+        validate_expected_version(spec.target_endpoint_expected_version)
+            .map_err(|_| GatewayApiError::InvalidExpectedVersion)?;
+
+    #[derive(Serialize)]
+    struct WithdrawAssignmentRequest<'a> {
+        request_id: &'a str,
+        expected_version: u64,
+        hostname: String,
+        gateway_expected_version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cell_edit_version: Option<u64>,
+        target_endpoint_id: &'a str,
+        target_endpoint_expected_version: u64,
+        target_endpoint_expected_identity: String,
+    }
+
+    let mut out = SensitiveBytes::empty();
+    serde_json::to_writer(
+        &mut out,
+        &WithdrawAssignmentRequest {
+            request_id: valid_request_id,
+            expected_version,
+            hostname: spec.hostname.to_string(),
+            gateway_expected_version,
+            cell_edit_version,
+            target_endpoint_id,
+            target_endpoint_expected_version,
+            target_endpoint_expected_identity: spec.target_endpoint_expected_identity.to_string(),
+        },
+    )
+    .map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    Ok(out)
 }
 
 /// Encodes a `POST /v1/gateways` request body bound to the original request ID and the
@@ -369,6 +703,8 @@ struct RawManagedGateway {
     #[serde(alias = "display_name")]
     name: String,
     version: u64,
+    #[serde(default)]
+    cell_edit_version: Option<u64>,
     #[serde(alias = "status", alias = "lifecycle")]
     state: String,
     #[serde(default, alias = "address", alias = "stable_address")]
@@ -482,6 +818,12 @@ fn validate_raw_gateway(
         .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid Gateway name"))?;
     let version = validate_expected_version(raw.version)
         .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid Gateway version"))?;
+    let cell_edit_version = match raw.cell_edit_version {
+        Some(ver) => Some(validate_expected_version(ver).map_err(|_| {
+            GatewayApiError::InvalidGatewayResponse("invalid Gateway cell_edit_version")
+        })?),
+        None => None,
+    };
     let state = parse_gateway_state(&raw.state)?;
     let target_endpoint = validate_raw_endpoint_ref(raw.target_endpoint, active_token)?;
 
@@ -520,6 +862,7 @@ fn validate_raw_gateway(
         id,
         name,
         version,
+        cell_edit_version,
         state,
         public_address,
         allocation_id,
@@ -669,6 +1012,399 @@ pub fn parse_create_gateway_response_checked(
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RawAssignmentsListEnvelope {
+    Wrapped {
+        assignments: Vec<RawGatewayAssignment>,
+    },
+    List(Vec<RawGatewayAssignment>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawAssignmentEnvelope {
+    Wrapped {
+        assignment: RawGatewayAssignment,
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        enforcement: Option<String>,
+    },
+    Flat(RawGatewayAssignment),
+}
+
+#[derive(Deserialize)]
+struct RawGatewayAssignment {
+    #[serde(alias = "assignment_id")]
+    id: String,
+    gateway_id: String,
+    version: u64,
+    #[serde(alias = "service_name")]
+    service: String,
+    hostname: String,
+    #[serde(default)]
+    hostname_kind: Option<String>,
+    #[serde(default)]
+    http_redirect: Option<bool>,
+    #[serde(default, alias = "state", alias = "status")]
+    lifecycle: Option<String>,
+    #[serde(default)]
+    enforcement: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    withdrawn_at: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+fn parse_hostname_kind(raw: Option<&str>) -> Result<AssignmentHostnameKind, GatewayApiError> {
+    match raw.map(str::trim) {
+        Some("provider") => Ok(AssignmentHostnameKind::Provider),
+        Some("custom") | None => Ok(AssignmentHostnameKind::Custom),
+        Some(_) => Err(GatewayApiError::InvalidGatewayResponse(
+            "unknown assignment hostname_kind",
+        )),
+    }
+}
+
+fn parse_assignment_lifecycle(raw: Option<&str>) -> Result<AssignmentLifecycle, GatewayApiError> {
+    match raw.map(str::trim) {
+        Some("active") | None => Ok(AssignmentLifecycle::Active),
+        Some("withdrawn") | Some("removed") => Ok(AssignmentLifecycle::Withdrawn),
+        Some(_) => Err(GatewayApiError::InvalidGatewayResponse(
+            "unknown assignment lifecycle",
+        )),
+    }
+}
+
+fn parse_assignment_enforcement(
+    raw: Option<&str>,
+) -> Result<Option<AssignmentEnforcement>, GatewayApiError> {
+    match raw.map(str::trim) {
+        None => Ok(None),
+        Some("enforced") | Some("confirmed") => Ok(Some(AssignmentEnforcement::Enforced)),
+        Some("pending") => Ok(Some(AssignmentEnforcement::Pending)),
+        Some(_) => Err(GatewayApiError::InvalidGatewayResponse(
+            "unknown assignment enforcement state",
+        )),
+    }
+}
+
+fn validate_raw_assignment(
+    raw: RawGatewayAssignment,
+    active_token: Option<&AccessToken>,
+) -> Result<GatewayAssignment, GatewayApiError> {
+    for candidate in [
+        Some(raw.id.as_str()),
+        Some(raw.gateway_id.as_str()),
+        Some(raw.service.as_str()),
+        Some(raw.hostname.as_str()),
+        raw.hostname_kind.as_deref(),
+        raw.lifecycle.as_deref(),
+        raw.enforcement.as_deref(),
+        raw.created_at.as_deref(),
+        raw.updated_at.as_deref(),
+        raw.withdrawn_at.as_deref(),
+        raw.request_id.as_deref(),
+    ] {
+        check_not_reflected(candidate, active_token)?;
+    }
+
+    let id = validate_assignment_id(raw.id.trim())
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid assignment ID"))?
+        .to_owned();
+    let gateway_id = validate_gateway_id(raw.gateway_id.trim())
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid assignment gateway_id"))?
+        .to_owned();
+    let version = validate_expected_version(raw.version)
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid assignment version"))?;
+    let service = validate_service_name(raw.service.trim())
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid assignment service name"))?
+        .to_owned();
+    let hostname: PublicHostnamePattern = raw
+        .hostname
+        .trim()
+        .parse()
+        .map_err(|_| GatewayApiError::InvalidGatewayResponse("invalid assignment hostname"))?;
+    let hostname_kind = parse_hostname_kind(raw.hostname_kind.as_deref())?;
+    let http_redirect = raw
+        .http_redirect
+        .ok_or(GatewayApiError::InvalidGatewayResponse(
+            "missing assignment http_redirect flag",
+        ))?;
+    let lifecycle = parse_assignment_lifecycle(raw.lifecycle.as_deref())?;
+    let enforcement = parse_assignment_enforcement(raw.enforcement.as_deref())?;
+    let created_at = raw.created_at.as_deref().and_then(sanitize_display_text);
+    let updated_at = raw.updated_at.as_deref().and_then(sanitize_display_text);
+    let withdrawn_at = raw.withdrawn_at.as_deref().and_then(sanitize_display_text);
+
+    for sanitized in [
+        created_at.as_deref(),
+        updated_at.as_deref(),
+        withdrawn_at.as_deref(),
+    ] {
+        check_not_reflected(sanitized, active_token)?;
+    }
+
+    Ok(GatewayAssignment {
+        id,
+        gateway_id,
+        version,
+        service,
+        hostname,
+        hostname_kind,
+        http_redirect,
+        lifecycle,
+        enforcement,
+        created_at,
+        updated_at,
+        withdrawn_at,
+    })
+}
+
+/// Parses and validates a `GET /v1/gateways/<id>/assignments` response, verifying every returned
+/// assignment belongs to `expected_gateway_id` and rejecting reflected bearer tokens.
+pub fn parse_gateway_assignments_list_response_checked(
+    body: &[u8],
+    expected_gateway_id: &str,
+    active_token: Option<&AccessToken>,
+) -> Result<Vec<GatewayAssignment>, GatewayApiError> {
+    let envelope: RawAssignmentsListEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let raw_list = match envelope {
+        RawAssignmentsListEnvelope::Wrapped { assignments }
+        | RawAssignmentsListEnvelope::List(assignments) => assignments,
+    };
+    let mut assignments = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let assignment = validate_raw_assignment(raw, active_token)?;
+        if assignment.gateway_id != expected_gateway_id {
+            return Err(GatewayApiError::InvalidGatewayResponse(
+                "returned assignment Gateway ID does not match requested Gateway",
+            ));
+        }
+        assignments.push(assignment);
+    }
+    Ok(assignments)
+}
+
+/// Parses and validates a `POST /v1/gateways/<id>/assignments` publish response.
+pub fn parse_publish_assignment_response_checked(
+    body: &[u8],
+    status: StatusCode,
+    request_id: &str,
+    spec: &PublishAssignmentSpec<'_>,
+    active_token: Option<&AccessToken>,
+) -> Result<PublishAssignmentResult, GatewayApiError> {
+    let envelope: RawAssignmentEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let (raw, env_req_id, env_enforcement) = match envelope {
+        RawAssignmentEnvelope::Wrapped {
+            assignment,
+            request_id: resp_req_id,
+            enforcement,
+        } => {
+            check_not_reflected(resp_req_id.as_deref(), active_token)?;
+            check_not_reflected(enforcement.as_deref(), active_token)?;
+            (assignment, resp_req_id, enforcement)
+        }
+        RawAssignmentEnvelope::Flat(assignment) => (assignment, None, None),
+    };
+
+    let echoed_req = env_req_id.or_else(|| raw.request_id.clone());
+    if let Some(ref echoed_id) = echoed_req
+        && echoed_id.trim() != request_id
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned request ID does not match original request identity",
+        ));
+    }
+
+    let mut assignment = validate_raw_assignment(raw, active_token)?;
+    if assignment.enforcement.is_none()
+        && let Some(enf) = parse_assignment_enforcement(env_enforcement.as_deref())?
+    {
+        assignment.enforcement = Some(enf);
+    }
+    if assignment.gateway_id != spec.gateway_id {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned assignment Gateway ID does not match requested Gateway",
+        ));
+    }
+    if assignment.service != spec.service
+        || &assignment.hostname != spec.hostname
+        || assignment.http_redirect != spec.http_redirect
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned assignment does not match confirmed Service, hostname, or redirect behavior",
+        ));
+    }
+    if assignment.lifecycle != AssignmentLifecycle::Active {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "publish response did not report active assignment lifecycle",
+        ));
+    }
+    if status == StatusCode::ACCEPTED {
+        if assignment.enforcement == Some(AssignmentEnforcement::Enforced) {
+            return Err(GatewayApiError::InvalidGatewayResponse(
+                "202 Accepted publish response cannot report enforced status",
+            ));
+        }
+        if assignment.enforcement.is_none() {
+            assignment.enforcement = Some(AssignmentEnforcement::Pending);
+        }
+    }
+
+    Ok(PublishAssignmentResult {
+        request_id: request_id.to_owned(),
+        assignment,
+    })
+}
+
+/// Parses and validates a `POST /v1/gateways/<id>/assignments/<assignment_id>/withdraw` response,
+/// distinguishing pending withdrawal (`202 Accepted` / `pending`) from confirmed completion
+/// (`200 OK` / `enforced`).
+pub fn parse_withdraw_assignment_response_checked(
+    body: &[u8],
+    status: StatusCode,
+    request_id: &str,
+    spec: &WithdrawAssignmentSpec<'_>,
+    active_token: Option<&AccessToken>,
+) -> Result<WithdrawAssignmentResult, GatewayApiError> {
+    let envelope: RawAssignmentEnvelope =
+        serde_json::from_slice(body).map_err(|_| GatewayApiError::InvalidResponseJson)?;
+    let (raw, env_req_id, env_enforcement) = match envelope {
+        RawAssignmentEnvelope::Wrapped {
+            assignment,
+            request_id: resp_req_id,
+            enforcement,
+        } => {
+            check_not_reflected(resp_req_id.as_deref(), active_token)?;
+            check_not_reflected(enforcement.as_deref(), active_token)?;
+            (assignment, resp_req_id, enforcement)
+        }
+        RawAssignmentEnvelope::Flat(assignment) => (assignment, None, None),
+    };
+
+    let echoed_req = env_req_id.or_else(|| raw.request_id.clone());
+    if let Some(ref echoed_id) = echoed_req
+        && echoed_id.trim() != request_id
+    {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned request ID does not match original request identity",
+        ));
+    }
+
+    let mut assignment = validate_raw_assignment(raw, active_token)?;
+    if assignment.enforcement.is_none()
+        && let Some(enf) = parse_assignment_enforcement(env_enforcement.as_deref())?
+    {
+        assignment.enforcement = Some(enf);
+    }
+    if assignment.gateway_id != spec.gateway_id {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned assignment Gateway ID does not match requested Gateway",
+        ));
+    }
+    if assignment.id != spec.assignment_id {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned assignment ID does not match confirmed immutable assignment ID",
+        ));
+    }
+    if &assignment.hostname != spec.hostname {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "returned assignment hostname does not match confirmed hostname",
+        ));
+    }
+    if assignment.lifecycle != AssignmentLifecycle::Withdrawn {
+        return Err(GatewayApiError::InvalidGatewayResponse(
+            "withdrawal response did not report withdrawn lifecycle",
+        ));
+    }
+
+    let enforcement = if status == StatusCode::ACCEPTED {
+        if assignment.enforcement == Some(AssignmentEnforcement::Enforced) {
+            return Err(GatewayApiError::InvalidGatewayResponse(
+                "202 Accepted withdrawal response cannot report enforced status",
+            ));
+        }
+        assignment.enforcement = Some(AssignmentEnforcement::Pending);
+        AssignmentEnforcement::Pending
+    } else {
+        match assignment.enforcement {
+            Some(enf) => enf,
+            None => {
+                assignment.enforcement = Some(AssignmentEnforcement::Enforced);
+                AssignmentEnforcement::Enforced
+            }
+        }
+    };
+
+    Ok(WithdrawAssignmentResult {
+        request_id: request_id.to_owned(),
+        enforcement,
+        assignment,
+    })
+}
+
+/// Resolves the target assignment to withdraw for `requested` (exact hostname or literal wildcard).
+///
+/// - Refuses a concrete child name covered by an active wildcard assignment.
+/// - When `expected_assignment_id` is supplied (manual retry), refuses any replacement assignment
+///   that reused the same hostname under a different immutable ID.
+pub fn find_assignment_for_withdrawal<'a>(
+    assignments: &'a [GatewayAssignment],
+    requested: &PublicHostnamePattern,
+    expected_assignment_id: Option<&str>,
+) -> Result<&'a GatewayAssignment, GatewayApiError> {
+    if let Some(expected_id) = expected_assignment_id {
+        if let Some(by_id) = assignments.iter().find(|a| a.id == expected_id) {
+            if &by_id.hostname != requested {
+                return Err(GatewayApiError::InvalidGatewayResponse(
+                    "bound assignment ID does not match the requested hostname",
+                ));
+            }
+            return Ok(by_id);
+        }
+        if let Some(replacement) = assignments
+            .iter()
+            .find(|a| a.lifecycle == AssignmentLifecycle::Active && &a.hostname == requested)
+        {
+            return Err(GatewayApiError::AssignmentReplaced {
+                expected_id: expected_id.to_owned(),
+                actual_id: replacement.id.clone(),
+            });
+        }
+        return Err(GatewayApiError::AssignmentNotFound);
+    }
+
+    if let Some(exact_match) = assignments
+        .iter()
+        .find(|a| a.lifecycle == AssignmentLifecycle::Active && &a.hostname == requested)
+    {
+        return Ok(exact_match);
+    }
+
+    if let PublicHostnamePattern::Exact(concrete_host) = requested
+        && let Some(covering_wildcard) = assignments.iter().find(|a| {
+            a.lifecycle == AssignmentLifecycle::Active
+                && a.hostname.is_wildcard()
+                && a.hostname.matches(concrete_host)
+        })
+    {
+        return Err(GatewayApiError::WildcardChildRefused {
+            wildcard: covering_wildcard.hostname.to_string(),
+            assignment_id: covering_wildcard.id.clone(),
+        });
+    }
+
+    Err(GatewayApiError::AssignmentNotFound)
+}
+
+#[derive(Deserialize)]
 struct RawGatewayErrorBody {
     #[serde(default)]
     error: Option<String>,
@@ -713,6 +1449,26 @@ pub fn classify_gateway_error(status: StatusCode, body: &[u8]) -> GatewayApiErro
         }
         if code.eq_ignore_ascii_case("name_conflict") || code.eq_ignore_ascii_case("alias_in_use") {
             return GatewayApiError::NameConflict;
+        }
+        if code.eq_ignore_ascii_case("hostname_conflict")
+            || code.eq_ignore_ascii_case("hostname_in_use")
+        {
+            return GatewayApiError::HostnameConflict;
+        }
+        if code.eq_ignore_ascii_case("service_not_opted_in")
+            || code.eq_ignore_ascii_case("service_not_found")
+        {
+            return GatewayApiError::ServiceNotOptedIn;
+        }
+        if code.eq_ignore_ascii_case("stale_inventory")
+            || code.eq_ignore_ascii_case("inventory_stale")
+        {
+            return GatewayApiError::StaleInventory;
+        }
+        if code.eq_ignore_ascii_case("save_failed")
+            || code.eq_ignore_ascii_case("withdrawal_save_failed")
+        {
+            return GatewayApiError::SaveFailed;
         }
     }
 
@@ -867,14 +1623,19 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec, GatewayState,
-        classify_gateway_error, encode_create_gateway_request_body,
-        encode_rename_gateway_request_body, parse_create_gateway_response_checked,
+        AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle, GatewayApiError,
+        GatewayCreateOutcome, GatewayCreateSpec, GatewayState, PublishAssignmentSpec,
+        WithdrawAssignmentSpec, classify_gateway_error, encode_create_gateway_request_body,
+        encode_publish_assignment_request_body, encode_rename_gateway_request_body,
+        encode_withdraw_assignment_request_body, find_assignment_for_withdrawal,
+        parse_create_gateway_response_checked, parse_gateway_assignments_list_response_checked,
         parse_gateway_response_checked, parse_gateways_list_response_checked,
-        retry_gateway_mutation_with, validate_gateway_id,
+        parse_publish_assignment_response_checked, parse_withdraw_assignment_response_checked,
+        retry_gateway_mutation_with, validate_assignment_id, validate_gateway_id,
+        validate_service_name,
     };
-    use crate::EndpointIdentity;
     use crate::cloud::{AccessToken, DevicePollOptions, ManagementClientError};
+    use crate::{EndpointIdentity, PublicHostnamePattern};
 
     const KEY_A: &str = "rw1faak775mpuxjhy0f9j99ma4yfcqjx3t83x4ummcpydzk0zdtehhsxsqd7a";
     const KEY_B: &str = "rw1qqgjyv6y24n80zye42aueh0wluqpzg3ng32kvaugnx4thnxaamlsct38md";
@@ -1177,5 +1938,250 @@ mod tests {
             ManagementClientError::GatewayApi(GatewayApiError::RequestIdConflict)
         ));
         assert_eq!(conflict_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    fn sample_assignment_json(
+        id: &str,
+        hostname: &str,
+        service: &str,
+        http_redirect: bool,
+        lifecycle: &str,
+        enforcement: Option<&str>,
+    ) -> serde_json::Value {
+        let mut obj = json!({
+            "id": id,
+            "gateway_id": "gw_01",
+            "version": 1,
+            "service": service,
+            "hostname": hostname,
+            "hostname_kind": if hostname.ends_with(".gw-01.ingress.example.test") { "provider" } else { "custom" },
+            "http_redirect": http_redirect,
+            "lifecycle": lifecycle,
+            "created_at": "2026-12-28T10:05:00Z",
+        });
+        if let Some(enf) = enforcement {
+            obj["enforcement"] = json!(enf);
+        }
+        obj
+    }
+
+    #[test]
+    fn validates_assignment_id_and_service_name() {
+        for valid in ["asgn_01", "asgn-abc-123", "assignment.v1"] {
+            assert_eq!(validate_assignment_id(valid).unwrap(), valid);
+        }
+        for invalid in ["", ".", "..", "../other", "a/b", "a..b", "asgn id"] {
+            assert_eq!(
+                validate_assignment_id(invalid).unwrap_err(),
+                GatewayApiError::InvalidAssignmentId
+            );
+        }
+
+        for valid in ["web", "photos-1", "a", "my-app-2"] {
+            assert_eq!(validate_service_name(valid).unwrap(), valid);
+        }
+        for invalid in ["", "-web", "web-", "Web", "my_app", "a.b"] {
+            assert_eq!(
+                validate_service_name(invalid).unwrap_err(),
+                GatewayApiError::InvalidServiceName
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_publish_and_withdraw_assignment_requests_with_all_bindings() {
+        let key_a: EndpointIdentity = KEY_A.parse().unwrap();
+        let hostname: PublicHostnamePattern = "*.apps.example.com".parse().unwrap();
+        let publish_spec = PublishAssignmentSpec {
+            gateway_id: "gw_01",
+            gateway_expected_version: 3,
+            cell_edit_version: Some(7),
+            target_endpoint_id: "inst_home",
+            target_endpoint_expected_version: 2,
+            target_endpoint_expected_identity: &key_a,
+            service: "photos",
+            hostname: &hostname,
+            hostname_kind: AssignmentHostnameKind::Custom,
+            http_redirect: false,
+        };
+        let pub_bytes = encode_publish_assignment_request_body("req_pub_1", &publish_spec).unwrap();
+        let pub_json: serde_json::Value = serde_json::from_slice(pub_bytes.as_slice()).unwrap();
+        assert_eq!(pub_json["request_id"], "req_pub_1");
+        assert_eq!(pub_json["service"], "photos");
+        assert_eq!(pub_json["hostname"], "*.apps.example.com");
+        assert_eq!(pub_json["hostname_kind"], "custom");
+        assert_eq!(pub_json["http_redirect"], false);
+        assert_eq!(pub_json["gateway_expected_version"], 3);
+        assert_eq!(pub_json["cell_edit_version"], 7);
+        assert_eq!(pub_json["target_endpoint_id"], "inst_home");
+        assert_eq!(pub_json["target_endpoint_expected_version"], 2);
+        assert_eq!(pub_json["target_endpoint_expected_identity"], KEY_A);
+
+        let withdraw_spec = WithdrawAssignmentSpec {
+            gateway_id: "gw_01",
+            gateway_expected_version: 4,
+            cell_edit_version: Some(8),
+            target_endpoint_id: "inst_home",
+            target_endpoint_expected_version: 2,
+            target_endpoint_expected_identity: &key_a,
+            assignment_id: "asgn_01",
+            assignment_expected_version: 1,
+            hostname: &hostname,
+        };
+        let wd_bytes = encode_withdraw_assignment_request_body("req_wd_1", &withdraw_spec).unwrap();
+        let wd_json: serde_json::Value = serde_json::from_slice(wd_bytes.as_slice()).unwrap();
+        assert_eq!(wd_json["request_id"], "req_wd_1");
+        assert_eq!(wd_json["expected_version"], 1);
+        assert_eq!(wd_json["hostname"], "*.apps.example.com");
+        assert_eq!(wd_json["gateway_expected_version"], 4);
+        assert_eq!(wd_json["cell_edit_version"], 8);
+        assert_eq!(wd_json["target_endpoint_id"], "inst_home");
+        assert_eq!(wd_json["target_endpoint_expected_version"], 2);
+        assert_eq!(wd_json["target_endpoint_expected_identity"], KEY_A);
+    }
+
+    #[test]
+    fn parses_publish_and_withdraw_responses_and_distinguishes_pending_from_enforced() {
+        let token = AccessToken::new("rw_tok_assign_secret_check".to_owned()).unwrap();
+        let key_a: EndpointIdentity = KEY_A.parse().unwrap();
+        let hostname: PublicHostnamePattern = "photos.example.com".parse().unwrap();
+
+        let pub_spec = PublishAssignmentSpec {
+            gateway_id: "gw_01",
+            gateway_expected_version: 1,
+            cell_edit_version: None,
+            target_endpoint_id: "inst_home",
+            target_endpoint_expected_version: 2,
+            target_endpoint_expected_identity: &key_a,
+            service: "photos",
+            hostname: &hostname,
+            hostname_kind: AssignmentHostnameKind::Custom,
+            http_redirect: true,
+        };
+        let pub_body = serde_json::to_vec(&json!({
+            "request_id": "req_pub_1",
+            "assignment": sample_assignment_json("asgn_01", "photos.example.com", "photos", true, "active", Some("enforced")),
+        }))
+        .unwrap();
+        let pub_res = parse_publish_assignment_response_checked(
+            &pub_body,
+            StatusCode::CREATED,
+            "req_pub_1",
+            &pub_spec,
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(pub_res.assignment.id, "asgn_01");
+        assert_eq!(pub_res.assignment.lifecycle, AssignmentLifecycle::Active);
+        assert_eq!(
+            pub_res.assignment.enforcement,
+            Some(AssignmentEnforcement::Enforced)
+        );
+
+        let wd_spec = WithdrawAssignmentSpec {
+            gateway_id: "gw_01",
+            gateway_expected_version: 2,
+            cell_edit_version: None,
+            target_endpoint_id: "inst_home",
+            target_endpoint_expected_version: 2,
+            target_endpoint_expected_identity: &key_a,
+            assignment_id: "asgn_01",
+            assignment_expected_version: 1,
+            hostname: &hostname,
+        };
+
+        // 202 Accepted defaults missing enforcement to Pending and rejects Enforced.
+        let pending_body = serde_json::to_vec(&json!({
+            "request_id": "req_wd_1",
+            "assignment": sample_assignment_json("asgn_01", "photos.example.com", "photos", true, "withdrawn", None),
+        }))
+        .unwrap();
+        let pending_res = parse_withdraw_assignment_response_checked(
+            &pending_body,
+            StatusCode::ACCEPTED,
+            "req_wd_1",
+            &wd_spec,
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(pending_res.enforcement, AssignmentEnforcement::Pending);
+
+        let bad_accepted_body = serde_json::to_vec(&json!({
+            "request_id": "req_wd_1",
+            "assignment": sample_assignment_json("asgn_01", "photos.example.com", "photos", true, "withdrawn", Some("enforced")),
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_withdraw_assignment_response_checked(
+                &bad_accepted_body,
+                StatusCode::ACCEPTED,
+                "req_wd_1",
+                &wd_spec,
+                Some(&token),
+            )
+            .unwrap_err(),
+            GatewayApiError::InvalidGatewayResponse(
+                "202 Accepted withdrawal response cannot report enforced status"
+            )
+        );
+
+        // 200 OK with enforced reports confirmed completion.
+        let enforced_body = serde_json::to_vec(&json!({
+            "request_id": "req_wd_1",
+            "assignment": sample_assignment_json("asgn_01", "photos.example.com", "photos", true, "withdrawn", Some("enforced")),
+        }))
+        .unwrap();
+        let enforced_res = parse_withdraw_assignment_response_checked(
+            &enforced_body,
+            StatusCode::OK,
+            "req_wd_1",
+            &wd_spec,
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(enforced_res.enforcement, AssignmentEnforcement::Enforced);
+    }
+
+    #[test]
+    fn resolves_withdrawal_refusing_child_of_wildcard_and_replacement_assignment() {
+        let list_body = serde_json::to_vec(&json!({
+            "assignments": [
+                sample_assignment_json("asgn_wc", "*.apps.example.com", "apps", true, "active", Some("enforced")),
+                sample_assignment_json("asgn_exact_new", "photos.example.com", "photos", false, "active", Some("enforced")),
+            ]
+        }))
+        .unwrap();
+        let assignments =
+            parse_gateway_assignments_list_response_checked(&list_body, "gw_01", None).unwrap();
+
+        // Child name under wildcard is explicitly refused.
+        let child: PublicHostnamePattern = "foo.apps.example.com".parse().unwrap();
+        assert!(matches!(
+            find_assignment_for_withdrawal(&assignments, &child, None).unwrap_err(),
+            GatewayApiError::WildcardChildRefused { ref wildcard, ref assignment_id }
+                if wildcard == "*.apps.example.com" && assignment_id == "asgn_wc"
+        ));
+
+        // Literal wildcard matches the wildcard assignment.
+        let literal_wc: PublicHostnamePattern = "*.apps.example.com".parse().unwrap();
+        let matched = find_assignment_for_withdrawal(&assignments, &literal_wc, None).unwrap();
+        assert_eq!(matched.id, "asgn_wc");
+
+        // Binding to an older immutable assignment ID refuses the replacement assignment.
+        let exact: PublicHostnamePattern = "photos.example.com".parse().unwrap();
+        assert!(matches!(
+            find_assignment_for_withdrawal(&assignments, &exact, Some("asgn_exact_old")).unwrap_err(),
+            GatewayApiError::AssignmentReplaced { ref expected_id, ref actual_id }
+                if expected_id == "asgn_exact_old" && actual_id == "asgn_exact_new"
+        ));
+    }
+
+    #[test]
+    fn parses_optional_cell_edit_version_on_gateway() {
+        let mut gw = sample_gateway_json("active");
+        gw["cell_edit_version"] = json!(9);
+        let bytes = serde_json::to_vec(&gw).unwrap();
+        let parsed = parse_gateway_response_checked(&bytes, Some("gw_01"), None).unwrap();
+        assert_eq!(parsed.cell_edit_version, Some(9));
     }
 }

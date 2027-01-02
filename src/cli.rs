@@ -108,6 +108,9 @@ Examples:
   runewarp cloud gateway create --endpoint <ENDPOINT_ID> --name <NAME>
   runewarp cloud gateway show <GATEWAY_ID> --json
   runewarp cloud gateway rename <GATEWAY_ID> <NAME> --expected-version <VERSION>
+  runewarp cloud gateway publish <SERVICE>
+  runewarp cloud gateway publish <SERVICE> --hostname photos.example.com --http-redirect false
+  runewarp cloud gateway unpublish photos.example.com
   runewarp cloud grant list
   runewarp cloud grant create --caller <CALLER_ID> --host <HOST_ID>
   runewarp cloud grant revoke <GRANT_ID>
@@ -127,9 +130,15 @@ Examples:
   runewarp cloud gateway show <GATEWAY_ID>
   runewarp cloud gateway show <GATEWAY_ID> --json
   runewarp cloud gateway rename <GATEWAY_ID> <NAME> --expected-version <VERSION>
+  runewarp cloud gateway publish photos
+  runewarp cloud gateway publish photos --hostname photos.example.com
+  runewarp cloud gateway publish apps --hostname '*.apps.example.com' --http-redirect false
+  runewarp cloud gateway unpublish photos.example.com
+  runewarp cloud gateway unpublish '*.apps.example.com' --gateway <GATEWAY_ID>
 
 Creating a Gateway selects an enrolled Endpoint explicitly (never inferred from the local machine)
-and publishes no Service. --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
+and publishes no Service. Publishing and withdrawing require interactive confirmation (default no)
+and never edit local config. --cloud beats RUNEWARP_CLOUD, which defaults to cloud.runewarp.com.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -369,7 +378,7 @@ pub enum CloudSubcommand {
     Account(CloudAccountArgs),
     /// Inspect, rename, and retire enrolled Endpoints.
     Endpoint(CloudEndpointArgs),
-    /// Create, inspect, and rename persistent public ingress Gateways.
+    /// Create, inspect, rename, publish, and withdraw hostnames on persistent public ingress Gateways.
     Gateway(CloudGatewayArgs),
     /// Inspect, create, and revoke directional Caller grants between enrolled Endpoints.
     Grant(CloudGrantArgs),
@@ -508,7 +517,7 @@ pub struct CloudEndpointRetireArgs {
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Create, inspect, and rename persistent public ingress Gateways",
+    about = "Create, inspect, rename, publish, and withdraw hostnames on persistent public ingress Gateways",
     long_about = None,
     before_help = CLOUD_HEADER,
     subcommand_required = true,
@@ -530,6 +539,10 @@ pub enum CloudGatewaySubcommand {
     Show(CloudGatewayShowArgs),
     /// Rename a Gateway by immutable ID with an expected version while preserving its stable address.
     Rename(CloudGatewayRenameArgs),
+    /// Publish one hostname (provider name, custom hostname, or single-label wildcard) for an opted-in Service.
+    Publish(CloudGatewayPublishArgs),
+    /// Withdraw one assigned hostname or literal wildcard pattern by immutable assignment ID.
+    Unpublish(CloudGatewayUnpublishArgs),
 }
 
 #[derive(Debug, Args)]
@@ -576,6 +589,54 @@ pub struct CloudGatewayRenameArgs {
     #[arg(long = "expected-version", value_name = "VERSION")]
     pub expected_version: u64,
     /// Emit the updated Gateway as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayPublishArgs {
+    /// Opted-in Service name on the Gateway's target Endpoint.
+    #[arg(value_name = "SERVICE")]
+    pub service: String,
+    /// Optional Gateway ID (auto-selected when the account has a sole Gateway; required when multiple exist).
+    #[arg(long, value_name = "ID")]
+    pub gateway: Option<String>,
+    /// Optional explicit customer hostname or single-label wildcard (omit to publish the provider hostname).
+    #[arg(long, value_name = "HOSTNAME")]
+    pub hostname: Option<String>,
+    /// Whether HTTP requests on port 80 redirect to HTTPS for this hostname.
+    #[arg(
+        long = "http-redirect",
+        value_name = "BOOL",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    pub http_redirect: bool,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the published assignment as a single secret-free JSON value on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(before_help = CLOUD_HEADER, after_help = GATEWAY_EXAMPLES)]
+pub struct CloudGatewayUnpublishArgs {
+    /// Exact assigned hostname or literal single-label wildcard pattern to withdraw.
+    #[arg(value_name = "HOSTNAME")]
+    pub hostname: String,
+    /// Optional Gateway ID (auto-selected when the account has a sole Gateway; required when multiple exist).
+    #[arg(long, value_name = "ID")]
+    pub gateway: Option<String>,
+    /// Optional immutable assignment ID to bind a manual retry without replaying against a replacement.
+    #[arg(long = "assignment-id", value_name = "ID")]
+    pub assignment_id: Option<String>,
+    /// Optional stable request ID (Idempotency-Key) to reuse the original request identity on retry.
+    #[arg(long = "request-id", value_name = "ID")]
+    pub request_id: Option<String>,
+    /// Emit the withdrawal result as a single secret-free JSON value on stdout.
     #[arg(long)]
     pub json: bool,
 }

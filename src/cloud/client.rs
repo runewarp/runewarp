@@ -44,11 +44,15 @@ use super::enrollment::{
     poll_enrollment_status_with,
 };
 use super::gateways::{
-    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayCreateSpec,
-    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, classify_gateway_error,
-    encode_create_gateway_request_body, encode_rename_gateway_request_body,
-    parse_create_gateway_response_checked, parse_gateway_response_checked,
-    parse_gateways_list_response_checked, retry_gateway_mutation_with, validate_gateway_id,
+    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayAssignment, GatewayCreateSpec,
+    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, PublishAssignmentResult, PublishAssignmentSpec,
+    WithdrawAssignmentResult, WithdrawAssignmentSpec, classify_gateway_error,
+    encode_create_gateway_request_body, encode_publish_assignment_request_body,
+    encode_rename_gateway_request_body, encode_withdraw_assignment_request_body,
+    parse_create_gateway_response_checked, parse_gateway_assignments_list_response_checked,
+    parse_gateway_response_checked, parse_gateways_list_response_checked,
+    parse_publish_assignment_response_checked, parse_withdraw_assignment_response_checked,
+    retry_gateway_mutation_with, validate_assignment_id, validate_gateway_id,
 };
 use super::grants::{
     CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantTargetSpec,
@@ -663,6 +667,218 @@ impl ManagementClient {
             )),
             _ => Err(ManagementClientError::UnexpectedStatus { status }),
         }
+    }
+
+    /// Queries `GET /v1/gateways/<id>/assignments` with bearer auth to list hostname assignments
+    /// on one persistent public ingress Gateway.
+    pub async fn list_gateway_assignments(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        gateway_id: &str,
+    ) -> Result<Vec<GatewayAssignment>, ManagementClientError> {
+        let valid_id =
+            validate_gateway_id(gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_id}/assignments");
+        let (status, body) = self
+            .send_https_request_with_status(origin, Method::GET, &path, None, Some(token))
+            .await?;
+        match status {
+            StatusCode::OK => parse_gateway_assignments_list_response_checked(
+                body.as_slice(),
+                valid_id,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(
+                ManagementClientError::GatewayApi(classify_gateway_error(status, body.as_slice())),
+            ),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    async fn publish_gateway_assignment_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &PublishAssignmentSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<PublishAssignmentResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_publish_assignment_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!("{GATEWAYS_PATH}/{valid_gateway_id}/assignments");
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED => {
+                parse_publish_assignment_response_checked(
+                    body.as_slice(),
+                    status,
+                    valid_request_id,
+                    spec,
+                    Some(token),
+                )
+                .map_err(ManagementClientError::GatewayApi)
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Publishes one hostname assignment on a Gateway, retrying uncertain replies (transport
+    /// error, timeout, or 5xx) while preserving the exact original `request_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_gateway_assignment_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &PublishAssignmentSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<PublishAssignmentResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.publish_gateway_assignment_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
+    }
+
+    async fn withdraw_gateway_assignment_once_tracked(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &WithdrawAssignmentSpec<'_>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<WithdrawAssignmentResult, ManagementClientError> {
+        let valid_gateway_id =
+            validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_assignment_id = validate_assignment_id(spec.assignment_id)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let req_body = encode_withdraw_assignment_request_body(valid_request_id, spec)
+            .map_err(ManagementClientError::GatewayApi)?;
+        let path = format!(
+            "{GATEWAYS_PATH}/{valid_gateway_id}/assignments/{valid_assignment_id}/withdraw"
+        );
+        let extra_headers = [(HEADER_IDEMPOTENCY_KEY, valid_request_id.to_owned())];
+        let (status, body) = self
+            .send_https_request_full(
+                origin,
+                Method::POST,
+                &path,
+                RequestBody::Json(req_body),
+                Some(token),
+                &extra_headers,
+                dispatched,
+            )
+            .await?;
+        match status {
+            StatusCode::OK | StatusCode::ACCEPTED => parse_withdraw_assignment_response_checked(
+                body.as_slice(),
+                status,
+                valid_request_id,
+                spec,
+                Some(token),
+            )
+            .map_err(ManagementClientError::GatewayApi),
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::UNPROCESSABLE_ENTITY => Err(ManagementClientError::GatewayApi(
+                classify_gateway_error(status, body.as_slice()),
+            )),
+            _ => Err(ManagementClientError::UnexpectedStatus { status }),
+        }
+    }
+
+    /// Withdraws one hostname assignment by immutable assignment ID, retrying uncertain replies
+    /// (transport error, timeout, or 5xx) while preserving the exact original `request_id` and
+    /// immutable assignment ID.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn withdraw_gateway_assignment_with_recovery<CancelFut>(
+        &self,
+        origin: &ManagementOrigin,
+        token: &AccessToken,
+        request_id: &str,
+        spec: &WithdrawAssignmentSpec<'_>,
+        options: DevicePollOptions,
+        cancel: CancelFut,
+    ) -> Result<WithdrawAssignmentResult, ManagementClientError>
+    where
+        CancelFut: Future<Output = ()>,
+    {
+        validate_gateway_id(spec.gateway_id).map_err(ManagementClientError::GatewayApi)?;
+        validate_assignment_id(spec.assignment_id).map_err(ManagementClientError::GatewayApi)?;
+        let valid_request_id = validate_request_id(request_id)
+            .map_err(|_| ManagementClientError::GatewayApi(GatewayApiError::InvalidRequestId))?;
+        let dispatched = AtomicBool::new(false);
+        retry_gateway_mutation_with(
+            valid_request_id,
+            MAX_GATEWAY_RECOVERY_ATTEMPTS,
+            options,
+            || {
+                self.withdraw_gateway_assignment_once_tracked(
+                    origin,
+                    token,
+                    valid_request_id,
+                    spec,
+                    Some(&dispatched),
+                )
+            },
+            || dispatched.load(Ordering::SeqCst),
+            tokio::time::sleep,
+            cancel,
+        )
+        .await
     }
 
     /// Queries `GET /v1/grants` with bearer auth to list directional Caller grants, optionally

@@ -55,10 +55,16 @@ pub use enrollment::{
     parse_poll_response, parse_start_response, validate_installation_name,
 };
 pub use gateways::{
-    CreateGatewayResult, GATEWAYS_PATH, GatewayApiError, GatewayCreateOutcome, GatewayCreateSpec,
-    GatewayEndpointRef, GatewayState, MAX_GATEWAY_ID_LEN, MAX_GATEWAY_RECOVERY_ATTEMPTS,
-    ManagedGateway, classify_gateway_error, parse_create_gateway_response_checked,
-    parse_gateway_response_checked, parse_gateways_list_response_checked, validate_gateway_id,
+    AssignmentEnforcement, AssignmentHostnameKind, AssignmentLifecycle, CreateGatewayResult,
+    GATEWAYS_PATH, GatewayApiError, GatewayAssignment, GatewayCreateOutcome, GatewayCreateSpec,
+    GatewayEndpointRef, GatewayState, MAX_ASSIGNMENT_ID_LEN, MAX_GATEWAY_ID_LEN,
+    MAX_GATEWAY_RECOVERY_ATTEMPTS, ManagedGateway, PublishAssignmentResult, PublishAssignmentSpec,
+    WithdrawAssignmentResult, WithdrawAssignmentSpec, classify_gateway_error,
+    find_assignment_for_withdrawal, parse_create_gateway_response_checked,
+    parse_gateway_assignments_list_response_checked, parse_gateway_response_checked,
+    parse_gateways_list_response_checked, parse_publish_assignment_response_checked,
+    parse_withdraw_assignment_response_checked, validate_assignment_id, validate_gateway_id,
+    validate_service_name,
 };
 pub use grants::{
     CallerGrant, CreateGrantResult, GRANTS_PATH, GrantApiError, GrantCreateOutcome,

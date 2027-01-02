@@ -1146,12 +1146,12 @@ pub fn parse_release_domain_response_checked(
         });
     }
     if &domain.canonical_domain != spec.canonical_domain {
-        return Err(DomainApiError::InvalidDomainResponse(
+        return Err(DomainApiError::StaleResponse(
             "released domain does not match requested canonical_domain",
         ));
     }
     if domain.canonical_owner.account_id != spec.canonical_owner_account_id {
-        return Err(DomainApiError::InvalidDomainResponse(
+        return Err(DomainApiError::StaleResponse(
             "released domain owner does not match requested canonical_owner",
         ));
     }
@@ -1734,7 +1734,7 @@ mod tests {
                 None
             )
             .unwrap_err(),
-            DomainApiError::InvalidDomainResponse(
+            DomainApiError::StaleResponse(
                 "released domain owner does not match requested canonical_owner"
             )
         );

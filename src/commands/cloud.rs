@@ -3635,4 +3635,36 @@ mod tests {
             "runewarp cloud session revoke --cloud cloud.runewarp.com sess_01"
         );
     }
+
+    #[test]
+    fn gateway_not_found_hint_avoids_circular_create_suggestion() {
+        let origin = ManagementOrigin::parse("cloud.example.test:8443").unwrap();
+        let show_err = super::map_gateway_client_error(
+            runewarp::cloud::ManagementClientError::GatewayApi(
+                runewarp::cloud::GatewayApiError::NotFound,
+            ),
+            "inspecting Gateway `gw_missing`",
+            "runewarp cloud gateway show gw_missing",
+            &origin,
+            true,
+            true,
+        )
+        .to_string();
+        assert!(show_err.contains("Gateway target not found"));
+        assert!(show_err.contains("runewarp cloud gateway create"));
+
+        let create_err = super::map_gateway_client_error(
+            runewarp::cloud::ManagementClientError::GatewayApi(
+                runewarp::cloud::GatewayApiError::NotFound,
+            ),
+            "creating Gateway for Endpoint `inst_remote`",
+            "runewarp cloud gateway create --endpoint inst_remote",
+            &origin,
+            true,
+            false,
+        )
+        .to_string();
+        assert!(create_err.contains("creating Gateway for Endpoint `inst_remote`"));
+        assert!(!create_err.contains("runewarp cloud gateway create"));
+    }
 }
